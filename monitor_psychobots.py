@@ -10,6 +10,7 @@ import inspect
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -100,6 +101,15 @@ NL_XRAY_PORTS = tuple(
     for port in os.environ.get("PSYCHOBOTS_NL_XRAY_PORTS", "").split(",")
     if port.strip()
 )
+DISK_CHECK_ENABLED = os.environ.get("PSYCHOBOTS_MONITOR_DISK_CHECK_ENABLED", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+DISK_CHECK_PATH = os.environ.get("PSYCHOBOTS_MONITOR_DISK_PATH", "/").strip() or "/"
+DISK_WARN_PERCENT = float(os.environ.get("PSYCHOBOTS_MONITOR_DISK_WARN_PERCENT", "85"))
+DISK_CRITICAL_PERCENT = float(os.environ.get("PSYCHOBOTS_MONITOR_DISK_CRITICAL_PERCENT", "92"))
 
 
 class SingleInstanceLock:
@@ -923,6 +933,41 @@ async def check_nl_infrastructure(http: aiohttp.ClientSession, proxy_url: str | 
     return issues
 
 
+def check_disk_space(
+    path: str | None = None,
+    *,
+    warn_percent: float | None = None,
+    critical_percent: float | None = None,
+) -> list[str]:
+    if not DISK_CHECK_ENABLED:
+        return []
+    target_path = path or DISK_CHECK_PATH
+    warn_pct = DISK_WARN_PERCENT if warn_percent is None else float(warn_percent)
+    crit_pct = DISK_CRITICAL_PERCENT if critical_percent is None else float(critical_percent)
+    try:
+        usage = shutil.disk_usage(target_path)
+    except OSError as exc:
+        return [f"Disk: failed to inspect {target_path}: {type(exc).__name__}"]
+
+    # Mirror df non-root usage calculation (ext4 reserves ~5% for root, while postgres runs as non-root).
+    usable_total = usage.used + usage.free
+    if usable_total <= 0:
+        return []
+    used_pct = (usage.used / usable_total) * 100.0
+    free_gb = usage.free / (1024 ** 3)
+    if used_pct >= crit_pct:
+        return [
+            f"Disk: CRITICAL filesystem {target_path} is {used_pct:.1f}% full "
+            f"({free_gb:.1f} GB available for non-root)"
+        ]
+    if used_pct >= warn_pct:
+        return [
+            f"Disk: WARNING filesystem {target_path} is {used_pct:.1f}% full "
+            f"({free_gb:.1f} GB available for non-root)"
+        ]
+    return []
+
+
 def is_bot_blocked_or_suspended_log(text: str) -> bool:
     """
     True if the log line or exception text represents a normal user action:
@@ -1077,6 +1122,9 @@ def _normalize_issue_segment(s: str) -> str:
     text = re.sub(r"\bprompt_len=\d+\b", "prompt_len=N", text)
     text = re.sub(r"\btryings\s*=\s*\d+\b", "tryings=N", text)
     text = re.sub(r"(?i)\bretry(?:\s+in)?\s+\d+(?:\.\d+)?\s*(?:s|sec|seconds?)\b", "retry in N seconds", text)
+    # Dynamic disk usage numbers (keep WARNING vs CRITICAL distinct)
+    text = re.sub(r"\b\d+(?:\.\d+)?%\s+full\b", "N% full", text)
+    text = re.sub(r"\(\d+(?:\.\d+)?\s+GB\s+available\s+for\s+non-root\)", "(N GB available for non-root)", text)
     # Collapse multiple whitespaces
     text = re.sub(r"\s+", " ", text).strip()
     return text
@@ -1562,6 +1610,10 @@ async def run_check(
                 all_issues.append(("nl_infrastructure", nl_issues))
             proxy_has_issues = any(i.startswith("Proxy:") for i in nl_issues)
             proxy_ok = False if proxy_has_issues else (True if NL_CHECK_ENABLED else None)
+
+            disk_issues = check_disk_space()
+            if disk_issues:
+                all_issues.append(("host_resources", disk_issues))
 
         await check_stuck_dialogues(apps, state, all_issues)
 

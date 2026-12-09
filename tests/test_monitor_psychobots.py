@@ -8,6 +8,12 @@ from unittest.mock import patch
 import monitor_psychobots as monitor
 
 
+@pytest.fixture(autouse=True)
+def _disable_host_disk_check_by_default(monkeypatch):
+    """Prevent unrelated monitor tests from flaking due to host/CI disk fullness."""
+    monkeypatch.setattr(monitor, "DISK_CHECK_ENABLED", False)
+
+
 def test_proxy_request_kwargs_hides_credentials_from_url():
     kwargs = monitor.proxy_request_kwargs(
         "http://user%40name:pass%25word@185.70.185.209:3128"
@@ -3670,6 +3676,99 @@ async def test_monitor_run_check_deduplication_and_partial_delivery_e2e(tmp_path
     # Pending notification is cleared
     state_recovered = monitor.load_state(state_file)
     assert "issue" not in state_recovered.get("pending_notifications", {})
+
+
+def test_check_disk_space_thresholds_and_signature_dedup(monkeypatch):
+    import shutil
+    from collections import namedtuple
+
+    DiskUsage = namedtuple("usage", ["total", "used", "free"])
+    monkeypatch.setattr(monitor, "DISK_CHECK_ENABLED", True)
+    gb = 1024 ** 3
+
+    # 1. Healthy disk (< 85%) -> no issues
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(151 * gb, 60 * gb, 83 * gb))
+    assert monitor.check_disk_space("/") == []
+
+    # 2. Warning threshold (>= 85% non-root usage, e.g. 125 / (125+18) = 87.4%)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(151 * gb, 125 * gb, 18 * gb))
+    warn_1 = monitor.check_disk_space("/")
+    assert len(warn_1) == 1
+    assert "Disk: WARNING" in warn_1[0]
+
+    # Small drift within WARNING still produces the same normalized signature (no cooldown bypass)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(151 * gb, 126 * gb, 17 * gb))
+    warn_2 = monitor.check_disk_space("/")
+    assert monitor._normalize_issue_for_signature(warn_1[0]) == monitor._normalize_issue_for_signature(warn_2[0])
+
+    # 3. Escalation to CRITICAL (>= 92% non-root usage, e.g. 138 / (138+5) = 96.5%)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(151 * gb, 138 * gb, 5 * gb))
+    crit = monitor.check_disk_space("/")
+    assert len(crit) == 1
+    assert "Disk: CRITICAL" in crit[0]
+    assert monitor._normalize_issue_for_signature(crit[0]) != monitor._normalize_issue_for_signature(warn_1[0])
+
+
+@pytest.mark.asyncio
+async def test_run_check_disk_alert_respects_cooldown_and_escalates_warning_to_critical(tmp_path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+
+    DiskUsage = namedtuple("usage", ["total", "used", "free"])
+    gb = 1024 ** 3
+    state_file = tmp_path / "disk_monitor_state.json"
+    lock_file = tmp_path / "disk_monitor.lock"
+
+    monkeypatch.setattr(monitor, "STATE_FILE", str(state_file))
+    monkeypatch.setattr(monitor, "DEFAULT_LOCK_FILE", str(lock_file))
+    monkeypatch.setattr(monitor, "DISK_CHECK_ENABLED", True)
+    monkeypatch.setattr(monitor, "DISK_CHECK_PATH", "/")
+
+    async def fake_empty_async(*_a, **_k):
+        return []
+
+    async def fake_stuck(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(monitor, "get_bot_apps", lambda *a, **k: [
+        {"name": "tg_autobusbusbot_new", "status": "online", "platform": "telegram", "token": "123:abc", "owner_ids": [1001]}
+    ])
+    monkeypatch.setattr(monitor, "check_db_schema", fake_empty_async)
+    monkeypatch.setattr(monitor, "check_telegram", fake_empty_async)
+    monkeypatch.setattr(monitor, "check_payment_webhooks", fake_empty_async)
+    monkeypatch.setattr(monitor, "check_nl_infrastructure", fake_empty_async)
+    monkeypatch.setattr(monitor, "check_stuck_dialogues", fake_stuck)
+    monkeypatch.setattr(monitor, "read_new_log_errors", lambda *a, **k: [])
+    monkeypatch.setattr(monitor, "get_system_diagnostic_recipients", lambda apps: [1001])
+
+    sent_alerts = []
+
+    async def fake_send_alert(apps, text, recipients=None, delivered_recipients=None):
+        sent_alerts.append(text)
+        if delivered_recipients is not None and recipients:
+            delivered_recipients.update(recipients)
+        return True
+
+    monkeypatch.setattr(monitor, "send_alert", fake_send_alert)
+
+    # 1. Warning level -> sends 1 alert
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(151 * gb, 125 * gb, 18 * gb))
+    assert await monitor.run_check(False) == 1
+    assert len(sent_alerts) == 1
+    assert "host_resources" in sent_alerts[0]
+    assert "Disk: WARNING" in sent_alerts[0]
+
+    # 2. Slightly higher usage still in WARNING -> suppressed by cooldown
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(151 * gb, 126 * gb, 17 * gb))
+    assert await monitor.run_check(False) == 1
+    assert len(sent_alerts) == 1
+
+    # 3. Escalates to CRITICAL -> sends immediate new alert
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(151 * gb, 138 * gb, 5 * gb))
+    assert await monitor.run_check(False) == 1
+    assert len(sent_alerts) == 2
+    assert "Disk: CRITICAL" in sent_alerts[1]
+
 
 
 

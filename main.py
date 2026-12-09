@@ -54,6 +54,19 @@ WEBHOOK_SETUP_RETRIES = int(os.environ.get("WEBHOOK_SETUP_RETRIES", 10))
 WEBHOOK_RETRY_DELAY_SEC = int(os.environ.get("WEBHOOK_RETRY_DELAY_SEC", 15))
 POLLING_TIMEOUT = int(os.environ.get("POLLING_TIMEOUT", 10))
 TELEGRAM_DELIVERY_MODE = os.environ.get("TELEGRAM_DELIVERY_MODE", "auto").strip().lower()
+MAX_BG_RESTARTS = 5
+BG_RESTART_RESET_WINDOW_SECONDS = 300.0
+
+
+def _compute_next_bg_restart_count(
+    previous_count: int,
+    elapsed_seconds: float,
+    *,
+    reset_window_seconds: float = BG_RESTART_RESET_WINDOW_SECONDS,
+) -> int:
+    if elapsed_seconds >= reset_window_seconds:
+        return 1
+    return previous_count + 1
 
 if TELEGRAM_DELIVERY_MODE not in {"auto", "webhook", "polling"}:
     raise ValueError("TELEGRAM_DELIVERY_MODE must be one of: auto, webhook, polling")
@@ -291,10 +304,11 @@ async def on_startup(bot: Bot, dispatcher: Dispatcher):
         'process_mailings': lambda: process_mailings(bot),
     }
     bg_restart_counts: dict[str, int] = {}
-    MAX_BG_RESTARTS = 5
+    bg_started_at: dict[str, float] = {}
 
     def _start_bg_task(name: str):
         task = asyncio.create_task(bg_task_factories[name](), name=name)
+        bg_started_at[name] = asyncio.get_running_loop().time()
         task.add_done_callback(_on_bg_task_done)
         bg_tasks = dispatcher.get('_bg_tasks', {})
         bg_tasks[name] = task
@@ -308,7 +322,13 @@ async def on_startup(bot: Bot, dispatcher: Dispatcher):
             return
         exc = task.exception()
         if exc:
-            count = bg_restart_counts.get(name, 0) + 1
+            started_at = bg_started_at.get(name)
+            elapsed = (
+                asyncio.get_running_loop().time() - started_at
+                if started_at is not None
+                else 0.0
+            )
+            count = _compute_next_bg_restart_count(bg_restart_counts.get(name, 0), elapsed)
             bg_restart_counts[name] = count
             logging.error(f"Background task {name} crashed ({count}/{MAX_BG_RESTARTS}): {exc}", exc_info=exc)
             asyncio.create_task(
