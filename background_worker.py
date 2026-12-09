@@ -4,8 +4,31 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from sqlalchemy import and_, or_, select, update, func
-from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, OperationalError
 from sqlalchemy.orm import selectinload
+
+try:
+    from asyncpg.exceptions import (
+        AdminShutdownError as _AsyncpgAdminShutdownError,
+        CannotConnectNowError as _AsyncpgCannotConnectNowError,
+        ConnectionDoesNotExistError as _AsyncpgConnectionDoesNotExistError,
+        ConnectionFailureError as _AsyncpgConnectionFailureError,
+        CrashShutdownError as _AsyncpgCrashShutdownError,
+        PostgresConnectionError as _AsyncpgPostgresConnectionError,
+        TooManyConnectionsError as _AsyncpgTooManyConnectionsError,
+    )
+
+    _ASYNCPG_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
+        _AsyncpgCannotConnectNowError,
+        _AsyncpgAdminShutdownError,
+        _AsyncpgCrashShutdownError,
+        _AsyncpgConnectionDoesNotExistError,
+        _AsyncpgConnectionFailureError,
+        _AsyncpgPostgresConnectionError,
+        _AsyncpgTooManyConnectionsError,
+    )
+except ImportError:
+    _ASYNCPG_TRANSIENT_ERRORS = ()
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 
@@ -43,26 +66,68 @@ TRANSIENT_DB_RETRY_DELAY = 60
 TRANSIENT_DB_ALERT_THRESHOLD = 5
 
 
+_TRANSIENT_PG_SQLSTATES = frozenset({
+    "08000",  # connection_exception
+    "08003",  # connection_does_not_exist
+    "08006",  # connection_failure
+    "53300",  # too_many_connections
+    "57P01",  # admin_shutdown
+    "57P02",  # crash_shutdown
+    "57P03",  # cannot_connect_now (recovery mode, starting up, shutting down)
+})
+
+_TRANSIENT_DB_MARKERS = (
+    "connection refused",
+    "connection is closed",
+    "underlying connection is closed",
+    "server closed the connection",
+    "connection was closed",
+    "connection reset by peer",
+    "terminating connection",
+    "the database system is in recovery mode",
+    "the database system is starting up",
+    "the database system is shutting down",
+    "the database system is not yet accepting connections",
+    "too many clients already",
+)
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        chain.append(current)
+        for attr in ("orig", "__cause__", "__context__"):
+            nested = getattr(current, attr, None)
+            if isinstance(nested, BaseException) and id(nested) not in seen:
+                stack.append(nested)
+    return chain
+
+
 def _is_transient_db_error(exc: BaseException) -> bool:
-    current: BaseException | None = exc
-    while current is not None:
-        if isinstance(current, (ConnectionRefusedError, InterfaceError, OperationalError)):
+    chain = _iter_exception_chain(exc)
+    for current in chain:
+        if isinstance(
+            current,
+            (ConnectionRefusedError, DisconnectionError, InterfaceError, OperationalError),
+        ):
+            return True
+        if _ASYNCPG_TRANSIENT_ERRORS and isinstance(current, _ASYNCPG_TRANSIENT_ERRORS):
             return True
         if isinstance(current, DBAPIError) and getattr(current, "connection_invalidated", False):
             return True
-        current = current.__cause__ or current.__context__
+        sqlstate = getattr(current, "sqlstate", None) or getattr(current, "pgcode", None)
+        if isinstance(sqlstate, str) and sqlstate.upper() in _TRANSIENT_PG_SQLSTATES:
+            return True
 
-    message = str(exc).lower()
-    transient_markers = (
-        "connection refused",
-        "connection is closed",
-        "underlying connection is closed",
-        "server closed the connection",
-        "connection was closed",
-        "connection reset by peer",
-        "terminating connection",
-    )
-    return any(marker in message for marker in transient_markers)
+    combined_message = " ".join(str(item).lower() for item in chain)
+    return any(marker in combined_message for marker in _TRANSIENT_DB_MARKERS)
 
 
 async def _handle_transient_db_failure(
