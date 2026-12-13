@@ -27,14 +27,21 @@ import max_messenger_bot.storage as max_storage
 import max_messenger_bot.app as max_app_module
 import max_messenger_bot.services.common as max_common
 from max_messenger_bot.models import IncomingMessage, Sender
-from tests.async_drain_helpers import await_max_user_task, cleanup_all_telegram_runtime
+from tests.async_drain_helpers import (
+    assert_global_runtime_idle,
+    await_max_user_task,
+    reset_telegram_runtime_for_test_isolation,
+)
 
 
 @pytest.fixture(autouse=True)
 def clean_single_flight():
     single_flight.clear()
-    yield
-    single_flight.clear()
+    try:
+        yield
+        assert_global_runtime_idle()
+    finally:
+        single_flight.clear()
 
 
 @pytest_asyncio.fixture
@@ -81,12 +88,13 @@ async def db_session(tmp_path, monkeypatch):
     monkeypatch.setattr(max_app_module, "async_session_maker", sessions)
     monkeypatch.setattr(max_common, "async_session_maker", sessions)
 
-    await cleanup_all_telegram_runtime()
+    await reset_telegram_runtime_for_test_isolation()
 
     try:
         yield sessions
+        assert_global_runtime_idle()
     finally:
-        await cleanup_all_telegram_runtime()
+        await reset_telegram_runtime_for_test_isolation()
         await engine.dispose()
 
 

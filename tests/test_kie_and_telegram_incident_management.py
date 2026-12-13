@@ -46,18 +46,22 @@ from database import (
 from ai_integration import AIServiceError, InsufficientBalanceError
 from provider_failures import ProviderFailure
 from tests.async_drain_helpers import (
+    assert_global_runtime_idle,
     await_max_user_task,
     await_telegram_drain,
-    cleanup_all_telegram_runtime,
+    reset_telegram_runtime_for_test_isolation,
 )
 
 
 @pytest_asyncio.fixture(autouse=True)
 async def _isolate_telegram_drain_runtime():
-    """Ensure Telegram drain_runner tasks, buffers, locks, and single_flight leases never leak across tests."""
-    await cleanup_all_telegram_runtime()
-    yield
-    await cleanup_all_telegram_runtime()
+    """Detect leaked drain_runner state/leases before forced cross-test isolation reset."""
+    await reset_telegram_runtime_for_test_isolation()
+    try:
+        yield
+        assert_global_runtime_idle()
+    finally:
+        await reset_telegram_runtime_for_test_isolation()
 
 
 @pytest_asyncio.fixture
