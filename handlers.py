@@ -25323,7 +25323,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             topic_name=topic_name,
             platform="telegram",
             chat_id=message.chat.id,
-            bot_name=getattr(bot, "name", "PsychoBot") or "PsychoBot",
+            bot_name=None,
             bot=bot,
         )
 

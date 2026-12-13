@@ -1845,7 +1845,7 @@ async def run_ai_dialogue_with_image(client: MaxApiClient, chat_id: int, user_id
         user_id=user_id,
         chat_id=chat_id,
         platform="max",
-        bot_name="MaxBot",
+        bot_name=None,
         bot=None,
     )
 
