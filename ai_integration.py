@@ -2497,12 +2497,32 @@ async def get_ai_response(
             prim_cred_scope = get_provider_account_fingerprint(api_key, prim_b_url)
 
             # Check output budget exhausted alert on primary
+            diag = err_meta["diagnostics"]
+            diag_exhausted = (
+                bool(diag.get("output_budget_exhausted"))
+                if isinstance(diag, dict)
+                else bool(getattr(diag, "output_budget_exhausted", False))
+            ) if diag else False
             if (
                 getattr(primary_err, "classification", None) == "output_budget_exhausted"
                 or err_meta["error_classification"] == "output_budget_exhausted"
-                or (err_meta["diagnostics"] and getattr(err_meta["diagnostics"], "output_budget_exhausted", False))
+                or diag_exhausted
             ):
-                diag = err_meta["diagnostics"]
+                diag_finish = (
+                    diag.get("finish_reason", "length")
+                    if isinstance(diag, dict)
+                    else getattr(diag, "finish_reason", "length")
+                ) if diag else "length"
+                diag_vis_len = (
+                    diag.get("visible_content_length", 0)
+                    if isinstance(diag, dict)
+                    else getattr(diag, "visible_content_length", 0)
+                ) if diag else 0
+                diag_reas_len = (
+                    diag.get("reasoning_content_length", 0)
+                    if isinstance(diag, dict)
+                    else getattr(diag, "reasoning_content_length", 0)
+                ) if diag else 0
                 await send_output_budget_exhausted_alert(
                     bot=bot,
                     platform="telegram",
@@ -2510,9 +2530,9 @@ async def get_ai_response(
                     user=user,
                     provider=primary_prov,
                     model=primary_mod,
-                    finish_reason=getattr(diag, "finish_reason", "length") if diag else "length",
-                    visible_content_length=getattr(diag, "visible_content_length", 0) if diag else 0,
-                    reasoning_content_length=getattr(diag, "reasoning_content_length", 0) if diag else 0,
+                    finish_reason=diag_finish or "length",
+                    visible_content_length=diag_vis_len or 0,
+                    reasoning_content_length=diag_reas_len or 0,
                     max_tokens=effective_chat_output_tokens(
                         primary_prov,
                         primary_mod,

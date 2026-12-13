@@ -176,6 +176,16 @@ def is_provider_active_for_bot(config: Any, provider: str) -> bool:
     return any(str(role).strip().lower() in match_set for role in active_roles if role)
 
 
+def _parse_balance_detail_code(detail_code: str | None) -> tuple[str | None, str | None]:
+    """Parse structured 'balance_<rem>_below_<thr>' technical code into numeric strings."""
+    if not detail_code:
+        return None, None
+    m = re.match(r"^balance_(\d+(?:\.\d+)?)_below_(\d+(?:\.\d+)?)$", str(detail_code).strip())
+    if not m:
+        return None, None
+    return m.group(1), m.group(2)
+
+
 def _format_incident_message_text(
     provider: str,
     operation: str,
@@ -186,14 +196,62 @@ def _format_incident_message_text(
     event_type: str,
     fallback_provider: str | None = None,
     fallback_model: str | None = None,
+    *,
+    origin_instance_id: str | None = None,
+    source_instance: dict[str, Any] | None = None,
+    affected_instance_ids: Sequence[str] | None = None,
+    remaining_credits: float | None = None,
+    threshold: float | None = None,
+    failure: ProviderFailure | None = None,
+    http_status: int | None = None,
+    classification_source: str | None = None,
+    occurrence_count: int | None = None,
+    reminder_cycle: int | None = None,
 ) -> str:
-    """Render a strictly structured HTML alert message without user data or raw exception text."""
+    """Render a strictly structured, admin-friendly HTML alert message without user data or raw exception text."""
+    from error_reporting import (
+        _format_safe_technical_meta,
+        _lowercase_first,
+        _resolve_failure_flags,
+        describe_admin_action,
+        describe_error_classification,
+        format_affected_bots_line,
+        format_bot_identity_line,
+        format_operation_label,
+        resolve_notification_bot_identity,
+    )
+
     p_esc = html.escape(str(provider).upper())
     op_esc = html.escape(str(operation))
-    mod_esc = html.escape(str(model_scope))
+    op_label = html.escape(format_operation_label(operation))
+    raw_model = str(model_scope or "").strip()
+    mod_display = "все модели / не указана" if raw_model in ("", "*") else raw_model
+    mod_esc = html.escape(mod_display)
     safe_code = sanitize_technical_code(detail_code, classification=incident_type, default="unspecified")
     code_esc = html.escape(safe_code)
     time_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    bot_display, platform_norm = resolve_notification_bot_identity(
+        origin_instance_id=origin_instance_id,
+        source_instance=source_instance,
+    )
+    bot_line = format_bot_identity_line(bot_display, platform_norm)
+
+    header_platform = platform_norm
+    if affected_instance_ids and len(affected_instance_ids) > 1:
+        bot_line = format_affected_bots_line(
+            affected_instance_ids,
+            fallback_bot_display=bot_display,
+            fallback_platform=platform_norm,
+        )
+        seen_plats: list[str] = []
+        for aid in affected_instance_ids:
+            _, p_item = resolve_notification_bot_identity(origin_instance_id=str(aid))
+            if p_item and p_item not in seen_plats:
+                seen_plats.append(p_item)
+        if seen_plats:
+            header_platform = " / ".join(seen_plats)
+    header_prefix = f"[{header_platform}] " if header_platform else ""
 
     safe_inc_type = canonical_classification(incident_type)
     if not safe_inc_type or safe_inc_type == "unknown":
@@ -202,49 +260,151 @@ def _format_incident_message_text(
         else:
             safe_inc_type = "provider_failure"
     inc_type_esc = html.escape(safe_inc_type)
+    eff_http = http_status if http_status is not None else (getattr(failure, "http_status", None) if failure is not None else None)
+    eff_source = classification_source or (getattr(failure, "classification_source", None) if failure is not None else None)
+    reason_desc = describe_error_classification(
+        safe_inc_type,
+        failure=failure,
+        detail_code=safe_code,
+        provider=provider,
+        http_status=eff_http,
+        evidence_tier=evidence_tier,
+        classification_source=eff_source,
+    )
+    reason_lower = _lowercase_first(reason_desc)
+    is_operator_action, _, _, _ = _resolve_failure_flags(
+        safe_inc_type,
+        failure=failure,
+        detail_code=safe_code,
+        evidence_tier=evidence_tier,
+        classification_source=eff_source,
+    )
+    extra_tech = _format_safe_technical_meta(
+        failure=failure,
+        detail_code=None,
+        http_status=eff_http,
+        classification=safe_inc_type,
+        err_type_str=safe_code,
+    )
+    extra_tech_suffix = f" | {extra_tech}" if extra_tech else ""
 
     if incident_type == "low_credit_warning":
+        rem_str = f"{remaining_credits:.2f}" if remaining_credits is not None else None
+        thr_str = f"{threshold:.2f}" if threshold is not None else None
+        if rem_str is None or thr_str is None:
+            parsed_rem, parsed_thr = _parse_balance_detail_code(safe_code)
+            rem_str = rem_str or parsed_rem
+            thr_str = thr_str or parsed_thr
+
         if event_type == "resolved":
+            if rem_str is not None and thr_str is not None:
+                balance_summary = (
+                    f"Баланс превысил порог предупреждения — текущий остаток: "
+                    f"<code>{html.escape(rem_str)}</code> кредитов (порог: <code>{html.escape(thr_str)}</code>)."
+                )
+            else:
+                balance_summary = "Баланс превысил порог предупреждения."
             return (
-                f"✅ <b>Баланс {p_esc} пополнен</b>\n\n"
-                f"Провайдер: <code>{p_esc}</code>\n"
-                f"Время: <code>{time_str}</code>\n"
-                f"Статус: Баланс превысил порог предупреждения."
+                f"✅ <b>{header_prefix}Баланс {p_esc} пополнен</b>\n\n"
+                f"<b>Бот:</b> {bot_line}\n"
+                f"<b>Операция:</b> {op_label}\n"
+                f"<b>Что произошло:</b> {balance_summary}\n"
+                f"<b>Провайдер:</b> <code>{p_esc}</code> (все операции этого аккаунта)\n"
+                f"<b>Последствия:</b> Предупреждение о низком балансе снято, ограничений по порогу баланса сейчас нет.\n"
+                f"<b>Что делать:</b> Вмешательство администратора не требуется.\n\n"
+                f"<i>Технические детали:</i>\n"
+                f"Время: <code>{time_str}</code>"
             )
+
         if event_type == "repeat_reminder":
+            if rem_str is not None and thr_str is not None:
+                balance_summary = (
+                    f"Баланс остается ниже порога предупреждения "
+                    f"(остаток: <code>{html.escape(rem_str)}</code> кредитов, порог: <code>{html.escape(thr_str)}</code>)."
+                )
+            else:
+                balance_summary = "Баланс остается ниже порога предупреждения."
             return (
-                f"⏰ <b>Напоминание: низкий баланс {p_esc}</b>\n\n"
-                f"Провайдер: <code>{p_esc}</code>\n"
-                f"Код: <code>{code_esc}</code>\n"
-                f"Время: <code>{time_str}</code>\n"
-                f"Статус: Баланс остается ниже порога предупреждения."
+                f"⏰ <b>{header_prefix}Напоминание: низкий баланс {p_esc}</b>\n\n"
+                f"<b>Бот:</b> {bot_line}\n"
+                f"<b>Операция:</b> {op_label}\n"
+                f"<b>Что произошло:</b> {balance_summary}\n"
+                f"<b>Провайдер:</b> <code>{p_esc}</code> (все операции этого аккаунта)\n"
+                f"<b>Последствия:</b> Риск остановки запросов через {p_esc} сохраняется до пополнения баланса.\n"
+                f"<b>Что делать:</b> Требуется вмешательство администратора: пополните баланс аккаунта {p_esc}.\n\n"
+                f"<i>Технические детали:</i>\n"
+                f"Код: <code>{code_esc}</code> | Время: <code>{time_str}</code>"
             )
+
+        if rem_str is not None and thr_str is not None:
+            balance_summary = (
+                f"Баланс {p_esc} снизился до <code>{html.escape(rem_str)}</code> кредитов "
+                f"(порог предупреждения: <code>{html.escape(thr_str)}</code>)."
+            )
+        else:
+            balance_summary = f"Баланс {p_esc} опустился ниже порога предупреждения."
         return (
-            f"⚠️ <b>Предупреждение {p_esc}: низкий баланс</b>\n\n"
-            f"Провайдер: <code>{p_esc}</code>\n"
-            f"Код: <code>{code_esc}</code>\n"
-            f"Время: <code>{time_str}</code>"
+            f"⚠️ <b>{header_prefix}Предупреждение {p_esc}: низкий баланс</b>\n\n"
+            f"<b>Бот:</b> {bot_line}\n"
+            f"<b>Операция:</b> {op_label}\n"
+            f"<b>Что произошло:</b> {balance_summary}\n"
+            f"<b>Провайдер:</b> <code>{p_esc}</code> (все операции этого аккаунта)\n"
+            f"<b>Последствия:</b> Провайдер пока продолжает работать, но при обнулении баланса запросы через {p_esc} перестанут выполняться.\n"
+            f"<b>Что делать:</b> Требуется вмешательство администратора: пополните баланс аккаунта {p_esc} заранее.\n\n"
+            f"<i>Технические детали:</i>\n"
+            f"Код: <code>{code_esc}</code> | Время: <code>{time_str}</code>"
         )
 
     if event_type == "resolved":
+        prev_reason = (
+            f" («{html.escape(reason_lower)}»)"
+            if safe_inc_type != "provider_failure"
+            else ""
+        )
         return (
-            f"✅ <b>AI-провайдер восстановил работу</b>\n\n"
-            f"Провайдер: <code>{p_esc}</code>\n"
-            f"Канал: <code>{op_esc}</code>\n"
-            f"Модель: <code>{mod_esc}</code>\n"
-            f"Время: <code>{time_str}</code>\n"
-            f"Статус: Работоспособность подтверждена успешной операцией."
+            f"✅ <b>{header_prefix}AI-провайдер восстановил работу</b>\n\n"
+            f"<b>Бот:</b> {bot_line}\n"
+            f"<b>Операция:</b> {op_label}\n"
+            f"<b>Что произошло:</b> После ранее зафиксированного сбоя{prev_reason} подтверждено успешное выполнение AI-запроса для этой операции.\n"
+            f"<b>Провайдер и модель:</b> <code>{p_esc}</code> / <code>{mod_esc}</code> ✅\n"
+            f"<b>Последствия:</b> Активный инцидент для указанной операции и модели закрыт по факту успешного выполнения запроса (это не гарантирует стабильность по другим операциям и моделям).\n"
+            f"<b>Что делать:</b> Срочное вмешательство администратора не требуется; если сбой повторится, придёт новое уведомление.\n\n"
+            f"<i>Технические детали:</i>\n"
+            f"Канал: <code>{op_esc}</code> | Предыдущий сбой: <code>{inc_type_esc}</code> | Код: <code>{code_esc}</code>\n"
+            f"Время: <code>{time_str}</code>"
         )
 
     if event_type == "fallback_used" and fallback_provider:
         fb_p_esc = html.escape(str(fallback_provider).upper())
         fb_m_esc = html.escape(str(fallback_model or "—"))
+        admin_action = html.escape(
+            describe_admin_action(
+                safe_inc_type,
+                failure=failure,
+                detail_code=safe_code,
+                fallback_succeeded=True,
+                provider=provider,
+                evidence_tier=evidence_tier,
+                classification_source=eff_source,
+            )
+        )
+        if is_operator_action:
+            fb_consequence = (
+                "Ответ от резервного AI-провайдера получен успешно, но основной провайдер остаётся неисправным."
+            )
+        else:
+            fb_consequence = "Ответ от резервного AI-провайдера получен успешно."
         return (
-            f"⚠️ <b>Основной AI-провайдер дал сбой — использован резервный</b>\n\n"
-            f"Основной: <code>{p_esc}</code> (<code>{mod_esc}</code>)\n"
-            f"Сбой: <code>{code_esc}</code> ({inc_type_esc})\n"
-            f"Резервный: <code>{fb_p_esc}</code> (<code>{fb_m_esc}</code>) — ✅ Ответ получен\n"
-            f"Канал: <code>{op_esc}</code>\n"
+            f"⚠️ <b>{header_prefix}Основной AI-провайдер дал сбой — использован резервный</b>\n\n"
+            f"<b>Бот:</b> {bot_line}\n"
+            f"<b>Операция:</b> {op_label}\n"
+            f"<b>Что произошло:</b> Основной AI-провайдер не сработал — {html.escape(reason_lower)}. Бот автоматически переключился на резервный провайдер.\n"
+            f"<b>Основной:</b> <code>{p_esc}</code> / <code>{mod_esc}</code> ❌\n"
+            f"<b>Резервный:</b> <code>{fb_p_esc}</code> / <code>{fb_m_esc}</code> ✅\n"
+            f"<b>Последствия:</b> {fb_consequence}\n"
+            f"<b>Что делать:</b> {admin_action}\n\n"
+            f"<i>Технические детали:</i>\n"
+            f"Канал: <code>{op_esc}</code> | Классификация: <code>{inc_type_esc}</code> | Код: <code>{code_esc}</code>{extra_tech_suffix}\n"
             f"Время: <code>{time_str}</code>"
         )
 
@@ -253,22 +413,59 @@ def _format_incident_message_text(
         if evidence_tier == "CONFIRMED_STRUCTURED"
         else "На основе ответа провайдера"
     )
-
-    prefix = (
-        "🚨 <b>Сбой AI-провайдера</b>"
-        if event_type == "opened"
-        else "⏰ <b>Напоминание: Сбой AI-провайдера сохраняется</b>"
+    admin_action = html.escape(
+        describe_admin_action(
+            safe_inc_type,
+            failure=failure,
+            detail_code=safe_code,
+            fallback_succeeded=False,
+            provider=provider,
+            evidence_tier=evidence_tier,
+            classification_source=eff_source,
+        )
     )
+    if is_operator_action and "Требуется вмешательство оператора" not in admin_action:
+        admin_action = f"Требуется вмешательство оператора: {_lowercase_first(admin_action)}"
+
+    if event_type == "opened":
+        prefix = f"🚨 <b>{header_prefix}Сбой AI-провайдера</b>"
+        what_happened = f"{html.escape(reason_desc)}."
+        consequence = (
+            f"Зафиксирован сбой при обращении к провайдеру {p_esc} для этой операции; "
+            f"последующие запросы по этой операции могут завершаться ошибкой до устранения причины "
+            f"(если настроен резервный провайдер, бот может переключиться на него)."
+        )
+    else:
+        prefix = f"⏰ <b>{header_prefix}Напоминание: Сбой AI-провайдера сохраняется</b>"
+        what_happened = f"Активный инцидент провайдера не закрыт — {html.escape(reason_lower)}."
+        count_hint = (
+            f" (зафиксировано сбоев: {int(occurrence_count)})"
+            if isinstance(occurrence_count, int) and occurrence_count > 0
+            else ""
+        )
+        consequence = (
+            f"После открытия инцидента успешного выполнения этой операции через {p_esc} не зафиксировано{count_hint}; "
+            f"запросы по этой операции могут по-прежнему завершаться ошибкой до устранения причины."
+        )
+
+    cycle_suffix = (
+        f" | Цикл: <code>{int(reminder_cycle)}</code>"
+        if isinstance(reminder_cycle, int) and reminder_cycle > 0
+        else ""
+    )
+
     return (
         f"{prefix}\n\n"
-        f"Провайдер: <code>{p_esc}</code>\n"
-        f"Канал: <code>{op_esc}</code>\n"
-        f"Модель: <code>{mod_esc}</code>\n"
-        f"Тип сбоя: <code>{inc_type_esc}</code>\n"
-        f"Код: <code>{code_esc}</code>\n"
-        f"Уровень: {tier_label}\n"
-        f"Время: <code>{time_str}</code>\n\n"
-        f"Требуется вмешательство оператора."
+        f"<b>Бот:</b> {bot_line}\n"
+        f"<b>Операция:</b> {op_label}\n"
+        f"<b>Что произошло:</b> {what_happened}\n"
+        f"<b>Провайдер и модель:</b> <code>{p_esc}</code> / <code>{mod_esc}</code> ❌\n"
+        f"<b>Последствия:</b> {consequence}\n"
+        f"<b>Что делать:</b> {admin_action}\n\n"
+        f"<i>Технические детали:</i>\n"
+        f"Канал: <code>{op_esc}</code> | Тип сбоя: <code>{inc_type_esc}</code>\n"
+        f"Код: <code>{code_esc}</code>{extra_tech_suffix} | Уровень: {tier_label}{cycle_suffix}\n"
+        f"Время: <code>{time_str}</code>"
     )
 
 
@@ -546,6 +743,8 @@ async def _record_ai_provider_failure_impl(
                     occurrence_count=AIProviderIncidentModel.occurrence_count + 1,
                     last_seen_at=now,
                     detail_code=det_code,
+                    http_status=getattr(failure, "http_status", None),
+                    classification_source=getattr(failure, "classification_source", existing.classification_source),
                 )
             )
         else:
@@ -607,6 +806,11 @@ async def _record_ai_provider_failure_impl(
                     event_type=event_type,
                     fallback_provider=fallback_provider,
                     fallback_model=fallback_model,
+                    origin_instance_id=origin_instance_id,
+                    source_instance=source_def,
+                    failure=failure,
+                    http_status=getattr(failure, "http_status", None),
+                    classification_source=getattr(failure, "classification_source", None),
                 )
                 for admin_id in admin_ids:
                     if not is_valid_telegram_user_id(admin_id):
@@ -813,6 +1017,10 @@ async def _record_ai_operation_success_impl(
                     detail_code=inc.detail_code or "recovered",
                     evidence_tier=inc.evidence_tier,
                     event_type="resolved",
+                    origin_instance_id=inc.origin_instance_id,
+                    source_instance=source_def if inc.origin_instance_id == origin_instance_id else None,
+                    http_status=inc.http_status,
+                    classification_source=inc.classification_source,
                 )
                 for admin_id in admin_ids:
                     if not is_valid_telegram_user_id(admin_id):
@@ -1170,10 +1378,18 @@ async def record_low_credit_warning(
                 inc = existing
 
             admin_ids = await resolve_target_admin_ids(companion_def, current_instance=current_inst, session=session)
-            msg_text = (
-                f"⚠️ <b>Предупреждение {prov_norm}: низкий баланс</b>\n\n"
-                f"Баланс {prov_norm} снизился до <code>{remaining_credits:.2f}</code> кредитов "
-                f"(порог предупреждения: <code>{threshold:.2f}</code>)."
+            msg_text = _format_incident_message_text(
+                provider=prov_norm,
+                operation="account",
+                model_scope="*",
+                incident_type="low_credit_warning",
+                detail_code=f"balance_{remaining_credits:.2f}_below_{threshold:.2f}",
+                evidence_tier="CONFIRMED_STRUCTURED",
+                event_type="opened",
+                origin_instance_id=origin_id,
+                source_instance=current_inst,
+                remaining_credits=remaining_credits,
+                threshold=threshold,
             )
             for admin_id in admin_ids:
                 if not is_valid_telegram_user_id(admin_id):
@@ -1276,10 +1492,18 @@ async def resolve_low_credit_warning(
             )
 
             admin_ids = await resolve_target_admin_ids(companion_def, current_instance=current_inst, session=session)
-            msg_text = (
-                f"✅ <b>Баланс {prov_norm} пополнен</b>\n\n"
-                f"Текущий остаток: <code>{remaining_credits:.2f}</code> кредитов "
-                f"(порог: <code>{threshold:.2f}</code>)."
+            msg_text = _format_incident_message_text(
+                provider=prov_norm,
+                operation="account",
+                model_scope="*",
+                incident_type="low_credit_warning",
+                detail_code="recovered",
+                evidence_tier="CONFIRMED_STRUCTURED",
+                event_type="resolved",
+                origin_instance_id=primary_inc.origin_instance_id,
+                affected_instance_ids=[inc.origin_instance_id for inc in active_incs],
+                remaining_credits=remaining_credits,
+                threshold=threshold,
             )
             for admin_id in admin_ids:
                 if not is_valid_telegram_user_id(admin_id):
@@ -1610,6 +1834,11 @@ async def check_incident_repeat_reminders(
                     detail_code=inc.detail_code or "persisting",
                     evidence_tier=inc.evidence_tier,
                     event_type="repeat_reminder",
+                    origin_instance_id=inc.origin_instance_id,
+                    http_status=inc.http_status,
+                    classification_source=inc.classification_source,
+                    occurrence_count=inc.occurrence_count,
+                    reminder_cycle=new_cycle,
                 )
 
                 for admin_id in admin_ids:

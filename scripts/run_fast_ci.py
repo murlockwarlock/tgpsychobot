@@ -110,6 +110,19 @@ MODULE_TEST_MAPPINGS: dict[str, list[str]] = {
     "ai_integration.py": [
         "tests/test_ai_terminal_failure_retry.py",
         "tests/test_ai_request_builder_parity.py",
+        "tests/test_ai_notification_quality.py",
+    ],
+    "error_reporting.py": [
+        "tests/test_error_reporting.py",
+        "tests/test_ai_notification_quality.py",
+    ],
+    "ai_incident_manager.py": [
+        "tests/test_ai_notification_quality.py",
+        "tests/test_notification_routing_isolation.py",
+    ],
+    "provider_failures.py": [
+        "tests/test_provider_failure_contract.py",
+        "tests/test_ai_notification_quality.py",
     ],
 }
 

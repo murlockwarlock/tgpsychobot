@@ -1746,21 +1746,41 @@ async def get_ai_response(
             prim_cred_scope = get_provider_account_fingerprint(prim_api_k, prim_b_url)
 
             # Check output budget exhausted alert on primary
+            diag = err_meta["diagnostics"]
+            diag_exhausted = (
+                bool(diag.get("output_budget_exhausted"))
+                if isinstance(diag, dict)
+                else bool(getattr(diag, "output_budget_exhausted", False))
+            ) if diag else False
             if (
                 getattr(primary_err, "classification", None) == "output_budget_exhausted"
                 or err_meta["error_classification"] == "output_budget_exhausted"
-                or (err_meta["diagnostics"] and getattr(err_meta["diagnostics"], "output_budget_exhausted", False))
+                or diag_exhausted
             ):
-                diag = err_meta["diagnostics"]
+                diag_finish = (
+                    diag.get("finish_reason", "length")
+                    if isinstance(diag, dict)
+                    else getattr(diag, "finish_reason", "length")
+                ) if diag else "length"
+                diag_vis_len = (
+                    diag.get("visible_content_length", 0)
+                    if isinstance(diag, dict)
+                    else getattr(diag, "visible_content_length", 0)
+                ) if diag else 0
+                diag_reas_len = (
+                    diag.get("reasoning_content_length", 0)
+                    if isinstance(diag, dict)
+                    else getattr(diag, "reasoning_content_length", 0)
+                ) if diag else 0
                 await send_output_budget_exhausted_alert(
                     bot=None,
                     platform="max",
                     user_id=user_id,
                     provider=primary_prov,
                     model=primary_mod,
-                    finish_reason=getattr(diag, "finish_reason", "length") if diag else "length",
-                    visible_content_length=getattr(diag, "visible_content_length", 0) if diag else 0,
-                    reasoning_content_length=getattr(diag, "reasoning_content_length", 0) if diag else 0,
+                    finish_reason=diag_finish or "length",
+                    visible_content_length=diag_vis_len or 0,
+                    reasoning_content_length=diag_reas_len or 0,
                     max_tokens=effective_chat_output_tokens(
                         primary_prov,
                         primary_mod,
@@ -3232,7 +3252,7 @@ async def analyze_image(
             topic_id=active_topic_id,
             topic_name=getattr(user.current_topic, "name", None) if user.current_topic else None,
             platform="max",
-            bot_name=execution_context.bot_name or "MaxBot",
+            bot_name=execution_context.bot_name,
             bot=execution_context.bot,
             full_name=getattr(user, "name", None) or getattr(user, "first_name", None),
             username=getattr(user, "username", None),
@@ -4136,7 +4156,6 @@ async def analyze_image(
                     vis_attempt_started = fb_started_at if inc_fb else prim_started_at
                     await send_terminal_ai_failure_alert(
                         bot=execution_context.bot,
-                        title="Терминальный сбой анализа изображения",
                         user=execution_context,
                         dialogue_id=execution_context.dialogue_id,
                         topic_id=execution_context.topic_id,

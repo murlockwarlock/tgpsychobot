@@ -124,6 +124,890 @@ _ERROR_CLASS_DESCRIPTIONS = {
     "unknown": "Неизвестная ошибка",
 }
 
+_GENERIC_PLACEHOLDER_BOT_NAMES: frozenset[str] = frozenset({
+    "tgpsychobot",
+    "psychobot",
+    "maxbot",
+})
+
+_OPERATION_LABELS: dict[str, str] = {
+    "chat": "Текстовый диалог",
+    "vision": "Анализ изображения",
+    "vision_orchestrator": "Анализ изображения",
+    "transcription": "Распознавание речи (транскрибация)",
+    "voice_transcription": "Распознавание речи (транскрибация)",
+    "voice_transcription_balance": "Распознавание речи (транскрибация)",
+    "voice_handler_unexpected": "Обработка голосового сообщения",
+    "image_generation": "Генерация изображения",
+    "image_edit": "Редактирование изображения",
+    "edit_image": "Редактирование изображения",
+    "account": "Баланс и аккаунт AI-провайдера",
+    "check_credit_balance": "Проверка баланса AI-провайдера",
+    "followup": "Автоматическое продолжение диалога",
+    "ai_provider_fallback": "Текстовый диалог (переключение на резерв)",
+    "process_buffered_messages": "Текстовый диалог",
+    "process_buffered_messages_unexpected": "Текстовый диалог",
+    "process_user_prompt": "Текстовый диалог",
+    "process_user_prompt_balance": "Текстовый диалог",
+    "process_user_prompt_unexpected": "Текстовый диалог",
+    "card_interpretation": "Интерпретация карт",
+    "buffered_card_interpretation": "Интерпретация карт",
+    "message_card_interpretation": "Интерпретация карт",
+}
+
+_AI_PROVIDER_NAMES: frozenset[str] = frozenset({
+    "deepseek",
+    "openai",
+    "openrouter",
+    "gemini",
+    "claude",
+    "anthropic",
+    "kie",
+    "perplexity",
+    "deepgram",
+    "groq",
+})
+
+_ERROR_CLASS_ADMIN_GUIDANCE: dict[str, str] = {
+    "auth": "Требуется вмешательство оператора: проверьте и обновите API-ключ провайдера в настройках ИИ бота.",
+    "permission": "Требуется вмешательство оператора: проверьте права доступа (scopes/роли) API-ключа и разрешения аккаунта у провайдера.",
+    "forbidden_geo": "Требуется вмешательство оператора: проверьте регион доступа, разрешённые IP и настройки прокси для этого провайдера.",
+    "insufficient_balance_quota": "Требуется вмешательство оператора: пополните баланс, проверьте кредиты или лимиты расходов (spend limit / квоту) в кабинете провайдера.",
+    "invalid_model_or_resource": "Требуется вмешательство оператора: выбранная модель недоступна или отключена — выберите актуальную модель в настройках ИИ бота.",
+    "configuration": "Требуется вмешательство оператора: проверьте настройки ИИ бота — выбранного провайдера, модель, API-ключ и параметры запроса.",
+    "timeout": "Если случай единичный — срочных действий не требуется. Если повторяется — проверьте доступность провайдера, прокси и настройте резервный провайдер.",
+    "network_connection": "Если случай единичный — срочных действий не требуется. Если повторяется — проверьте сетевую доступность провайдера и прокси или переключите провайдера в настройках ИИ.",
+    "network_ssl": "Если случай единичный — срочных действий не требуется. Если повторяется — проверьте SSL/TLS-соединение и прокси до провайдера.",
+    "proxy_error": "Требуется проверка: проверьте работоспособность и параметры прокси-сервера для этого провайдера.",
+    "rate_limit": "Провайдер временно ограничил частоту запросов (пополнение баланса не требуется). Если случай единичный — повторите запрос чуть позже; если повторяется — проверьте лимиты частоты (RPM/TPM) или подключите резервный провайдер.",
+    "provider_overloaded": "Провайдер временно перегружен; обычно проходит само. При длительной проблеме переключите основного провайдера в настройках ИИ.",
+    "provider_unavailable": "Сервис провайдера временно недоступен. При затяжном сбое проверьте статус провайдера или переключите провайдера в настройках ИИ.",
+    "provider_5xx": "Внутренний сбой на стороне провайдера; обычно временный. Если повторяется — проверьте статус сервиса или переключите провайдера в настройках ИИ.",
+    "empty_response": "Если случай единичный — срочных действий не требуется. Если повторяется — откройте «Логи запросов ИИ» в админке бота и проверьте выбранную модель.",
+    "invalid_response": "Если случай единичный — срочных действий не требуется. Если повторяется — откройте «Логи запросов ИИ» и проверьте совместимость выбранной модели в настройках ИИ.",
+    "output_budget_exhausted": "Если случай единичный — срочных действий не требуется. Если повторяется — откройте «Логи запросов ИИ», проверьте лимит max_tokens или выберите другую модель в настройках ИИ бота.",
+    "context_limit": "Запрос превысил допустимый размер контекста модели. Если повторяется — сократите системный промпт или глубину истории диалога.",
+    "content_policy": "Если случай единичный — срочных действий не требуется (сработал фильтр контента провайдера, это не поломка аккаунта или ключа). При частых срабатываниях проверьте системный промпт.",
+    "provider_rejection": "Откройте «Логи запросов ИИ» и проверьте параметры запроса и выбранную модель в настройках ИИ бота.",
+    "invalid_request": "Проверьте выбранную модель и параметры ИИ (температуру, лимиты, формат запроса) в настройках бота и разделе «Логи запросов ИИ».",
+    "cancelled": "Если случай единичный — срочных действий не требуется. Если повторяется — проверьте раздел «Логи запросов ИИ», таймауты и стабильность соединения.",
+    "application_internal": "Требуется проверка разработчиком: произошла внутренняя ошибка обработки. Откройте «Логи запросов ИИ» и логи сервера.",
+    "unknown": "Срочных действий не требуется при единичном случае. Для точной диагностики откройте «Логи запросов ИИ» в админке бота; при повторении проверьте состояние провайдера или обратитесь к разработчику.",
+}
+
+_FALLBACK_CLASS_ADMIN_GUIDANCE: dict[str, str] = {
+    "auth": "Требуется вмешательство оператора: основной провайдер остаётся неисправным — проверьте и обновите его API-ключ в настройках ИИ бота.",
+    "permission": "Требуется вмешательство оператора: основной провайдер остаётся недоступным — проверьте права доступа (scopes/роли) его API-ключа и аккаунта.",
+    "forbidden_geo": "Требуется вмешательство оператора: доступ к основному провайдеру ограничен по IP или региону — проверьте прокси или смените основного провайдера.",
+    "insufficient_balance_quota": "Требуется вмешательство оператора: пополните баланс или проверьте лимиты/квоту основного провайдера, иначе запросы будут постоянно уходить на резерв.",
+    "invalid_model_or_resource": "Требуется вмешательство оператора: модель основного провайдера недоступна — выберите актуальную модель в настройках ИИ бота.",
+    "configuration": "Требуется вмешательство оператора: проверьте настройки основного провайдера, модель, параметры и API-ключ в настройках ИИ бота.",
+    "timeout": "Срочных действий не требуется, если это разовый случай. Если повторяется — проверьте доступность основного провайдера и работу прокси.",
+    "network_connection": "Срочных действий не требуется при единичном сбое. Если повторяется — проверьте сетевую доступность и прокси для основного провайдера.",
+    "network_ssl": "Срочных действий не требуется при единичном сбое. Если повторяется — проверьте SSL/TLS-соединение и прокси до основного провайдера.",
+    "proxy_error": "Срочных действий не требуется при единичном сбое. Если повторяется — проверьте работу прокси-сервера для основного провайдера.",
+    "rate_limit": "Срочных действий не требуется при разовом всплеске нагрузки (пополнение баланса не требуется). Если повторяется — проверьте тарифные лимиты частоты (RPM/TPM) основного провайдера.",
+    "provider_overloaded": "Срочных действий не требуется — перегрузка на стороне основного провайдера обычно временная. Если затянется — проверьте его статус.",
+    "provider_unavailable": "Срочных действий не требуется при кратковременном сбое. Если повторяется — проверьте статус основного провайдера.",
+    "provider_5xx": "Срочных действий не требуется — сбой на стороне серверов основного провайдера обычно временный. При повторении проверьте его статус.",
+    "empty_response": "Срочных действий не требуется, если это разовый случай. Если повторяется — откройте «Логи запросов ИИ» в админке бота и проверьте выбранную модель основного провайдера.",
+    "invalid_response": "Срочных действий не требуется при единичном сбое. Если повторяется — откройте «Логи запросов ИИ» и проверьте выбранную модель основного провайдера.",
+    "output_budget_exhausted": "Если случай единичный — срочных действий не требуется. Если повторяется — откройте «Логи запросов ИИ», проверьте лимит max_tokens или модель основного провайдера в настройках ИИ.",
+    "context_limit": "Срочных действий не требуется при единичном случае. Если повторяется — проверьте длину промпта и историю диалога.",
+    "content_policy": "Срочных действий не требуется — сработал фильтр контента основного провайдера (это не поломка аккаунта или ключа). При частых срабатываниях проверьте промпт.",
+    "provider_rejection": "Срочных действий не требуется при единичном случае. Если повторяется — откройте «Логи запросов ИИ» и проверьте настройки основного провайдера.",
+    "invalid_request": "Если повторяется — откройте «Логи запросов ИИ» и проверьте параметры запроса и модель основного провайдера в настройках ИИ.",
+    "cancelled": "Срочных действий не требуется при единичном сбое. Если повторяется — проверьте «Логи запросов ИИ», таймауты и стабильность сети.",
+    "application_internal": "Рекомендуется проверить «Логи запросов ИИ» и логи сервера — возможна внутренняя ошибка обработки основного провайдера.",
+    "unknown": "Срочных действий не требуется, если это единичный случай. Для точной диагностики откройте «Логи запросов ИИ» в админке бота.",
+}
+
+_NON_OPERATOR_DETAIL_CODES: frozenset[str] = frozenset({
+    "openrouter_in_flight_budget",
+})
+
+_SPEND_LIMIT_DETAIL_CODES: frozenset[str] = frozenset({
+    "spend_limit",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+    "billing_or_spend_limit",
+})
+
+_QUOTA_DETAIL_CODES: frozenset[str] = frozenset({
+    "quota_exceeded",
+    "insufficient_quota",
+})
+
+_CREDIT_BALANCE_DETAIL_CODES: frozenset[str] = frozenset({
+    "credit_balance_exhausted",
+    "payment_required",
+    "billing_error",
+    "billing_or_credit_exhaustion",
+    "asr_payment_required",
+    "insufficient_balance",
+    "402",
+})
+
+_IMAGE_INPUT_DETAIL_CODES: frozenset[str] = frozenset({
+    "invalid_image",
+    "image_too_large",
+    "image_too_small",
+    "unsupported_image_format",
+    "image_not_found",
+    "image_download_failed",
+})
+
+_PERPLEXITY_PENDING_DETAIL_CODES: frozenset[str] = frozenset({
+    "queued",
+    "in_progress",
+})
+
+_SAFE_EXTRA_DETAIL_CODES: frozenset[str] = frozenset({
+    "queued",
+    "in_progress",
+    "incomplete",
+})
+
+
+def _extract_provider_failure(err_target: Any) -> Any | None:
+    """Extract an existing typed ProviderFailure from an object or exception chain without inventing one."""
+    from provider_failures import ProviderFailure
+
+    if isinstance(err_target, ProviderFailure):
+        return err_target
+    if isinstance(err_target, BaseException):
+        for item in exception_chain(err_target, include_context=True):
+            if isinstance(item, ProviderFailure):
+                return item
+            attached = getattr(item, "failure", None)
+            if isinstance(attached, ProviderFailure):
+                return attached
+    return None
+
+
+def _format_retry_after_seconds(value: float | int | None) -> str | None:
+    """Format retry_after_seconds safely as a concise Russian-friendly number string."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not (num > 0) or num == float("inf") or num != num:
+        return None
+    if num >= 10 or abs(num - round(num)) < 0.05:
+        return str(int(round(num)))
+    return f"{num:.1f}"
+
+
+def _extract_kie_stage_hint(
+    provider: str | None,
+    *,
+    failure: Any = None,
+    operation: str | None = None,
+) -> str:
+    """Return a strict allowlisted Russian sub-stage label for KIE async/multistage operations."""
+    eff_provider = str(provider or (getattr(failure, "provider", None) if failure is not None else "") or "").strip().lower()
+    if eff_provider != "kie":
+        return ""
+    raw_op = str(
+        (getattr(failure, "operation", None) if failure is not None else "")
+        or operation
+        or ""
+    ).strip().lower()
+    if not raw_op:
+        return ""
+    if "upload" in raw_op or "загрузки файла" in raw_op:
+        return "этап загрузки файла в KIE"
+    if "task creation" in raw_op or "createtask" in raw_op or "создания задачи" in raw_op:
+        return "этап создания асинхронной задачи KIE"
+    if "polling" in raw_op or "recordinfo" in raw_op or "task failed" in raw_op:
+        return "этап выполнения асинхронной задачи KIE"
+    if "image_download" in raw_op or "download" in raw_op:
+        return "этап скачивания результата из KIE"
+    if "multimodal" in raw_op:
+        return "этап KIE Multimodal API"
+    if "chat api" in raw_op:
+        return "этап KIE Chat API"
+    return ""
+
+
+def _resolve_failure_flags(
+    classification: str | None,
+    *,
+    failure: Any = None,
+    detail_code: str | None = None,
+    operator_action_required: bool | None = None,
+    retryable: bool | None = None,
+    transient: bool | None = None,
+    retry_after_seconds: float | None = None,
+    evidence_tier: str | None = None,
+    classification_source: str | None = None,
+) -> tuple[bool, bool, bool, float | None]:
+    """
+    Resolve (is_operator_action, is_retryable, is_transient, retry_after_sec)
+    strictly honoring individual ProviderFailure flags instead of inferring solely from classification.
+    """
+    from provider_failures import OPERATOR_CLASSES, RETRYABLE_CLASSES, canonical_classification
+
+    raw_cls = str(classification or (getattr(failure, "classification", None) if failure is not None else "") or "").strip().lower()
+    canon = canonical_classification(raw_cls) if raw_cls not in ("", "fallback_recovery", "provider_failure", "low_credit_warning") else "unknown"
+    eff_detail = str(detail_code or (getattr(failure, "detail_code", None) if failure is not None else "") or "").strip().lower()
+    eff_retry_after = retry_after_seconds
+    if eff_retry_after is None and failure is not None:
+        eff_retry_after = getattr(failure, "retry_after_seconds", None)
+
+    if failure is not None:
+        f_op = getattr(failure, "operator_action_required", None)
+        f_retry = getattr(failure, "retryable", None)
+        f_trans = getattr(failure, "transient", None)
+        eff_op = bool(f_op) if operator_action_required is None else bool(operator_action_required)
+        eff_retry = bool(f_retry) if retryable is None else bool(retryable)
+        eff_trans = bool(f_trans) if transient is None else bool(transient)
+        if eff_detail in _NON_OPERATOR_DETAIL_CODES and operator_action_required is None:
+            eff_op = False
+        return eff_op, eff_retry, eff_trans, eff_retry_after
+
+    if eff_detail in _NON_OPERATOR_DETAIL_CODES:
+        return (
+            False if operator_action_required is None else bool(operator_action_required),
+            True if retryable is None else bool(retryable),
+            True if transient is None else bool(transient),
+            eff_retry_after,
+        )
+
+    is_inferred = (
+        str(evidence_tier or "").strip().upper() == "INFERRED_MESSAGE"
+        or eff_detail.startswith("inferred_")
+        or (str(classification_source or "").strip().lower() == "message_fallback" and not eff_detail)
+    )
+    if is_inferred:
+        eff_op = False if operator_action_required is None else bool(operator_action_required)
+    else:
+        eff_op = (canon in OPERATOR_CLASSES) if operator_action_required is None else bool(operator_action_required)
+    eff_retry = (canon in RETRYABLE_CLASSES) if retryable is None else bool(retryable)
+    eff_trans = eff_retry if transient is None else bool(transient)
+    return eff_op, eff_retry, eff_trans, eff_retry_after
+
+
+def _sanitize_optional_tech_code(code: Any) -> str | None:
+    """Return an allowlisted technical code safe for display, or None if untrusted/empty."""
+    from provider_failures import CANONICAL_CLASSES, KNOWN_EXCEPTION_NAMES, KNOWN_TECHNICAL_CODES
+
+    if code is None:
+        return None
+    s = str(code).strip()
+    if not s:
+        return None
+    s_lower = s.lower()
+    if s in KNOWN_EXCEPTION_NAMES or s_lower in KNOWN_TECHNICAL_CODES or s_lower in CANONICAL_CLASSES or s_lower in _SAFE_EXTRA_DETAIL_CODES:
+        return s[:64]
+    if s.isdigit() and len(s) == 3 and 400 <= int(s) <= 599:
+        return s
+    return None
+
+
+def _format_safe_technical_meta(
+    *,
+    failure: Any = None,
+    detail_code: str | None = None,
+    http_status: int | None = None,
+    retry_after_seconds: float | None = None,
+    classification: str | None = None,
+    err_type_str: str | None = None,
+) -> str:
+    """Build concise, strictly allowlisted technical metadata tags (zero raw text / PII)."""
+    parts: list[str] = []
+    eff_http = http_status if http_status is not None else (getattr(failure, "http_status", None) if failure is not None else None)
+    if isinstance(eff_http, int) and 100 <= eff_http <= 599:
+        parts.append(f"HTTP: <code>{eff_http}</code>")
+
+    raw_pcode = getattr(failure, "provider_error_code", None) if failure is not None else None
+    safe_pcode = _sanitize_optional_tech_code(raw_pcode)
+    cls_norm = str(classification or "").strip().lower()
+    err_norm = str(err_type_str or "").strip().lower()
+    if safe_pcode and safe_pcode != str(eff_http or "") and safe_pcode.lower() not in {cls_norm, err_norm}:
+        parts.append(f"Код провайдера: <code>{html.escape(safe_pcode)}</code>")
+
+    raw_detail = detail_code or (getattr(failure, "detail_code", None) if failure is not None else None)
+    safe_detail = _sanitize_optional_tech_code(raw_detail)
+    if (
+        safe_detail
+        and safe_detail != str(eff_http or "")
+        and safe_detail.lower() not in {cls_norm, err_norm, (safe_pcode or "").lower(), "unspecified"}
+    ):
+        parts.append(f"Деталь: <code>{html.escape(safe_detail)}</code>")
+
+    eff_ra = retry_after_seconds if retry_after_seconds is not None else (getattr(failure, "retry_after_seconds", None) if failure is not None else None)
+    ra_str = _format_retry_after_seconds(eff_ra)
+    if ra_str is not None:
+        parts.append(f"Retry-After: <code>{html.escape(ra_str)} сек</code>")
+
+    return " | ".join(parts)
+
+
+def _format_operation_title_suffix(operation: str | None) -> str:
+    """Return a natural Russian prepositional phrase for alert titles matching request_type."""
+    key = str(operation or "").strip().lower()
+    return {
+        "chat": "в текстовом диалоге",
+        "vision": "при анализе изображения",
+        "vision_orchestrator": "при анализе изображения",
+        "transcription": "при распознавании речи",
+        "voice_transcription": "при распознавании речи",
+        "image_generation": "при генерации изображения",
+        "image_edit": "при редактировании изображения",
+        "edit_image": "при редактировании изображения",
+        "followup": "при автоматическом продолжении диалога",
+    }.get(key, "в текстовом диалоге")
+
+
+def format_operation_label(operation: str | None) -> str:
+    """Return a plain-Russian label for an AI operation or handler stage."""
+    key = str(operation or "").strip().lower()
+    if not key:
+        return "Операция ИИ"
+    return _OPERATION_LABELS.get(key, f"Операция ИИ ({key})")
+
+
+def describe_error_classification(
+    classification: str | None,
+    *,
+    failure: Any = None,
+    detail_code: str | None = None,
+    provider: str | None = None,
+    http_status: int | None = None,
+    evidence_tier: str | None = None,
+    classification_source: str | None = None,
+    retry_after_seconds: float | None = None,
+) -> str:
+    """Return a plain-Russian explanation honoring canonical classification AND ProviderFailure specifics."""
+    from provider_failures import canonical_classification
+
+    raw = str(classification or (getattr(failure, "classification", None) if failure is not None else "") or "").strip().lower()
+    eff_detail = str(detail_code or (getattr(failure, "detail_code", None) if failure is not None else "") or "").strip().lower()
+    eff_provider = str(provider or (getattr(failure, "provider", None) if failure is not None else "") or "").strip().lower()
+    eff_http = http_status if http_status is not None else (getattr(failure, "http_status", None) if failure is not None else None)
+    eff_ra = retry_after_seconds if retry_after_seconds is not None else (getattr(failure, "retry_after_seconds", None) if failure is not None else None)
+    ra_str = _format_retry_after_seconds(eff_ra)
+    kie_stage = _extract_kie_stage_hint(eff_provider, failure=failure)
+
+    if raw == "low_credit_warning":
+        return "Низкий баланс кредитов провайдера"
+    if raw in ("fallback_recovery", "provider_failure", ""):
+        base = "Сбой при обращении к AI-провайдеру (точная причина не подтверждена структурированным кодом)"
+        return f"{base} ({kie_stage})" if kie_stage else base
+
+    canon = canonical_classification(raw)
+    if (
+        (canon == "unknown" and (eff_detail or failure is not None or str(evidence_tier or "").strip().upper() == "INFERRED_MESSAGE"))
+        or eff_detail == "unmapped"
+    ):
+        base = "Причина сбоя не подтверждена структурированным кодом провайдера"
+        return f"{base} ({kie_stage})" if kie_stage else base
+
+    is_op, is_retry, _, _ = _resolve_failure_flags(
+        canon,
+        failure=failure,
+        detail_code=eff_detail,
+        retry_after_seconds=eff_ra,
+        evidence_tier=evidence_tier,
+        classification_source=classification_source,
+    )
+
+    desc: str | None = None
+
+    if canon == "insufficient_balance_quota":
+        if eff_detail == "openrouter_in_flight_budget" or (not is_op and is_retry):
+            if ra_str is not None:
+                desc = (
+                    f"Временное ограничение OpenRouter на одновременные выполняющиеся запросы "
+                    f"(повтор рекомендован через ~{ra_str} сек.)"
+                )
+            else:
+                desc = "Временное ограничение OpenRouter на одновременные выполняющиеся запросы"
+        elif eff_detail in _SPEND_LIMIT_DETAIL_CODES:
+            desc = "Превышен лимит расходов (spend / usage limit) аккаунта или проекта у провайдера"
+        elif eff_detail in _QUOTA_DETAIL_CODES:
+            desc = "Исчерпана квота API провайдера (дневная, месячная или проектная)"
+        elif eff_detail == "billing_or_credit_exhaustion":
+            desc = "Исчерпаны кредиты аккаунта провайдера (HTTP 429 по причине исчерпания баланса, а не временного лимита частоты)"
+        elif eff_detail == "asr_payment_required":
+            desc = "Недостаточно средств на аккаунте Deepgram для распознавания речи"
+        elif eff_detail in _CREDIT_BALANCE_DETAIL_CODES:
+            desc = "Недостаточно средств или кредитов на балансе провайдера"
+    elif canon == "rate_limit":
+        if ra_str is not None:
+            desc = f"Провайдер временно ограничил частоту запросов (повтор рекомендован через ~{ra_str} сек.)"
+    elif canon == "auth":
+        if eff_detail in {"invalid_api_key", "authentication_error", "invalid_auth", "unauthenticated", "authentication", "401"}:
+            desc = "Провайдер отклонил API-ключ или учетные данные (ключ недействителен, отозван или указан неверно)"
+    elif canon == "permission":
+        if eff_detail == "access_policy":
+            desc = "Доступ отклонён политикой безопасности провайдера (ограничение по IP-адресу или правам доступа ключа)"
+        elif eff_detail in {"insufficient_permissions", "permission_denied", "permission_error"}:
+            desc = "API-ключ принят, но у него недостаточно прав (ролей или разрешений) для этой операции"
+    elif canon == "forbidden_geo":
+        if eff_detail in {"ip_not_authorized", "access_policy"}:
+            desc = "Провайдер отклонил запрос с текущего IP-адреса (IP не авторизован)"
+        elif eff_detail in {"unsupported_country_region_territory", "unsupported_region"}:
+            desc = "Провайдер ограничил доступ по региону или стране"
+    elif canon == "content_policy":
+        if eff_detail in {"safety", "image_safety"}:
+            desc = "Сработал фильтр безопасности контента провайдера"
+        elif eff_detail in {"prohibited_content", "image_prohibited_content", "blocklist", "content_policy_violation", "content_blocked"}:
+            desc = "Запрос или результат заблокирован политикой допустимого контента провайдера"
+        elif eff_detail in {"recitation", "image_recitation"}:
+            desc = "Провайдер остановил генерацию из-за фильтра цитирования / авторского контента"
+        elif eff_detail == "spii":
+            desc = "Провайдер заблокировал генерацию из-за обнаружения чувствительных персональных данных (SPII)"
+        elif eff_detail == "refusal":
+            desc = "Модель отказалась выполнять запрос по правилам безопасности"
+    elif canon == "provider_rejection":
+        if eff_detail == "security_policy":
+            desc = "Запрос заблокирован защитой периметра или правилами безопасности провайдера (WAF / Cloudflare)"
+        elif eff_detail == "no_image":
+            desc = "Модель завершила генерацию, но не сформировала изображение"
+        elif eff_detail in {"malformed_function_call", "malformed_tool_call", "unexpected_tool_call", "too_many_tool_calls"}:
+            desc = "Модель сформировала некорректный вызов инструмента и прервала ответ"
+    elif canon == "invalid_request":
+        if eff_detail == "size_incompatible":
+            desc = "Модель не поддерживает запрошенный размер или разрешение изображения"
+        elif eff_detail == "asr_unprocessable_entity":
+            desc = "Провайдер не смог обработать аудиофайл (повреждённый файл или неподдерживаемый формат аудио)"
+        elif eff_detail in _IMAGE_INPUT_DETAIL_CODES:
+            desc = "Провайдер не смог обработать изображение (неподдерживаемый формат, размер или ошибка загрузки)"
+    elif canon == "configuration":
+        if eff_detail == "invalid_model_or_parameter":
+            desc = "Выбрана неподдерживаемая модель или несовместимый параметр запроса"
+        elif eff_detail == "not_found":
+            desc = "Выбранная модель или endpoint провайдера не найдены"
+        elif eff_detail == "failed_precondition":
+            desc = "Не выполнено обязательное условие провайдера для этого запроса (например, ограничение тарифа или региона)"
+    elif canon == "invalid_response":
+        if eff_detail in _PERPLEXITY_PENDING_DETAIL_CODES:
+            desc = "Провайдер вернул незавершённый промежуточный статус ответа вместо готового результата"
+    elif canon == "provider_overloaded":
+        if eff_http == 529 or eff_detail == "overloaded_error":
+            desc = "Серверы провайдера временно перегружены (HTTP 529 / overload)"
+
+    if desc is None:
+        desc = _ERROR_CLASS_DESCRIPTIONS.get(canon, _ERROR_CLASS_DESCRIPTIONS["unknown"])
+
+    if kie_stage:
+        desc = f"{desc} ({kie_stage})"
+    return desc
+
+
+def describe_admin_action(
+    classification: str | None,
+    *,
+    failure: Any = None,
+    detail_code: str | None = None,
+    operator_action_required: bool | None = None,
+    retryable: bool | None = None,
+    transient: bool | None = None,
+    retry_after_seconds: float | None = None,
+    fallback_succeeded: bool = False,
+    has_fallback_configured: bool = False,
+    provider: str | None = None,
+    evidence_tier: str | None = None,
+    classification_source: str | None = None,
+    reasoning_confirmed: bool = False,
+) -> str:
+    """Return clear, factual admin guidance honoring canonical class AND per-failure ProviderFailure flags."""
+    from provider_failures import OPERATOR_CLASSES, canonical_classification
+
+    raw = str(classification or (getattr(failure, "classification", None) if failure is not None else "") or "").strip().lower()
+    canon = canonical_classification(raw) if raw not in ("", "fallback_recovery", "provider_failure") else "unknown"
+    eff_detail = str(detail_code or (getattr(failure, "detail_code", None) if failure is not None else "") or "").strip().lower()
+    is_op, is_retry, _, eff_ra = _resolve_failure_flags(
+        canon,
+        failure=failure,
+        detail_code=eff_detail,
+        operator_action_required=operator_action_required,
+        retryable=retryable,
+        transient=transient,
+        retry_after_seconds=retry_after_seconds,
+        evidence_tier=evidence_tier,
+        classification_source=classification_source,
+    )
+    ra_str = _format_retry_after_seconds(eff_ra)
+
+    # 1. Temporary OpenRouter in-flight request budget (HTTP 402 with retryable=True, operator_action_required=False)
+    if canon == "insufficient_balance_quota" and (eff_detail == "openrouter_in_flight_budget" or (not is_op and is_retry)):
+        wait_hint = f" (можно повторить через ~{ra_str} сек.)" if ra_str is not None else ""
+        if fallback_succeeded:
+            return (
+                f"Срочного пополнения баланса не требуется — это временное ограничение на параллельные запросы{wait_hint}. "
+                "Если повторяется часто, проверьте лимит ключа OpenRouter или снизьте параллельную нагрузку."
+            )
+        return (
+            f"Срочного пополнения баланса не требуется — это временное ограничение на параллельные запросы{wait_hint}. "
+            "Если случай единичный — повторите запрос чуть позже; если повторяется часто — проверьте лимит ключа OpenRouter или снизьте параллельную нагрузку."
+        )
+
+    # 2. Unconfirmed / inferred operator class (operator_action_required explicitly False)
+    if canon in OPERATOR_CLASSES and not is_op:
+        return (
+            "Причина определена без структурированного подтверждения API — срочное вмешательство не подтверждено. "
+            "Откройте «Логи запросов ИИ» в админке бота для проверки фактического ответа провайдера."
+        )
+
+    # 3. Granular operator guidance for insufficient_balance_quota
+    if canon == "insufficient_balance_quota":
+        if eff_detail in _SPEND_LIMIT_DETAIL_CODES:
+            if fallback_succeeded:
+                return (
+                    "Требуется вмешательство оператора: проверьте и при необходимости увеличьте лимит расходов "
+                    "(spend limit / usage cap) основного провайдера в его кабинете или дождитесь обновления расчётного периода, "
+                    "иначе запросы будут уходить на резерв."
+                )
+            return (
+                "Требуется вмешательство оператора: проверьте и при необходимости увеличьте лимит расходов "
+                "(spend limit / usage cap) в кабинете провайдера или дождитесь обновления расчётного периода."
+            )
+        if eff_detail in _QUOTA_DETAIL_CODES:
+            if fallback_succeeded:
+                return (
+                    "Требуется вмешательство оператора: проверьте квоты и тарифный план основного провайдера в его кабинете "
+                    "(возможно, исчерпан дневной или проектный лимит), иначе запросы будут уходить на резерв."
+                )
+            return (
+                "Требуется вмешательство оператора: проверьте квоты и тарифный план в кабинете провайдера "
+                "(возможно, исчерпан дневной или проектный лимит либо требуется привязка оплаты)."
+            )
+        if eff_detail in _CREDIT_BALANCE_DETAIL_CODES:
+            if fallback_succeeded:
+                return (
+                    "Требуется вмешательство оператора: пополните баланс (кредиты) основного провайдера в его кабинете, "
+                    "иначе запросы будут постоянно уходить на резерв."
+                )
+            return "Требуется вмешательство оператора: пополните баланс (кредиты) в кабинете провайдера."
+
+    # 4. Granular permission vs access policy guidance
+    if canon == "permission":
+        if eff_detail == "access_policy":
+            if fallback_succeeded:
+                return (
+                    "Требуется вмешательство оператора: проверьте список разрешённых IP-адресов (IP allowlist) "
+                    "и права доступа ключа основного провайдера в его кабинете."
+                )
+            return (
+                "Требуется вмешательство оператора: проверьте список разрешённых IP-адресов (IP allowlist) "
+                "и права доступа ключа в кабинете провайдера."
+            )
+        if fallback_succeeded:
+            return (
+                "Требуется вмешательство оператора: проверьте права доступа (scopes/роли) API-ключа основного провайдера "
+                "и разрешения аккаунта — простая замена на ключ с теми же правами не поможет."
+            )
+        return (
+            "Требуется вмешательство оператора: проверьте права доступа (scopes/роли) API-ключа и разрешения аккаунта у провайдера — "
+            "простая замена на ключ с теми же правами не поможет."
+        )
+
+    # 5. DeepSeek / reasoning-aware guidance ONLY when diagnostics confirmed reasoning
+    if canon == "empty_response" and reasoning_confirmed:
+        if fallback_succeeded:
+            return (
+                "Срочных действий не требуется, если это разовый случай. Если повторяется — откройте «Логи запросов ИИ» "
+                "в админке бота и проверьте выбранную модель и настройки рассуждений основного провайдера."
+            )
+        return (
+            "Если случай единичный — срочных действий не требуется. Если повторяется — откройте «Логи запросов ИИ» "
+            "в админке бота и проверьте выбранную модель и настройки рассуждений."
+        )
+    if canon == "output_budget_exhausted" and reasoning_confirmed:
+        if fallback_succeeded:
+            return (
+                "Если случай единичный — срочных действий не требуется. Если повторяется — откройте «Логи запросов ИИ», "
+                "проверьте лимит max_tokens, настройки рассуждений или модель основного провайдера в настройках ИИ."
+            )
+        return (
+            "Если случай единичный — срочных действий не требуется. Если повторяется — откройте «Логи запросов ИИ», "
+            "проверьте лимит max_tokens, настройки рассуждений или выберите другую модель в настройках ИИ бота."
+        )
+
+    # 6. Provider-specific non-operator detail guidance
+    if canon == "invalid_request":
+        if eff_detail == "asr_unprocessable_entity":
+            return (
+                "Ключ и баланс Deepgram здесь не при чём: проблема в конкретном аудиофайле. "
+                "Если ошибка повторяется для всех голосовых — откройте «Логи запросов ИИ» и проверьте формат аудио."
+            )
+        if eff_detail == "size_incompatible":
+            return (
+                "Проверьте совместимость параметров размера изображения с выбранной моделью в настройках ИИ "
+                "и разделе «Логи запросов ИИ»."
+            )
+        if eff_detail in _IMAGE_INPUT_DETAIL_CODES:
+            return (
+                "Если случай единичный — проблема в конкретном изображении. При повторении откройте «Логи запросов ИИ» "
+                "и проверьте ограничения выбранной vision-модели."
+            )
+    if canon == "provider_rejection":
+        if eff_detail == "security_policy":
+            return (
+                "Если случай единичный — срочных действий не требуется. Если повторяется — проверьте прокси/IP-адрес сервера "
+                "и откройте «Логи запросов ИИ»."
+            )
+        if eff_detail == "no_image":
+            return (
+                "Если случай единичный — срочных действий не требуется. При повторении проверьте промпт генерации "
+                "и выбранную модель в разделе «Логи запросов ИИ»."
+            )
+    if canon == "invalid_response" and eff_detail in _PERPLEXITY_PENDING_DETAIL_CODES:
+        return (
+            "Запрос не был завершён провайдером и не повторялся автоматически. Если случай единичный — срочных действий не требуется; "
+            "при повторении проверьте «Логи запросов ИИ» и статус провайдера."
+        )
+
+    # 7. Rate limit & timeout with fallback awareness
+    if not fallback_succeeded and has_fallback_configured:
+        if canon == "timeout":
+            return (
+                "Если случай единичный — срочных действий не требуется. "
+                "Если повторяется — проверьте доступность основного и резервного провайдеров и работу прокси."
+            )
+        if canon == "rate_limit":
+            return (
+                "Провайдер временно ограничил частоту запросов (пополнение баланса не требуется). "
+                "Если случай единичный — повторите запрос чуть позже; если повторяется — проверьте лимиты частоты (RPM/TPM) "
+                "основного и резервного провайдеров."
+            )
+
+    table = _FALLBACK_CLASS_ADMIN_GUIDANCE if fallback_succeeded else _ERROR_CLASS_ADMIN_GUIDANCE
+    return table.get(canon, table["unknown"])
+
+
+def _lowercase_first(text: str) -> str:
+    if not text:
+        return text
+    if len(text) >= 2 and text[0].isupper() and text[1].isupper():
+        return text
+    return text[0].lower() + text[1:]
+
+
+def _resolve_registry_instance(
+    *,
+    origin_instance_id: str | None = None,
+    source_instance: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve canonical bot instance metadata strictly from notification_routing / incident context without guessing."""
+    import notification_routing as nr
+
+    try:
+        import ai_incident_manager as aim
+    except Exception:
+        aim = None
+
+    inst: dict[str, Any] | None = source_instance if isinstance(source_instance, dict) else None
+    if inst is None and origin_instance_id:
+        if aim is not None:
+            try:
+                inst = aim.get_instance_by_pm2_name(origin_instance_id)
+            except Exception:
+                inst = None
+        if inst is None:
+            inst = nr.get_instance_by_id(origin_instance_id)
+    if inst is None:
+        if aim is not None:
+            try:
+                inst = aim.detect_current_instance()
+            except Exception:
+                inst = None
+        else:
+            inst = nr.detect_current_instance()
+
+    if not isinstance(inst, dict):
+        return None
+
+    if not inst.get("username"):
+        lookup_id = inst.get("bot_instance_id") or inst.get("pm2_name")
+        if lookup_id:
+            canonical = nr.get_instance_by_id(str(lookup_id))
+            if isinstance(canonical, dict):
+                merged = dict(canonical)
+                merged.update({k: v for k, v in inst.items() if v is not None})
+                return merged
+    return inst
+
+
+def _is_companion_name_for_max(inst: dict[str, Any], candidate: str) -> bool:
+    """Return True if candidate matches the Telegram companion of a MAX instance."""
+    if str(inst.get("platform") or "").lower() != "max":
+        return False
+    comp_id = inst.get("companion_instance") or inst.get("companion_pm2_name")
+    if not comp_id:
+        return False
+    norm_cand = candidate.strip().lstrip("@").lower()
+    if not norm_cand:
+        return False
+    if norm_cand == str(comp_id).strip().lower():
+        return True
+    try:
+        import notification_routing as nr
+        comp = nr.get_instance_by_id(str(comp_id))
+        if isinstance(comp, dict):
+            comp_names = {
+                str(comp.get("username") or "").strip().lstrip("@").lower(),
+                str(comp.get("pm2_name") or "").strip().lower(),
+                str(comp.get("bot_instance_id") or "").strip().lower(),
+            }
+            comp_names.discard("")
+            if norm_cand in comp_names:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_notification_bot_identity(
+    *,
+    origin_instance_id: str | None = None,
+    source_instance: dict[str, Any] | None = None,
+    platform: str | None = None,
+    bot_name: str | None = None,
+) -> tuple[str, str]:
+    """
+    Resolve canonical (bot_display_name, platform_label) for admin notifications.
+
+    Guarantees:
+    - Never uses fictitious fallback names (tgpsychobot, PsychoBot, MaxBot).
+    - Never guesses identity from legacy env vars (BOT_NAME, BOT_USERNAME, MAX_BOT_NAME).
+    - For MAX instances, strictly displays the source MAX bot identity, never the Telegram companion.
+    """
+    inst = _resolve_registry_instance(
+        origin_instance_id=origin_instance_id,
+        source_instance=source_instance,
+    )
+
+    inst_platform = str(inst.get("platform") or "").strip().lower() if inst else ""
+    if inst_platform == "max":
+        platform_norm = "MAX"
+    elif inst_platform == "telegram":
+        platform_norm = "Telegram"
+    elif platform and str(platform).strip():
+        platform_norm = "MAX" if str(platform).strip().lower() == "max" else "Telegram"
+    else:
+        platform_norm = ""
+
+    canonical_name = ""
+    if inst:
+        raw_user = str(inst.get("username") or "").strip().lstrip("@")
+        if raw_user:
+            canonical_name = f"@{raw_user}" if platform_norm == "Telegram" else raw_user
+        else:
+            canonical_name = str(inst.get("bot_instance_id") or inst.get("pm2_name") or "").strip()
+
+    explicit_name = ""
+    if bot_name and str(bot_name).strip():
+        cleaned = sanitize_secret_values(str(bot_name).strip())
+        if cleaned.lstrip("@").lower() not in _GENERIC_PLACEHOLDER_BOT_NAMES:
+            if not (inst and _is_companion_name_for_max(inst, cleaned)):
+                explicit_name = cleaned
+
+    if canonical_name and explicit_name:
+        norm_canon = canonical_name.lstrip("@").lower()
+        norm_expl = explicit_name.lstrip("@").lower()
+        inst_ids = {
+            str(inst.get("pm2_name") or "").strip().lower(),
+            str(inst.get("bot_instance_id") or "").strip().lower(),
+        } if inst else set()
+        if norm_expl == norm_canon or norm_expl in inst_ids:
+            bot_display = canonical_name
+        else:
+            bot_display = f"{canonical_name} ({explicit_name})"
+    elif canonical_name:
+        bot_display = canonical_name
+    elif explicit_name:
+        bot_display = explicit_name
+    else:
+        bot_display = "не определён"
+
+    return bot_display, platform_norm
+
+
+def format_bot_identity_line(bot_display: str, platform_norm: str) -> str:
+    """Format canonical bot + platform identity safely as HTML."""
+    escaped_bot = html.escape(bot_display)
+    if platform_norm:
+        return f"<code>{escaped_bot}</code> ({html.escape(platform_norm)})"
+    return f"<code>{escaped_bot}</code>"
+
+
+def format_affected_bots_line(
+    instance_ids: Sequence[str] | None,
+    *,
+    fallback_bot_display: str,
+    fallback_platform: str,
+) -> str:
+    """Format one or more canonical bot identities for shared-account alerts without duplicates."""
+    parts: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for inst_id in instance_ids or ():
+        if not inst_id:
+            continue
+        b_disp, plat = resolve_notification_bot_identity(origin_instance_id=str(inst_id))
+        if b_disp == "не определён":
+            continue
+        key = (b_disp.lower(), plat.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        parts.append(format_bot_identity_line(b_disp, plat))
+    if parts:
+        return ", ".join(parts)
+    return format_bot_identity_line(fallback_bot_display, fallback_platform)
+
+
+def _has_confirmed_reasoning_without_visible_text(err_target: Any) -> bool:
+    """Return True strictly when verified diagnostics confirm reasoning_content was produced without visible text."""
+    if err_target is None:
+        return False
+    diag = getattr(err_target, "diagnostics", None)
+    if diag is None:
+        return False
+    if isinstance(diag, dict):
+        reas_present = bool(diag.get("reasoning_content_present"))
+        reas_len = diag.get("reasoning_content_length")
+        vis_len = diag.get("visible_content_length")
+    else:
+        reas_present = bool(getattr(diag, "reasoning_content_present", False))
+        reas_len = getattr(diag, "reasoning_content_length", None)
+        vis_len = getattr(diag, "visible_content_length", None)
+    has_reas = reas_present or (isinstance(reas_len, int) and reas_len > 0)
+    return bool(has_reas and (vis_len == 0 or vis_len is None))
+
+
+def _extract_empty_content_reasoning_hint(err_target: Any) -> str:
+    """Extract strictly boolean/length telemetry hint when reasoning succeeded but visible content was empty."""
+    if _has_confirmed_reasoning_without_visible_text(err_target):
+        return " (по диагностике ответа модель сформировала внутренние рассуждения, но не вернула видимый текст)"
+    return ""
+
+
+async def _lookup_incident_origin_instance_id(
+    incident_id: int | None,
+    session_maker: Any = None,
+) -> str | None:
+    """Best-effort lookup of origin_instance_id from an existing AIProviderIncidentModel row."""
+    if incident_id is None:
+        return None
+    try:
+        from database import AIProviderIncidentModel
+
+        sm = session_maker or async_session_maker
+        async with sm() as session:
+            inc = await session.get(AIProviderIncidentModel, incident_id)
+            if inc is not None and inc.origin_instance_id:
+                return str(inc.origin_instance_id)
+    except Exception:
+        return None
+    return None
+
 
 def _extract_transport_http_status(exception: Exception, *, include_context: bool = True) -> int | None:
     for item in exception_chain(exception, include_context=include_context):
@@ -505,6 +1389,8 @@ async def notify_admins_about_error(
                 detected_description,
             )
         root_summary = sanitize_secret_values(exception_summary(root_exception or exception))
+    elif classification:
+        classification_description = describe_error_classification(classification)
 
     if isinstance(exception, BaseException) and include_traceback:
         raw_trace = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__))
@@ -644,6 +1530,43 @@ async def notify_admins_about_error(
         log.log(level, " | ".join(log_lines))
 
     message_lines = [f"⚠️ <b>{html.escape(title)}</b>"]
+    bot_display, bot_platform = resolve_notification_bot_identity()
+    if bot_display != "не определён":
+        message_lines.append(f"Бот: {format_bot_identity_line(bot_display, bot_platform)}")
+    is_ai_context = bool(
+        (stage and stage.strip().lower() in _OPERATION_LABELS)
+        or (provider and provider.strip().lower() in _AI_PROVIDER_NAMES)
+        or provider_attempts
+    )
+    if is_ai_context:
+        if stage and stage.strip().lower() in _OPERATION_LABELS:
+            message_lines.append(f"Операция: {html.escape(format_operation_label(stage))}")
+        ai_reason_desc = (
+            describe_error_classification(
+                classification,
+                failure=prov_failure,
+                provider=provider,
+            )
+            if (classification or prov_failure is not None)
+            else classification_description
+        )
+        if ai_reason_desc:
+            message_lines.append(f"Что произошло: {html.escape(ai_reason_desc)}.")
+        is_fallback_ok = bool(
+            stage == "ai_provider_fallback"
+            or (
+                provider_attempts
+                and any(str(att.get("status", "")).lower() == "success" for att in provider_attempts)
+            )
+        )
+        if is_fallback_ok:
+            message_lines.append("Последствия: Ответ от резервного AI-провайдера получен успешно.")
+        else:
+            message_lines.append("Последствия: AI-запрос завершился ошибкой и не был выполнен.")
+        if classification or prov_failure is not None:
+            message_lines.append(
+                f"Что делать: {html.escape(describe_admin_action(classification, failure=prov_failure, fallback_succeeded=is_fallback_ok, provider=provider))}"
+            )
     if user_id is not None:
         message_lines.append(f"Пользователь: {_user_ref(user_id, username, full_name)}")
     if provider:
@@ -660,7 +1583,7 @@ async def notify_admins_about_error(
         message_lines.append(f"Корневая причина: <code>{html.escape(_shorten(root_summary, 1800))}</code>")
     if outcome:
         message_lines.append(f"Результат: <code>{html.escape(_shorten(str(outcome), 300))}</code>")
-    if classification_description and not effective_details:
+    if classification_description and not effective_details and not is_ai_context:
         message_lines.append(f"Описание: <code>{html.escape(classification_description)}</code>")
     if effective_details:
         message_lines.append(f"Ошибка: <code>{html.escape(_shorten(effective_details, 1800))}</code>")
@@ -698,9 +1621,15 @@ async def notify_admins_about_error(
     if trace and trace.strip() and trace.strip() != "NoneType: None":
         message_lines.append(f"Traceback: <code>{html.escape(_shorten(trace, 1800))}</code>")
 
-    if classification in OPERATOR_CLASSES or (
-        root_exception is not None and type(root_exception).__name__ == "InsufficientBalanceError"
-    ):
+    is_operator_redirect = (
+        bool(prov_failure.operator_action_required)
+        if prov_failure is not None
+        else (
+            classification in OPERATOR_CLASSES
+            or (root_exception is not None and type(root_exception).__name__ == "InsufficientBalanceError")
+        )
+    )
+    if is_operator_redirect:
         if stage not in ("ai_provider_fallback", "check_credit_balance"):
             from ai_incident_manager import record_ai_provider_failure
             try:
@@ -847,6 +1776,7 @@ async def send_terminal_ai_failure_alert(
     user: Any | None = None,
     chat_id: int | None = None,
     bot_name: str | None = None,
+    origin_instance_id: str | None = None,
     request_type: str = "chat",
     primary_provider: str | None = None,
     primary_model: str | None = None,
@@ -890,49 +1820,46 @@ async def send_terminal_ai_failure_alert(
     provider_attempts = provider_attempts or attempts
     error_message = error_message or details
 
-    platform_norm = "MAX" if platform and platform.lower() == "max" else "Telegram"
-    detected_bot_name = None
-    if platform_norm == "MAX":
-        try:
-            from notification_routing import detect_current_instance
-            _inst = detect_current_instance()
-            if _inst and _inst.get("username"):
-                detected_bot_name = _inst["username"]
-        except Exception:
-            pass
-    b_name = (
-        bot_name
-        or os.getenv("MAX_BOT_NAME")
-        or os.getenv("BOT_NAME")
-        or os.getenv("BOT_USERNAME")
-        or detected_bot_name
-        or "tgpsychobot"
-    )
     from provider_failures import (
         CANONICAL_CLASSES,
         KNOWN_EXCEPTION_NAMES,
         KNOWN_TECHNICAL_CODES,
         canonical_classification,
+        normalize_exception,
     )
+
+    attached_failure = _extract_provider_failure(exception)
+    prov_failure = attached_failure
     canon_cls = canonical_classification(classification) if classification else None
+    if (not canon_cls or canon_cls == "unknown") and attached_failure is not None:
+        canon_cls = canonical_classification(attached_failure.classification)
+    if (not canon_cls or canon_cls == "unknown") and exception is not None:
+        exc_explicit = getattr(exception, "classification", None)
+        if exc_explicit:
+            canon_cls = canonical_classification(exc_explicit)
+        if not canon_cls or canon_cls == "unknown":
+            norm_failure = normalize_exception(
+                exception,
+                provider=primary_provider or "",
+                operation=request_type or "chat",
+            )
+            if prov_failure is None:
+                prov_failure = norm_failure
+            canon_cls = canonical_classification(norm_failure.classification)
+        if not canon_cls or canon_cls == "unknown":
+            det_cls, _ = classify_external_error(exception, provider=primary_provider)
+            canon_cls = canonical_classification(det_cls)
+    elif prov_failure is None and exception is not None:
+        prov_failure = normalize_exception(
+            exception,
+            provider=primary_provider or "",
+            operation=request_type or "chat",
+        )
+
     if canon_cls and canon_cls in CANONICAL_CLASSES and canon_cls != "unknown":
         cls_str = canon_cls
     else:
         cls_str = "provider_failure"
-    primary_p = primary_provider or "primary"
-    fb_p = fallback_provider or "none"
-
-    if title:
-        t_str = sanitize_secret_values(str(title).strip())
-        t_str = re.sub(r"(?i)\b(patient|user|client|customer|token|secret)[_-]?\w+\b", "[REDACTED]", t_str)
-        # Extract inner content if already wrapped in canonical bold header
-        match_header = re.match(r"^🚨\s*<b>(?:\[.*?\])?\s*(.*?)\s*</b>$", t_str, flags=re.DOTALL)
-        inner_title = match_header.group(1) if match_header else t_str
-        alert_title = f"🚨 <b>[{platform_norm}] {html.escape(inner_title)}</b>\n\n"
-    elif request_type == "vision":
-        alert_title = f"🚨 <b>[{platform_norm}] Сбой ИИ при анализе изображения</b>\n\n"
-    else:
-        alert_title = f"🚨 <b>[{platform_norm}] Сбой ИИ в текстовом диалоге</b>\n\n"
 
     if error_type and (
         error_type.lower() in KNOWN_TECHNICAL_CODES
@@ -954,56 +1881,8 @@ async def send_terminal_ai_failure_alert(
     else:
         err_type_str = "AIServiceError"
 
-    ai_log_line = "\nAI Log: не удалось сохранить"
-    if ai_log_ids:
-        safe_logs = [f"#{i}" for i in ai_log_ids if str(i).isdigit()]
-        if safe_logs:
-            label = "AI Log:" if len(safe_logs) == 1 else "AI Log IDs:"
-            ai_log_line = f"\n{label} {', '.join(safe_logs)}"
-
-    fb_lines = ""
-    if fallback_provider:
-        fb_lines = f"Fallback: {html.escape(fallback_provider)} / {html.escape(fallback_model or '—')} ❌\n"
-
-    attempts_block = ""
-    if provider_attempts:
-        lines = []
-        for att in provider_attempts:
-            if not isinstance(att, dict):
-                continue
-            p = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(att.get("provider") or "Unknown"))[:32] or "Unknown"
-            m = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(att.get("model") or "—"))[:64] or "—"
-            st = str(att.get("status") or "UNKNOWN").upper()
-            mark = "✅" if st in ("SUCCESS", "TRUE", "1") else "❌"
-            raw_cls = att.get("classification")
-            canon_att_cls = canonical_classification(raw_cls) if raw_cls else None
-            cls_info = (
-                f" ({canon_att_cls})"
-                if (canon_att_cls and canon_att_cls in CANONICAL_CLASSES and canon_att_cls != "unknown")
-                else ""
-            )
-            lines.append(f"• {html.escape(p)} / {html.escape(m)} {mark}{cls_info}")
-        if lines:
-            attempts_block = "\nПопытки:\n" + "\n".join(lines) + "\n"
-
-    # Strictly typed technical diagnostic snapshot: ZERO PII (no user ID, chat ID, or raw exception/input strings)
-    text = (
-        f"{alert_title}"
-        f"Бот: <code>{html.escape(b_name)}</code>\n"
-        f"Платформа: <code>{platform_norm}</code> | Канал: <code>{html.escape(request_type)}</code>\n"
-        f"Primary: {html.escape(primary_provider)} / {html.escape(primary_model)} ❌\n"
-        f"{fb_lines}"
-        f"{attempts_block}\n"
-        f"Ошибка:\n"
-        f"<code>{html.escape(err_type_str)}</code>\n\n"
-        f"Классификация:\n"
-        f"<code>{html.escape(cls_str)}</code>\n"
-        f"{ai_log_line}"
-    )
-    text = sanitize_secret_values(text)
-
-    # Durable DB-backed outbox delivery: single canonical route with per-recipient status,
-    # retry, lease recovery, and companion Telegram routing. No parallel direct sends.
+    # Durable DB-backed outbox delivery: resolve incident & canonical origin identity FIRST
+    # so the notification always identifies the actual source bot instance without guessing.
     try:
         from ai_incident_manager import (
             enqueue_terminal_ai_failure_notification,
@@ -1011,10 +1890,11 @@ async def send_terminal_ai_failure_alert(
             record_ai_provider_failure,
         )
         target_incident_id = incident_id
+        resolved_origin_id = origin_instance_id
         if target_incident_id is None:
             err_for_inc = exception or Exception(err_type_str)
             target_inc = await record_ai_provider_failure(
-                origin_instance_id=None,
+                origin_instance_id=origin_instance_id,
                 provider=primary_provider or provider or "unknown",
                 error=err_for_inc,
                 operation=request_type or "chat",
@@ -1031,6 +1911,12 @@ async def send_terminal_ai_failure_alert(
                     )
                     return False
                 target_incident_id = target_inc.id
+                resolved_origin_id = resolved_origin_id or target_inc.origin_instance_id
+        elif not resolved_origin_id:
+            resolved_origin_id = await _lookup_incident_origin_instance_id(
+                target_incident_id,
+                session_maker=session_maker,
+            )
 
         if target_incident_id is None:
             logging.getLogger(__name__).error(
@@ -1038,9 +1924,132 @@ async def send_terminal_ai_failure_alert(
             )
             return False
 
+        b_name, platform_norm = resolve_notification_bot_identity(
+            origin_instance_id=resolved_origin_id,
+            platform=platform,
+            bot_name=bot_name,
+        )
+        header_prefix = f"[{platform_norm}] " if platform_norm else ""
+
+        if title:
+            t_str = sanitize_secret_values(str(title).strip())
+            t_str = re.sub(r"(?i)\b(patient|user|client|customer|token|secret)[_-]?\w+\b", "[REDACTED]", t_str)
+            # Extract inner content if already wrapped in canonical bold header
+            match_header = re.match(r"^🚨\s*<b>(?:\[.*?\])?\s*(.*?)\s*</b>$", t_str, flags=re.DOTALL)
+            inner_title = match_header.group(1) if match_header else t_str
+            alert_title = f"🚨 <b>{header_prefix}{html.escape(inner_title)}</b>\n\n"
+        else:
+            title_suffix = _format_operation_title_suffix(request_type)
+            alert_title = f"🚨 <b>{header_prefix}Сбой ИИ {html.escape(title_suffix)}</b>\n\n"
+
+        eff_failure = attached_failure or (
+            prov_failure
+            if (
+                prov_failure is not None
+                and (
+                    prov_failure.classification_source != "message_fallback"
+                    or prov_failure.http_status is not None
+                    or prov_failure.classification == cls_str
+                )
+            )
+            else None
+        )
+        reasoning_confirmed = cls_str == "empty_response" and _has_confirmed_reasoning_without_visible_text(exception)
+        reason_desc = describe_error_classification(
+            cls_str,
+            failure=eff_failure,
+            provider=primary_provider,
+        )
+        reasoning_hint = _extract_empty_content_reasoning_hint(exception) if reasoning_confirmed else ""
+        reason_lower = _lowercase_first(reason_desc)
+
+        if fallback_provider and cls_str == "configuration":
+            what_happened = (
+                f"Основной AI-провайдер не сработал, а резервный провайдер настроен некорректно — {reason_lower}."
+            )
+            consequence = "AI-запрос завершился сбоем, ответ от ИИ по этому запросу не получен."
+        elif fallback_provider:
+            what_happened = (
+                f"Не сработали основной и резервный AI-провайдеры — {reason_lower}{reasoning_hint}."
+            )
+            consequence = "AI-запрос завершился сбоем на обоих провайдерах, ответ от ИИ по этому запросу не получен."
+        else:
+            what_happened = f"AI-провайдер не смог выполнить запрос — {reason_lower}{reasoning_hint}."
+            consequence = "AI-запрос завершился сбоем, ответ от ИИ по этому запросу не получен."
+
+        admin_action = describe_admin_action(
+            cls_str,
+            failure=eff_failure,
+            fallback_succeeded=False,
+            has_fallback_configured=bool(fallback_provider and cls_str != "configuration"),
+            provider=primary_provider,
+            reasoning_confirmed=reasoning_confirmed,
+        )
+        operation_label = format_operation_label(request_type)
+
+        ai_log_line = "AI Log: не удалось сохранить"
+        if ai_log_ids:
+            safe_logs = [f"#{i}" for i in ai_log_ids if str(i).isdigit()]
+            if safe_logs:
+                label = "AI Log:" if len(safe_logs) == 1 else "AI Log IDs:"
+                ai_log_line = f"{label} {', '.join(safe_logs)}"
+
+        fb_lines = ""
+        if fallback_provider:
+            fb_lines = f"<b>Резервный:</b> {html.escape(fallback_provider)} / {html.escape(fallback_model or '—')} ❌\n"
+
+        attempts_block = ""
+        if provider_attempts:
+            lines = []
+            for att in provider_attempts:
+                if not isinstance(att, dict):
+                    continue
+                p = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(att.get("provider") or "Unknown"))[:32] or "Unknown"
+                m = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(att.get("model") or "—"))[:64] or "—"
+                st = str(att.get("status") or "UNKNOWN").upper()
+                mark = "✅" if st in ("SUCCESS", "TRUE", "1") else "❌"
+                raw_cls = att.get("classification")
+                canon_att_cls = canonical_classification(raw_cls) if raw_cls else None
+                if canon_att_cls and canon_att_cls in CANONICAL_CLASSES and canon_att_cls != "unknown":
+                    att_desc = _lowercase_first(describe_error_classification(canon_att_cls, provider=p))
+                    cls_info = f" — {html.escape(att_desc)} (<code>{html.escape(canon_att_cls)}</code>)"
+                else:
+                    cls_info = ""
+                lines.append(f"• {html.escape(p)} / {html.escape(m)} {mark}{cls_info}")
+            if lines:
+                attempts_block = "<b>Попытки:</b>\n" + "\n".join(lines) + "\n"
+
+        tech_platform = platform_norm or "не определена"
+        tech_meta = _format_safe_technical_meta(
+            failure=eff_failure,
+            classification=cls_str,
+            err_type_str=err_type_str,
+        )
+        tech_meta_line = f"{tech_meta}\n" if tech_meta else ""
+
+        # Strictly typed diagnostic snapshot: ZERO PII (no user ID, chat ID, or raw exception/input strings)
+        text = (
+            f"{alert_title}"
+            f"<b>Бот:</b> {format_bot_identity_line(b_name, platform_norm)}\n"
+            f"<b>Операция:</b> {html.escape(operation_label)}\n"
+            f"<b>Что произошло:</b> {html.escape(what_happened)}\n"
+            f"<b>Основной:</b> {html.escape(primary_provider)} / {html.escape(primary_model)} ❌\n"
+            f"{fb_lines}"
+            f"{attempts_block}"
+            f"<b>Последствия:</b> {html.escape(consequence)}\n"
+            f"<b>Что делать:</b> {html.escape(admin_action)}\n\n"
+            f"<i>Технические детали:</i>\n"
+            f"Платформа: <code>{html.escape(tech_platform)}</code> | Канал: <code>{html.escape(request_type)}</code>\n"
+            f"Ошибка: <code>{html.escape(err_type_str)}</code>\n"
+            f"Классификация: <code>{html.escape(cls_str)}</code>\n"
+            f"{tech_meta_line}"
+            f"{ai_log_line}"
+        )
+        text = sanitize_secret_values(text)
+
         enqueued = await enqueue_terminal_ai_failure_notification(
             incident_id=target_incident_id,
-            origin_instance_id=None,
+            origin_instance_id=resolved_origin_id,
             text=text,
             cooldown_seconds=1800,
             session_maker=session_maker,
@@ -1071,6 +2080,7 @@ async def send_output_budget_exhausted_alert(
     user: Any | None = None,
     chat_id: int | None = None,
     bot_name: str | None = None,
+    origin_instance_id: str | None = None,
     request_type: str = "chat",
     provider: str = "Deepseek",
     model: str = "",
@@ -1101,28 +2111,14 @@ async def send_output_budget_exhausted_alert(
         full_name = getattr(user, "full_name", None) or getattr(user, "name", None) or full_name
         platform = getattr(user, "platform", platform) or platform
 
-    platform_norm = "MAX" if platform and platform.lower() == "max" else "Telegram"
-    detected_bot_name = None
-    if platform_norm == "MAX":
-        try:
-            from notification_routing import detect_current_instance
-            _inst = detect_current_instance()
-            if _inst and _inst.get("username"):
-                detected_bot_name = _inst["username"]
-        except Exception:
-            pass
-    b_name = (
-        bot_name
-        or os.getenv("MAX_BOT_NAME")
-        or os.getenv("BOT_NAME")
-        or os.getenv("BOT_USERNAME")
-        or detected_bot_name
-        or "tgpsychobot"
-    )
-
     clean_provider = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(provider or "Deepseek"))[:32] or "Deepseek"
     clean_model = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(model or "—"))[:64] or "—"
-    req_type_clean = "vision" if str(request_type).lower() == "vision" else "chat"
+    raw_req_type = str(request_type or "chat").strip().lower()
+    req_type_clean = (
+        raw_req_type
+        if raw_req_type in {"chat", "vision", "transcription", "image_generation", "image_edit", "edit_image", "followup"}
+        else "chat"
+    )
 
     safe_finish = str(finish_reason or "length").strip().lower()
     if safe_finish not in {"length", "max_tokens", "token_limit", "context_length", "model_context_limit"}:
@@ -1130,23 +2126,34 @@ async def send_output_budget_exhausted_alert(
 
     safe_vis_len = int(visible_content_length) if str(visible_content_length).isdigit() else 0
     safe_reas_len = int(reasoning_content_length) if str(reasoning_content_length).isdigit() else 0
+    reasoning_present = False
+    exc_diag = getattr(exception, "diagnostics", None) if exception is not None else None
+    if exc_diag is not None:
+        if isinstance(exc_diag, dict):
+            diag_vis = exc_diag.get("visible_content_length")
+            diag_reas = exc_diag.get("reasoning_content_length")
+            diag_reas_present = bool(exc_diag.get("reasoning_content_present"))
+            diag_finish = exc_diag.get("finish_reason")
+        else:
+            diag_vis = getattr(exc_diag, "visible_content_length", None)
+            diag_reas = getattr(exc_diag, "reasoning_content_length", None)
+            diag_reas_present = bool(getattr(exc_diag, "reasoning_content_present", False))
+            diag_finish = getattr(exc_diag, "finish_reason", None)
+        if safe_vis_len == 0 and isinstance(diag_vis, int) and diag_vis > 0:
+            safe_vis_len = diag_vis
+        if safe_reas_len == 0 and isinstance(diag_reas, int) and diag_reas > 0:
+            safe_reas_len = diag_reas
+        reasoning_present = diag_reas_present or safe_reas_len > 0
+        if safe_finish == "length" and isinstance(diag_finish, str):
+            cand_finish = diag_finish.strip().lower()
+            if cand_finish in {"length", "max_tokens", "token_limit", "context_length", "model_context_limit", "max_output_tokens"}:
+                safe_finish = cand_finish
+    else:
+        reasoning_present = safe_reas_len > 0
+
     safe_max_tokens = int(max_tokens) if str(max_tokens).isdigit() else 65536
 
     ai_log_str = f"#{ai_log_id}" if ai_log_id is not None and str(ai_log_id).isdigit() else "не зафиксирован"
-
-    title = f"⚠️ <b>[{platform_norm}] {html.escape(clean_provider)} исчерпал output budget ({html.escape(req_type_clean)})</b>\n\n"
-    text = (
-        f"{title}"
-        f"Бот: <code>{html.escape(b_name)}</code>\n"
-        f"Платформа: <code>{platform_norm}</code> | Канал: <code>{html.escape(req_type_clean)}</code>\n"
-        f"Провайдер: <code>{html.escape(clean_provider)}</code> / <code>{html.escape(clean_model)}</code>\n"
-        f"Причина: <code>{html.escape(safe_finish)}</code>\n"
-        f"Длина видимого ответа: <code>{safe_vis_len}</code>\n"
-        f"Длина рассуждений: <code>{safe_reas_len}</code>\n"
-        f"Лимит max_tokens: <code>{safe_max_tokens}</code>\n"
-        f"AI Log: {ai_log_str}"
-    )
-    text = sanitize_secret_values(text)
 
     try:
         from ai_incident_manager import (
@@ -1155,10 +2162,11 @@ async def send_output_budget_exhausted_alert(
             record_ai_provider_failure,
         )
         target_incident_id = incident_id
+        resolved_origin_id = origin_instance_id
         if target_incident_id is None:
             err_for_inc = exception if isinstance(exception, Exception) else Exception("AI output budget exhausted (max_tokens)")
             target_inc = await record_ai_provider_failure(
-                origin_instance_id=None,
+                origin_instance_id=origin_instance_id,
                 provider=clean_provider,
                 error=err_for_inc,
                 operation=req_type_clean,
@@ -1173,13 +2181,89 @@ async def send_output_budget_exhausted_alert(
                     logging.getLogger(__name__).info("[AI Alert] Stale output budget failure on superseded key. Suppressing.")
                     return False
                 target_incident_id = target_inc.id
+                resolved_origin_id = resolved_origin_id or target_inc.origin_instance_id
+        elif not resolved_origin_id:
+            resolved_origin_id = await _lookup_incident_origin_instance_id(
+                target_incident_id,
+                session_maker=session_maker,
+            )
 
         if target_incident_id is None:
             return False
 
+        b_name, platform_norm = resolve_notification_bot_identity(
+            origin_instance_id=resolved_origin_id,
+            platform=platform,
+            bot_name=bot_name,
+        )
+        header_prefix = f"[{platform_norm}] " if platform_norm else ""
+        operation_label = format_operation_label(req_type_clean)
+        tech_platform = platform_norm or "не определена"
+
+        if safe_vis_len == 0 and safe_reas_len > 0:
+            what_happened = (
+                f"Модель потратила весь лимит токенов вывода ({safe_max_tokens}) на внутренние рассуждения "
+                f"({safe_reas_len} симв.) и не сформировала видимый ответ."
+            )
+        elif safe_vis_len == 0 and reasoning_present:
+            what_happened = (
+                f"Модель потратила весь лимит токенов вывода ({safe_max_tokens}) на внутренние рассуждения "
+                f"и не сформировала видимый ответ."
+            )
+        elif safe_vis_len == 0:
+            what_happened = (
+                f"Модель исчерпала лимит токенов вывода ({safe_max_tokens}) и не сформировала видимый ответ."
+            )
+        elif safe_reas_len > 0:
+            what_happened = (
+                f"Модель исчерпала лимит токенов вывода ({safe_max_tokens}) и оборвала ответ "
+                f"(видимый текст: {safe_vis_len} симв., внутренние рассуждения: {safe_reas_len} симв.)."
+            )
+        else:
+            what_happened = (
+                f"Модель исчерпала лимит токенов вывода ({safe_max_tokens}) и оборвала ответ "
+                f"(видимый текст: {safe_vis_len} симв.)."
+            )
+
+        consequence = (
+            "Запрос к этому провайдеру не дал завершённого ответа. "
+            "Если настроен резервный провайдер, бот попробует выполнить запрос через него; иначе запрос завершится сбоем."
+        )
+        admin_action = describe_admin_action(
+            "output_budget_exhausted",
+            fallback_succeeded=False,
+            provider=clean_provider,
+            reasoning_confirmed=reasoning_present,
+        )
+        counts_line = (
+            f"Видимый текст: <code>{safe_vis_len}</code> | Рассуждения: <code>{safe_reas_len}</code> | max_tokens: <code>{safe_max_tokens}</code>"
+            if reasoning_present
+            else f"Видимый текст: <code>{safe_vis_len}</code> | max_tokens: <code>{safe_max_tokens}</code>"
+        )
+
+        title_line = (
+            f"⚠️ <b>{header_prefix}{html.escape(clean_provider)} исчерпал лимит ответа "
+            f"(исчерпал output budget)</b>\n\n"
+        )
+        text = (
+            f"{title_line}"
+            f"<b>Бот:</b> {format_bot_identity_line(b_name, platform_norm)}\n"
+            f"<b>Операция:</b> {html.escape(operation_label)}\n"
+            f"<b>Что произошло:</b> {html.escape(what_happened)}\n"
+            f"<b>Провайдер и модель:</b> {html.escape(clean_provider)} / {html.escape(clean_model)} ❌\n"
+            f"<b>Последствия:</b> {html.escape(consequence)}\n"
+            f"<b>Что делать:</b> {html.escape(admin_action)}\n\n"
+            f"<i>Технические детали:</i>\n"
+            f"Платформа: <code>{html.escape(tech_platform)}</code> | Канал: <code>{html.escape(req_type_clean)}</code>\n"
+            f"Причина: <code>{html.escape(safe_finish)}</code> | Классификация: <code>output_budget_exhausted</code>\n"
+            f"{counts_line}\n"
+            f"AI Log: {ai_log_str}"
+        )
+        text = sanitize_secret_values(text)
+
         enqueued = await enqueue_ai_notification_event(
             incident_id=target_incident_id,
-            origin_instance_id=None,
+            origin_instance_id=resolved_origin_id,
             event_type="output_budget_exhausted",
             text=text,
             cooldown_seconds=1800,
@@ -1204,6 +2288,7 @@ async def send_ai_fallback_used_alert(
     user: Any | None = None,
     chat_id: int | None = None,
     bot_name: str | None = None,
+    origin_instance_id: str | None = None,
     request_type: str = "chat",
     primary_provider: str | None = None,
     primary_model: str | None = None,
@@ -1232,22 +2317,28 @@ async def send_ai_fallback_used_alert(
         CANONICAL_CLASSES,
         KNOWN_EXCEPTION_NAMES,
         KNOWN_TECHNICAL_CODES,
+        OPERATOR_CLASSES,
         ProviderFailure,
         canonical_classification,
+        normalize_exception,
     )
 
     clean_primary_prov = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(primary_provider or failed_provider or "Unknown"))[:32] or "Unknown"
     clean_primary_mod = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(primary_model or failed_model or "—"))[:64] or "—"
     clean_fallback_prov = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(fallback_provider or "Unknown"))[:32] or "Unknown"
     clean_fallback_mod = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(fallback_model or "—"))[:64] or "—"
-    req_type_clean = "vision" if str(request_type).lower() == "vision" else "chat"
-
-    platform_norm = "MAX" if platform.lower() == "max" else "Telegram"
-    b_name = bot_name or os.getenv("BOT_NAME") or os.getenv("BOT_USERNAME") or "tgpsychobot"
+    raw_req_type = str(request_type or "chat").strip().lower()
+    req_type_clean = (
+        raw_req_type
+        if raw_req_type in {"chat", "vision", "transcription", "image_generation", "image_edit", "edit_image", "followup"}
+        else "chat"
+    )
 
     err_target = primary_error or reason or failure_reason
     err_type_str = "ProviderFailure"
     cls_candidate = None
+    prov_failure = _extract_provider_failure(err_target)
+    explicit_detail_code: str | None = None
 
     if isinstance(err_target, ProviderFailure):
         cls_candidate = err_target.classification
@@ -1273,7 +2364,19 @@ async def send_ai_fallback_used_alert(
             err_type_str = t_name
         else:
             err_type_str = "ProviderFailure"
-        cls_candidate = getattr(err_target, "classification", None)
+        if prov_failure is not None:
+            cls_candidate = prov_failure.classification
+        else:
+            cls_candidate = getattr(err_target, "classification", None)
+            norm_failure = normalize_exception(
+                err_target,
+                provider=clean_primary_prov,
+                operation=req_type_clean,
+            )
+            if not cls_candidate and norm_failure.classification in CANONICAL_CLASSES and norm_failure.classification != "unknown":
+                cls_candidate = norm_failure.classification
+            if norm_failure.classification_source != "message_fallback" or norm_failure.http_status is not None:
+                prov_failure = norm_failure
     elif isinstance(err_target, str):
         # Strictly accept only verified canonical technical codes; NEVER use regex or accept arbitrary free text
         s_code = err_target.strip()
@@ -1285,6 +2388,7 @@ async def send_ai_fallback_used_alert(
         ):
             err_type_str = s_code
             cls_candidate = s_norm
+            explicit_detail_code = s_norm
         else:
             err_type_str = "ProviderFailure"
             cls_candidate = None
@@ -1297,45 +2401,6 @@ async def send_ai_fallback_used_alert(
     else:
         cls_str = "fallback_recovery"
 
-    title_type = "при анализе изображения" if req_type_clean == "vision" else "в текстовом диалоге"
-
-    eff_attempts = provider_attempts or attempts
-    attempts_block = ""
-    if eff_attempts:
-        lines = []
-        for att in eff_attempts:
-            if not isinstance(att, dict):
-                continue
-            p = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(att.get("provider") or "Unknown"))[:32] or "Unknown"
-            m = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(att.get("model") or "—"))[:64] or "—"
-            st = str(att.get("status") or "UNKNOWN").upper()
-            mark = "✅" if st in ("SUCCESS", "TRUE", "1") else "❌"
-            raw_cls = att.get("classification")
-            canon_att_cls = canonical_classification(raw_cls) if raw_cls else None
-            cls_info = f" ({canon_att_cls})" if (canon_att_cls and canon_att_cls in CANONICAL_CLASSES and canon_att_cls != "unknown") else ""
-            lines.append(f"• {html.escape(p)} / {html.escape(m)} {mark}{cls_info}")
-        if lines:
-            attempts_block = "\nПопытки:\n" + "\n".join(lines) + "\n"
-
-    ai_log_line = ""
-    if ai_log_ids:
-        safe_logs = [f"#{i}" for i in ai_log_ids if str(i).isdigit()]
-        if safe_logs:
-            ai_log_line = f"\nAI Log IDs: {', '.join(safe_logs)}"
-
-    text = (
-        f"ℹ️ <b>[{platform_norm}] Использован резервный AI-провайдер {title_type}</b>\n\n"
-        f"Бот: <code>{html.escape(b_name)}</code>\n"
-        f"Платформа: <code>{platform_norm}</code> | Канал: <code>{html.escape(req_type_clean)}</code>\n"
-        f"Основной: {html.escape(clean_primary_prov)} / {html.escape(clean_primary_mod)} ❌\n"
-        f"Резервный: {html.escape(clean_fallback_prov)} / {html.escape(clean_fallback_mod)} ✅\n"
-        f"{attempts_block}"
-        f"Тип сбоя: <code>{html.escape(err_type_str)}</code>\n"
-        f"Классификация: <code>{html.escape(cls_str)}</code>\n"
-        f"{ai_log_line}"
-    )
-    text = sanitize_secret_values(text)
-
     try:
         from ai_incident_manager import (
             enqueue_ai_notification_event,
@@ -1343,6 +2408,7 @@ async def send_ai_fallback_used_alert(
             record_ai_provider_failure,
         )
         target_incident_id = incident_id
+        resolved_origin_id = origin_instance_id
         if target_incident_id is None:
             err_for_inc = (
                 err_target
@@ -1350,7 +2416,7 @@ async def send_ai_fallback_used_alert(
                 else Exception("Primary provider failed; fallback used")
             )
             target_inc = await record_ai_provider_failure(
-                origin_instance_id=None,
+                origin_instance_id=origin_instance_id,
                 provider=clean_primary_prov,
                 error=err_for_inc,
                 operation=req_type_clean,
@@ -1368,13 +2434,118 @@ async def send_ai_fallback_used_alert(
                     logging.getLogger(__name__).info("[AI Alert] Stale fallback used on superseded key. Suppressing.")
                     return False
                 target_incident_id = target_inc.id
+                resolved_origin_id = resolved_origin_id or target_inc.origin_instance_id
+        elif not resolved_origin_id:
+            resolved_origin_id = await _lookup_incident_origin_instance_id(
+                target_incident_id,
+                session_maker=session_maker,
+            )
 
         if target_incident_id is None:
             return False
 
+        b_name, platform_norm = resolve_notification_bot_identity(
+            origin_instance_id=resolved_origin_id,
+            platform=platform,
+            bot_name=bot_name,
+        )
+        header_prefix = f"[{platform_norm}] " if platform_norm else ""
+        title_type = _format_operation_title_suffix(req_type_clean)
+        operation_label = format_operation_label(req_type_clean)
+        tech_platform = platform_norm or "не определена"
+
+        reasoning_confirmed = cls_str == "empty_response" and _has_confirmed_reasoning_without_visible_text(err_target)
+        reason_desc = describe_error_classification(
+            cls_str,
+            failure=prov_failure,
+            detail_code=explicit_detail_code,
+            provider=clean_primary_prov,
+        )
+        reasoning_hint = _extract_empty_content_reasoning_hint(err_target) if reasoning_confirmed else ""
+        what_happened = (
+            f"Основной AI-провайдер не сработал — {_lowercase_first(reason_desc)}{reasoning_hint}. "
+            f"Бот автоматически переключился на резервный провайдер."
+        )
+        is_operator_action, _, _, _ = _resolve_failure_flags(
+            cls_str,
+            failure=prov_failure,
+            detail_code=explicit_detail_code,
+        )
+        if is_operator_action:
+            consequence = (
+                "Ответ от резервного AI-провайдера получен успешно, но основной провайдер остаётся неисправным."
+            )
+        else:
+            consequence = "Ответ от резервного AI-провайдера получен успешно."
+
+        admin_action = describe_admin_action(
+            cls_str,
+            failure=prov_failure,
+            detail_code=explicit_detail_code,
+            fallback_succeeded=True,
+            provider=clean_primary_prov,
+            reasoning_confirmed=reasoning_confirmed,
+        )
+
+        eff_attempts = provider_attempts or attempts
+        attempts_block = ""
+        if eff_attempts:
+            lines = []
+            for att in eff_attempts:
+                if not isinstance(att, dict):
+                    continue
+                p = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(att.get("provider") or "Unknown"))[:32] or "Unknown"
+                m = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(att.get("model") or "—"))[:64] or "—"
+                st = str(att.get("status") or "UNKNOWN").upper()
+                mark = "✅" if st in ("SUCCESS", "TRUE", "1") else "❌"
+                raw_cls = att.get("classification")
+                canon_att_cls = canonical_classification(raw_cls) if raw_cls else None
+                if canon_att_cls and canon_att_cls in CANONICAL_CLASSES and canon_att_cls != "unknown":
+                    att_desc = _lowercase_first(describe_error_classification(canon_att_cls, provider=p))
+                    cls_info = f" — {html.escape(att_desc)} (<code>{html.escape(canon_att_cls)}</code>)"
+                else:
+                    cls_info = ""
+                lines.append(f"• {html.escape(p)} / {html.escape(m)} {mark}{cls_info}")
+            if lines:
+                attempts_block = "<b>Попытки:</b>\n" + "\n".join(lines) + "\n"
+
+        tech_meta = _format_safe_technical_meta(
+            failure=prov_failure,
+            detail_code=explicit_detail_code,
+            classification=cls_str,
+            err_type_str=err_type_str,
+        )
+        tech_meta_line = f"\n{tech_meta}" if tech_meta else ""
+
+        ai_log_line = ""
+        if ai_log_ids:
+            safe_logs = [f"#{i}" for i in ai_log_ids if str(i).isdigit()]
+            if safe_logs:
+                label = "AI Log:" if len(safe_logs) == 1 else "AI Log IDs:"
+                ai_log_line = f"\n{label} {', '.join(safe_logs)}"
+
+        text = (
+            f"ℹ️ <b>{header_prefix}Использован резервный AI-провайдер {title_type}</b>\n\n"
+            f"<b>Бот:</b> {format_bot_identity_line(b_name, platform_norm)}\n"
+            f"<b>Операция:</b> {html.escape(operation_label)}\n"
+            f"<b>Что произошло:</b> {html.escape(what_happened)}\n"
+            f"<b>Основной:</b> {html.escape(clean_primary_prov)} / {html.escape(clean_primary_mod)} ❌\n"
+            f"<b>Резервный:</b> {html.escape(clean_fallback_prov)} / {html.escape(clean_fallback_mod)} ✅\n"
+            f"{attempts_block}"
+            f"<b>Последствия:</b> {html.escape(consequence)}\n"
+            f"<b>Что делать:</b> {html.escape(admin_action)}\n\n"
+            f"<i>Технические детали:</i>\n"
+            f"Платформа: <code>{html.escape(tech_platform)}</code> | Канал: <code>{html.escape(req_type_clean)}</code>\n"
+            f"Тип сбоя: <code>{html.escape(err_type_str)}</code>\n"
+            f"Классификация: <code>{html.escape(cls_str)}</code>"
+            f"{tech_meta_line}"
+            f"{ai_log_line}"
+        )
+        text = sanitize_secret_values(text)
+
         enqueued = await enqueue_ai_notification_event(
             incident_id=target_incident_id,
-            origin_instance_id=None,
+            origin_instance_id=resolved_origin_id,
             event_type="fallback_used",
             text=text,
             cooldown_seconds=1800,
