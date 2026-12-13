@@ -494,15 +494,19 @@ def _build_ai_attempt(
     status: str = "FAILED",
     classification: str | None = None,
     include_context: bool = True,
-) -> dict[str, str | None]:
+    attempt_role: str | None = None,
+) -> dict[str, Any]:
     if error is None:
-        return {
+        item: dict[str, Any] = {
             "provider": provider,
             "model": model,
             "status": status,
             "classification": classification,
             "error": "Ответ получен" if status == "SUCCESS" else "Неизвестная ошибка",
         }
+        if attempt_role:
+            item["attempt_role"] = attempt_role
+        return item
     error_classification, _ = classify_external_error(
         error,
         provider=provider,
@@ -511,17 +515,43 @@ def _build_ai_attempt(
     root = root_cause_exception(error, include_context=include_context) or error
     from provider_failures import normalize_exception
     failure = normalize_exception(error, provider or "")
-    return {
+    diag_dict = dict(failure.diagnostics())
+    err_diag = getattr(error, "diagnostics", None)
+    if err_diag is not None:
+        for key in ("reasoning_content_present", "visible_content_length", "reasoning_content_length"):
+            val = err_diag.get(key) if isinstance(err_diag, dict) else getattr(err_diag, key, None)
+            if val is not None and key not in diag_dict:
+                diag_dict[key] = val
+    explicit_detail = getattr(error, "detail_code", None)
+    if explicit_detail and isinstance(explicit_detail, str):
+        diag_dict["detail_code"] = explicit_detail
+    eff_classification = classification or (
+        failure.classification if failure.classification != "unknown" else error_classification
+    )
+    eff_retryable = failure.retryable
+    eff_network_attempted = failure.network_attempted
+    if status in ("CONFIGURATION_ERROR", "NOT_CALLED", "SKIPPED") or eff_classification == "configuration":
+        diag_dict["classification"] = "configuration"
+        diag_dict["network_attempted"] = False
+        diag_dict["retryable"] = False
+        diag_dict["transient"] = False
+        diag_dict["operator_action_required"] = True
+        eff_retryable = False
+        eff_network_attempted = False
+    item = {
         "provider": provider,
         "model": model,
         "status": status,
-        "classification": classification or error_classification,
-        "retryable": failure.retryable,
-        "network_attempted": failure.network_attempted,
-        "diagnostics": failure.diagnostics(),
+        "classification": eff_classification,
+        "retryable": eff_retryable,
+        "network_attempted": eff_network_attempted,
+        "diagnostics": diag_dict,
         "exception_class": type(root).__name__,
         "error": exception_summary(error, include_context=include_context),
     }
+    if attempt_role:
+        item["attempt_role"] = attempt_role
+    return item
 
 
 def _kie_model_base_url(base_url: str, model: str) -> str:
@@ -1951,16 +1981,14 @@ async def transcribe_voice_message(file_bytes: bytes, filename: str) -> str:
                     except Exception as inc_exc:
                         logging.warning("Failed to record transcription failures: %s", inc_exc)
                     fallback_exc.provider_attempts = (
-                        {
-                            "provider": "KIE",
-                            "model": model,
-                            "error": exception_summary(kie_exc),
-                        },
-                        {
-                            "provider": "OpenAI",
-                            "model": "whisper-1",
-                            "error": exception_summary(fallback_exc, include_context=False),
-                        },
+                        _build_ai_attempt("KIE", model, kie_exc, attempt_role="primary"),
+                        _build_ai_attempt(
+                            "OpenAI",
+                            "whisper-1",
+                            fallback_exc,
+                            include_context=False,
+                            attempt_role="fallback",
+                        ),
                     )
                     raise fallback_exc from kie_exc
 
@@ -2571,6 +2599,7 @@ async def get_ai_response(
                         "Fallback AI provider configuration is incomplete: provider and model are required"
                     )
                     fallback_config_error.classification = "configuration"
+                    fallback_config_error.detail_code = "fallback_configuration_incomplete"
                     fb_meta = extract_error_metadata(fallback_config_error, provider=fb_provider or "")
                     fb_log_id = await record_ai_attempt_log(
                         session,
@@ -2597,6 +2626,17 @@ async def get_ai_response(
                         diagnostics=fb_meta["diagnostics"],
                         provider_response_payload=fb_meta["provider_response_payload"],
                     )
+                    terminal_attempts = (
+                        _build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),
+                        _build_ai_attempt(
+                            fb_provider,
+                            fb_model,
+                            fallback_config_error,
+                            status="CONFIGURATION_ERROR",
+                            classification="configuration",
+                            attempt_role="fallback",
+                        ),
+                    )
                     await send_terminal_ai_failure_alert(
                         bot=bot,
                         platform="telegram",
@@ -2606,6 +2646,9 @@ async def get_ai_response(
                         fallback_provider=fb_provider,
                         fallback_model=fb_model,
                         exception=primary_err,
+                        primary_error=primary_err,
+                        fallback_error=fallback_config_error,
+                        provider_attempts=terminal_attempts,
                         classification=err_meta["error_classification"],
                         ai_log_ids=[i for i in (primary_log_id, fb_log_id) if i is not None] or None,
                         incident_id=getattr(inc_primary, "id", None),
@@ -2639,11 +2682,14 @@ async def get_ai_response(
                     primary_provider=primary_prov,
                     primary_model=primary_mod,
                     exception=primary_err,
+                    primary_error=primary_err,
+                    provider_attempts=(_build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),),
                     classification=err_meta["error_classification"],
                     ai_log_ids=[primary_log_id] if primary_log_id else None,
                     incident_id=getattr(inc_primary, "id", None),
                     credential_scope=prim_cred_scope,
                     attempt_started_at=primary_started_at,
+                    session_maker=async_session_maker,
                 )
                 if isinstance(primary_err, AIServiceError):
                     primary_err.ai_log_ids = [primary_log_id] if primary_log_id else None
@@ -2686,6 +2732,7 @@ async def get_ai_response(
                     f"API key for fallback AI provider '{fb_provider}' is not configured"
                 )
                 fallback_config_error.classification = "configuration"
+                fallback_config_error.detail_code = "fallback_api_key_missing"
                 fb_meta = extract_error_metadata(fallback_config_error, provider=fb_provider)
                 fb_log_id = await record_ai_attempt_log(
                     session,
@@ -2712,6 +2759,17 @@ async def get_ai_response(
                     diagnostics=fb_meta["diagnostics"],
                     provider_response_payload=fb_meta["provider_response_payload"],
                 )
+                terminal_attempts = (
+                    _build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),
+                    _build_ai_attempt(
+                        fb_provider,
+                        fb_model,
+                        fallback_config_error,
+                        status="CONFIGURATION_ERROR",
+                        classification="configuration",
+                        attempt_role="fallback",
+                    ),
+                )
                 await send_terminal_ai_failure_alert(
                     bot=bot,
                     platform="telegram",
@@ -2721,11 +2779,15 @@ async def get_ai_response(
                     fallback_provider=fb_provider,
                     fallback_model=fb_model,
                     exception=primary_err,
+                    primary_error=primary_err,
+                    fallback_error=fallback_config_error,
+                    provider_attempts=terminal_attempts,
                     classification="configuration",
                     ai_log_ids=[i for i in (primary_log_id, fb_log_id) if i is not None] or None,
                     incident_id=getattr(inc_primary, "id", None),
                     credential_scope=prim_cred_scope,
                     attempt_started_at=primary_started_at,
+                    session_maker=async_session_maker,
                 )
                 logging.error(
                     "Fallback provider '%s' has no API key configured",
@@ -2923,6 +2985,16 @@ async def get_ai_response(
                     logging.warning("Failed to record AI fallback failure: %s", rec_err)
 
                 ai_log_ids = [i for i in (primary_log_id, fb_log_id) if i is not None]
+                terminal_attempts = (
+                    _build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),
+                    _build_ai_attempt(
+                        fb_prov,
+                        fb_mod,
+                        fb_err,
+                        include_context=False,
+                        attempt_role="fallback",
+                    ),
+                )
                 await send_terminal_ai_failure_alert(
                     bot=bot,
                     platform="telegram",
@@ -2932,11 +3004,15 @@ async def get_ai_response(
                     fallback_provider=fb_prov,
                     fallback_model=fb_mod,
                     exception=fb_err,
+                    primary_error=primary_err,
+                    fallback_error=fb_err,
+                    provider_attempts=terminal_attempts,
                     classification=fb_err_meta["error_classification"],
                     ai_log_ids=ai_log_ids if ai_log_ids else None,
                     incident_id=getattr(inc_fb or inc_primary, "id", None),
                     credential_scope=fb_cred_scope,
                     attempt_started_at=fallback_started_at,
+                    session_maker=async_session_maker,
                 )
 
                 logging.error(f"Fallback provider '{fb_prov}' also failed: {fb_err}")
@@ -4212,6 +4288,24 @@ async def analyze_image_content(
         fb_kind = getattr(diagnostics, "fallback_kind", None) if hasattr(diagnostics, "fallback_kind") else (diagnostics.get("fallback_kind") if isinstance(diagnostics, dict) else None)
         stg = getattr(diagnostics, "stage", None) if hasattr(diagnostics, "stage") else (diagnostics.get("stage") if isinstance(diagnostics, dict) else None)
 
+        att_diag: dict[str, Any] | None = None
+        att_retryable: bool | None = None
+        att_network_attempted: bool | None = None
+        att_exc_class: str | None = None
+        if err is not None:
+            from provider_failures import normalize_exception
+            att_failure = normalize_exception(err, p_name or "", "vision")
+            att_diag = dict(att_failure.diagnostics())
+            err_diag_obj = getattr(err, "diagnostics", None)
+            if err_diag_obj is not None:
+                for dk in ("reasoning_content_present", "visible_content_length", "reasoning_content_length"):
+                    dv = err_diag_obj.get(dk) if isinstance(err_diag_obj, dict) else getattr(err_diag_obj, dk, None)
+                    if dv is not None and dk not in att_diag:
+                        att_diag[dk] = dv
+            att_retryable = att_failure.retryable
+            att_network_attempted = att_failure.network_attempted
+            att_exc_class = type(root_cause_exception(err) or err).__name__
+
         provider_attempts_summary.append({
             "provider": p_name,
             "model": m_name,
@@ -4224,6 +4318,10 @@ async def analyze_image_content(
             "stage": stg,
             "attempt": attempt_no,
             "role": role,
+            "retryable": att_retryable,
+            "network_attempted": att_network_attempted,
+            "diagnostics": att_diag,
+            "exception_class": att_exc_class,
         })
         if execution_context is None:
             return
@@ -4559,7 +4657,7 @@ async def analyze_image_content(
                 logging.warning("Failed to record vision primary success: %s", rec_err)
         except Exception as prim_exc:
             prim_latency = int((time.monotonic() - prim_start) * 1000)
-            prim_cls, _ = classify_external_error(prim_exc)
+            prim_cls, _ = classify_external_error(prim_exc, provider=primary_provider)
             last_error = prim_exc
             last_classification = prim_cls
             last_failed_provider = primary_provider
@@ -4649,6 +4747,8 @@ async def analyze_image_content(
         except Exception as rec_err:
             logging.warning("Failed to record vision primary failure: %s", rec_err)
 
+    primary_error_saved = last_error
+    fb_error_saved: Exception | None = None
     if fb_eligible:
         fallback_attempted = True
         fb_start = time.monotonic()
@@ -4910,7 +5010,8 @@ async def analyze_image_content(
             return fb_res
         except Exception as fb_exc:
             fb_latency = int((time.monotonic() - fb_start) * 1000)
-            fb_cls, _ = classify_external_error(fb_exc)
+            fb_cls, _ = classify_external_error(fb_exc, provider=eff_fallback_provider)
+            fb_error_saved = fb_exc
             last_error = fb_exc
             last_classification = fb_cls
             last_failed_provider = eff_fallback_provider
@@ -4944,7 +5045,7 @@ async def analyze_image_content(
                 inc_prim = await record_ai_provider_failure(
                     None,
                     primary_provider,
-                    prim_exc,
+                    primary_error_saved or fb_exc,
                     "vision",
                     model=primary_target_model,
                     fallback_provider=eff_fallback_provider,
@@ -5010,16 +5111,22 @@ async def analyze_image_content(
                     chat_id=execution_context.chat_id,
                     username=execution_context.username,
                     full_name=execution_context.full_name,
-                    provider=last_failed_provider,
-                    model=last_failed_model,
+                    primary_provider=primary_provider,
+                    primary_model=primary_target_model,
+                    fallback_provider=eff_fallback_provider if fallback_attempted else None,
+                    fallback_model=eff_fallback_model if fallback_attempted else None,
                     stage="vision_orchestrator",
                     classification=last_classification or "provider_failure",
                     error_message=sanitize_vision_text(str(final_exc)),
+                    exception=final_exc,
+                    primary_error=primary_error_saved,
+                    fallback_error=fb_error_saved if fallback_attempted else None,
                     request_type="vision",
                     attempts=provider_attempts_summary,
                     incident_id=getattr(inc_fb or inc_prim, "id", None),
                     credential_scope=vis_cred_scope,
                     attempt_started_at=vis_attempt_started,
+                    session_maker=async_session_maker,
                 )
             final_exc.admin_alert_handled = True
         except Exception as alert_err:

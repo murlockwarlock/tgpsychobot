@@ -267,17 +267,47 @@ _SAFE_EXTRA_DETAIL_CODES: frozenset[str] = frozenset({
     "queued",
     "in_progress",
     "incomplete",
+    "internal_server_error",
+    "fallback_api_key_missing",
+    "fallback_configuration_incomplete",
+    "length",
+})
+
+_NOT_CALLED_DETAIL_CODES: frozenset[str] = frozenset({
+    "fallback_api_key_missing",
+    "fallback_configuration_incomplete",
+})
+
+_SAFE_OPERATION_TOKENS: frozenset[str] = frozenset({
+    "chat",
+    "vision",
+    "transcription",
+    "image_generation",
+    "image_edit",
+    "edit_image",
+    "followup",
+    "account",
+    "check_credit_balance",
+})
+
+_SAFE_CLASSIFICATION_SOURCES: frozenset[str] = frozenset({
+    "provider_structured",
+    "http_status_fallback",
+    "transport",
+    "sdk_typed_exception",
+    "message_fallback",
+    "unverified",
 })
 
 
-def _extract_provider_failure(err_target: Any) -> Any | None:
-    """Extract an existing typed ProviderFailure from an object or exception chain without inventing one."""
+def _extract_provider_failure(err_target: Any, *, include_context: bool = False) -> Any | None:
+    """Extract an existing typed ProviderFailure from an object or explicit __cause__ chain without crossing __context__."""
     from provider_failures import ProviderFailure
 
     if isinstance(err_target, ProviderFailure):
         return err_target
     if isinstance(err_target, BaseException):
-        for item in exception_chain(err_target, include_context=True):
+        for item in exception_chain(err_target, include_context=include_context):
             if isinstance(item, ProviderFailure):
                 return item
             attached = getattr(item, "failure", None)
@@ -445,6 +475,382 @@ def _format_safe_technical_meta(
         parts.append(f"Retry-After: <code>{html.escape(ra_str)} сек</code>")
 
     return " | ".join(parts)
+
+
+def _sanitize_safe_operation_token(value: Any, *, default: str = "chat") -> str:
+    """Strictly allowlist operation and KIE sub-stage identifiers without permitting raw text or PII."""
+    safe_default = str(default or "chat").strip().lower()
+    if safe_default not in _SAFE_OPERATION_TOKENS:
+        safe_default = "chat"
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return safe_default
+    if "upload" in raw or "загрузки файла" in raw:
+        return "kie_upload"
+    if "task creation" in raw or "createtask" in raw or "создания задачи" in raw:
+        return "kie_task_creation"
+    if "polling" in raw or "recordinfo" in raw or "task failed" in raw:
+        return "kie_polling"
+    if "image_download" in raw or "download" in raw:
+        return "kie_image_download"
+    if "multimodal" in raw:
+        return "kie_multimodal"
+    if "chat api" in raw:
+        return "kie_chat_api"
+    if raw in _SAFE_OPERATION_TOKENS:
+        return raw
+    return safe_default
+
+
+def _has_confirmed_reasoning_in_diagnostics(diag: Any) -> bool:
+    """Return True strictly when a diagnostics dict confirms reasoning_content without visible text."""
+    if not isinstance(diag, dict):
+        return False
+    reas_present = bool(diag.get("reasoning_content_present"))
+    reas_len = diag.get("reasoning_content_length")
+    vis_len = diag.get("visible_content_length")
+    has_reas = reas_present or (isinstance(reas_len, int) and not isinstance(reas_len, bool) and reas_len > 0)
+    return bool(has_reas and (vis_len == 0 or vis_len is None))
+
+
+def _reconstruct_safe_failure_from_diagnostics(
+    diag: Any,
+    *,
+    default_provider: str = "",
+    default_operation: str = "chat",
+    stage_hint: Any = None,
+) -> Any | None:
+    """Reconstruct a strictly allowlisted ProviderFailure from attempt diagnostics (zero raw text / PII)."""
+    if not isinstance(diag, dict) or not diag:
+        return None
+    from provider_failures import ProviderFailure, canonical_classification
+
+    raw_prov = diag.get("provider") or default_provider
+    safe_prov = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(raw_prov or ""))[:32]
+    safe_op = _sanitize_safe_operation_token(diag.get("operation"), default=default_operation)
+    if safe_op == _sanitize_safe_operation_token(None, default=default_operation) and stage_hint:
+        stage_op = _sanitize_safe_operation_token(stage_hint, default=default_operation)
+        if stage_op != safe_op:
+            safe_op = stage_op
+
+    raw_cls = diag.get("classification")
+    canon_cls = canonical_classification(raw_cls) if raw_cls else "unknown"
+    safe_detail = _sanitize_optional_tech_code(diag.get("detail_code")) or "unspecified"
+    safe_pcode = _sanitize_optional_tech_code(diag.get("provider_error_code"))
+    safe_ptype = _sanitize_optional_tech_code(diag.get("provider_error_type"))
+
+    raw_http = diag.get("http_status")
+    safe_http = raw_http if (isinstance(raw_http, int) and not isinstance(raw_http, bool) and 100 <= raw_http <= 599) else None
+    raw_ra = diag.get("retry_after_seconds")
+    safe_ra = float(raw_ra) if _format_retry_after_seconds(raw_ra) is not None else None
+
+    safe_retryable = diag.get("retryable") if isinstance(diag.get("retryable"), bool) else None
+    safe_transient = diag.get("transient") if isinstance(diag.get("transient"), bool) else None
+    safe_net = diag.get("network_attempted") if isinstance(diag.get("network_attempted"), bool) else None
+    safe_op_req = diag.get("operator_action_required") if isinstance(diag.get("operator_action_required"), bool) else None
+
+    raw_src = str(diag.get("classification_source") or "").strip().lower()
+    safe_src = raw_src if raw_src in _SAFE_CLASSIFICATION_SOURCES else "unverified"
+
+    if (
+        canon_cls == "unknown"
+        and safe_http is None
+        and safe_detail == "unspecified"
+        and safe_pcode is None
+        and safe_op_req is None
+        and safe_ra is None
+    ):
+        return None
+
+    return ProviderFailure(
+        provider=safe_prov,
+        operation=safe_op,
+        classification=canon_cls,
+        detail_code=safe_detail,
+        provider_error_code=safe_pcode,
+        provider_error_type=safe_ptype,
+        provider_error_message="",
+        http_status=safe_http,
+        request_id=None,
+        retryable=safe_retryable,
+        retry_after_seconds=safe_ra,
+        network_attempted=safe_net,
+        transient=safe_transient,
+        operator_action_required=safe_op_req,
+        classification_source=safe_src,
+        provider_metadata={},
+    )
+
+
+def _format_attempt_inline_tags(
+    *,
+    classification: str | None,
+    failure: Any = None,
+    detail_code: str | None = None,
+    is_not_called: bool = False,
+) -> str:
+    """Format concise, strictly allowlisted inline HTML tags for a single provider attempt."""
+    from provider_failures import CANONICAL_CLASSES, canonical_classification
+
+    parts: list[str] = []
+    if is_not_called:
+        parts.append("<code>not_called</code>")
+        safe_detail = _sanitize_optional_tech_code(detail_code or (getattr(failure, "detail_code", None) if failure is not None else None))
+        if safe_detail and safe_detail.lower() not in {"unspecified", "configuration", "aiserviceerror"}:
+            parts.append(f"деталь: <code>{html.escape(safe_detail)}</code>")
+        else:
+            parts.append("<code>configuration</code>")
+        return f" ({', '.join(parts)})"
+
+    canon = canonical_classification(classification) if classification else "unknown"
+    cls_norm = ""
+    if canon in CANONICAL_CLASSES and canon != "unknown":
+        cls_norm = canon
+        parts.append(f"<code>{html.escape(canon)}</code>")
+
+    eff_http = getattr(failure, "http_status", None) if failure is not None else None
+    if isinstance(eff_http, int) and not isinstance(eff_http, bool) and 100 <= eff_http <= 599:
+        parts.append(f"HTTP <code>{eff_http}</code>")
+
+    safe_pcode = _sanitize_optional_tech_code(getattr(failure, "provider_error_code", None) if failure is not None else None)
+    if safe_pcode and safe_pcode != str(eff_http or "") and safe_pcode.lower() != cls_norm:
+        parts.append(f"код: <code>{html.escape(safe_pcode)}</code>")
+
+    raw_detail = detail_code or (getattr(failure, "detail_code", None) if failure is not None else None)
+    safe_detail = _sanitize_optional_tech_code(raw_detail)
+    if (
+        safe_detail
+        and safe_detail != str(eff_http or "")
+        and safe_detail.lower() not in {cls_norm, (safe_pcode or "").lower(), "unspecified"}
+    ):
+        parts.append(f"деталь: <code>{html.escape(safe_detail)}</code>")
+
+    ra_str = _format_retry_after_seconds(getattr(failure, "retry_after_seconds", None) if failure is not None else None)
+    if ra_str is not None:
+        parts.append(f"Retry-After: <code>{html.escape(ra_str)} сек</code>")
+
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def _format_attempt_tech_summary(
+    *,
+    classification: str | None,
+    failure: Any = None,
+    detail_code: str | None = None,
+    is_not_called: bool = False,
+) -> str:
+    """Format strictly allowlisted technical summary line for a single attempt in Технические детали."""
+    from provider_failures import CANONICAL_CLASSES, canonical_classification
+
+    if is_not_called:
+        safe_detail = _sanitize_optional_tech_code(detail_code or (getattr(failure, "detail_code", None) if failure is not None else None))
+        if safe_detail and safe_detail.lower() not in {"unspecified", "configuration", "aiserviceerror"}:
+            return f"<code>not_called</code> | Деталь: <code>{html.escape(safe_detail)}</code>"
+        return "<code>not_called</code> | <code>configuration</code>"
+
+    canon = canonical_classification(classification) if classification else "unknown"
+    cls_str = canon if (canon in CANONICAL_CLASSES and canon != "unknown") else "provider_failure"
+    meta = _format_safe_technical_meta(
+        failure=failure,
+        detail_code=detail_code,
+        classification=cls_str,
+    )
+    if meta:
+        return f"<code>{html.escape(cls_str)}</code> | {meta}"
+    return f"<code>{html.escape(cls_str)}</code>"
+
+
+def _extract_attempt_info(
+    att: dict[str, Any] | None,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    exc: Any = None,
+    default_operation: str = "chat",
+    explicit_classification: str | None = None,
+    has_executed_fallback: bool = False,
+    per_provider: bool = False,
+) -> dict[str, Any]:
+    """Resolve safe, ProviderFailure-backed plain-Russian reason, action, and tech metadata for one attempt."""
+    from provider_failures import CANONICAL_CLASSES, ProviderFailure, canonical_classification, normalize_exception
+
+    att_dict = att if isinstance(att, dict) else None
+    raw_p = (att_dict.get("provider") if att_dict else None) or provider
+    raw_m = (att_dict.get("model") if att_dict else None) or model
+    p = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(raw_p or ""))[:32]
+    m = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(raw_m or ""))[:64]
+
+    st = str((att_dict.get("status") if att_dict else None) or "FAILED").strip().upper()
+    is_success = st in ("SUCCESS", "TRUE", "1")
+    role = str(((att_dict.get("attempt_role") or att_dict.get("role")) if att_dict else None) or "").strip().lower()
+    fallback_kind = str((att_dict.get("fallback_kind") if att_dict else None) or "").strip().lower()
+    att_diag = att_dict.get("diagnostics") if (att_dict and isinstance(att_dict.get("diagnostics"), dict)) else None
+    stage_hint = att_dict.get("stage") if att_dict else None
+
+    failure: ProviderFailure | None = None
+    if exc is not None:
+        failure = _extract_provider_failure(exc)
+    if failure is None and att_dict is not None and isinstance(att_dict.get("failure"), ProviderFailure):
+        failure = att_dict["failure"]
+    if failure is None and att_diag is not None:
+        failure = _reconstruct_safe_failure_from_diagnostics(
+            att_diag,
+            default_provider=p,
+            default_operation=default_operation,
+            stage_hint=stage_hint,
+        )
+    if failure is None and isinstance(exc, Exception):
+        norm_f = normalize_exception(exc, provider=p or "", operation=default_operation)
+        failure = norm_f
+
+    explicit_detail = _sanitize_optional_tech_code(getattr(exc, "detail_code", None)) if exc is not None else None
+    if explicit_detail is None and att_diag is not None:
+        explicit_detail = _sanitize_optional_tech_code(att_diag.get("detail_code"))
+    if explicit_detail is None and failure is not None:
+        explicit_detail = _sanitize_optional_tech_code(failure.detail_code)
+
+    # Canonical classification precedence: structured failure -> attempt dict -> explicit -> exception attr
+    canon_cls = "unknown"
+    for cand in (
+        getattr(failure, "classification", None) if failure is not None else None,
+        att_dict.get("classification") if att_dict else None,
+        explicit_classification,
+        getattr(exc, "classification", None) if exc is not None else None,
+    ):
+        if cand:
+            c = canonical_classification(cand)
+            if c in CANONICAL_CLASSES and c != "unknown":
+                canon_cls = c
+                break
+
+    net_attempted = (
+        att_dict.get("network_attempted")
+        if (att_dict is not None and isinstance(att_dict.get("network_attempted"), bool))
+        else (getattr(failure, "network_attempted", None) if failure is not None else None)
+    )
+    is_config_not_called = (
+        canon_cls == "configuration"
+        and (failure is None or failure.http_status is None)
+        and net_attempted is not True
+        and (explicit_detail or "").lower() not in {"failed_precondition", "not_found", "invalid_model_or_parameter"}
+    )
+    is_not_called = (not is_success) and (
+        st in ("CONFIGURATION_ERROR", "NOT_CALLED", "SKIPPED")
+        or ((explicit_detail or "").lower() in _NOT_CALLED_DETAIL_CODES)
+        or is_config_not_called
+    )
+
+    if is_success:
+        reason_desc = "Запрос выполнен успешно"
+        admin_action = ""
+        inline_tags = ""
+        tech_summary = "<code>success</code>"
+        reasoning_confirmed = False
+    elif is_not_called:
+        det_low = (explicit_detail or "").lower()
+        if det_low == "fallback_api_key_missing":
+            reason_desc = "не вызывался: не задан API-ключ резервного провайдера"
+            admin_action = (
+                "Требуется вмешательство оператора: добавьте API-ключ для резервного провайдера "
+                "в настройках ИИ бота или выберите другого резервного провайдера."
+            )
+        elif det_low == "fallback_configuration_incomplete":
+            reason_desc = "не вызывался: в настройках ИИ не указаны провайдер и/или модель резерва"
+            admin_action = (
+                "Требуется вмешательство оператора: укажите резервного провайдера и модель "
+                "в настройках ИИ бота или отключите резервный режим."
+            )
+        else:
+            reason_desc = "не вызывался: ошибка конфигурации приложения или провайдера"
+            admin_action = (
+                "Требуется вмешательство оператора: проверьте настройки резервного провайдера "
+                "(провайдер, модель и API-ключ) в настройках ИИ бота."
+            )
+        inline_tags = _format_attempt_inline_tags(
+            classification="configuration",
+            failure=failure,
+            detail_code=explicit_detail,
+            is_not_called=True,
+        )
+        tech_summary = _format_attempt_tech_summary(
+            classification="configuration",
+            failure=failure,
+            detail_code=explicit_detail,
+            is_not_called=True,
+        )
+        reasoning_confirmed = False
+    else:
+        eff_failure = (
+            failure
+            if (
+                failure is not None
+                and (
+                    failure.classification_source != "message_fallback"
+                    or failure.http_status is not None
+                    or failure.classification == canon_cls
+                )
+            )
+            else None
+        )
+        reasoning_confirmed = canon_cls in ("empty_response", "output_budget_exhausted") and (
+            _has_confirmed_reasoning_without_visible_text(exc)
+            or _has_confirmed_reasoning_in_diagnostics(att_diag)
+        )
+        eff_cls_for_desc = canon_cls if canon_cls != "unknown" else "provider_failure"
+        reason_desc = describe_error_classification(
+            eff_cls_for_desc,
+            failure=eff_failure,
+            detail_code=explicit_detail,
+            provider=p or None,
+        )
+        if reasoning_confirmed and canon_cls == "empty_response":
+            reason_desc = (
+                f"{reason_desc} "
+                "(по диагностике ответа модель сформировала внутренние рассуждения, но не вернула видимый текст)"
+            )
+        admin_action = describe_admin_action(
+            eff_cls_for_desc,
+            failure=eff_failure,
+            detail_code=explicit_detail,
+            fallback_succeeded=False,
+            has_fallback_configured=has_executed_fallback,
+            provider=p or None,
+            reasoning_confirmed=reasoning_confirmed,
+            per_provider=per_provider,
+        )
+        inline_tags = _format_attempt_inline_tags(
+            classification=canon_cls,
+            failure=eff_failure,
+            detail_code=explicit_detail,
+            is_not_called=False,
+        )
+        tech_summary = _format_attempt_tech_summary(
+            classification=canon_cls,
+            failure=eff_failure,
+            detail_code=explicit_detail,
+            is_not_called=False,
+        )
+
+    return {
+        "provider": p,
+        "has_provider": bool(p),
+        "model": m,
+        "has_model": bool(m),
+        "status": st,
+        "role": role,
+        "fallback_kind": fallback_kind,
+        "is_success": is_success,
+        "is_not_called": is_not_called,
+        "classification": canon_cls,
+        "detail_code": explicit_detail,
+        "http_status": getattr(failure, "http_status", None) if failure is not None else None,
+        "failure": failure,
+        "reason_desc": reason_desc,
+        "admin_action": admin_action,
+        "inline_tags": inline_tags,
+        "tech_summary": tech_summary,
+        "reasoning_confirmed": reasoning_confirmed,
+    }
 
 
 def _format_operation_title_suffix(operation: str | None) -> str:
@@ -615,6 +1021,7 @@ def describe_admin_action(
     evidence_tier: str | None = None,
     classification_source: str | None = None,
     reasoning_confirmed: bool = False,
+    per_provider: bool = False,
 ) -> str:
     """Return clear, factual admin guidance honoring canonical class AND per-failure ProviderFailure flags."""
     from provider_failures import OPERATOR_CLASSES, canonical_classification
@@ -764,7 +1171,24 @@ def describe_admin_action(
             "при повторении проверьте «Логи запросов ИИ» и статус провайдера."
         )
 
-    # 7. Rate limit & timeout with fallback awareness
+    # 7. Rate limit, timeout & overload with fallback / per-provider awareness
+    if not fallback_succeeded and per_provider:
+        if canon == "timeout":
+            return (
+                "Если случай единичный — срочных действий не требуется. "
+                "Если повторяется — проверьте доступность этого провайдера и работу прокси."
+            )
+        if canon == "rate_limit":
+            return (
+                "Провайдер временно ограничил частоту запросов (пополнение баланса не требуется). "
+                "Если случай единичный — повторите запрос чуть позже; если повторяется — проверьте лимиты частоты (RPM/TPM) "
+                "этого провайдера."
+            )
+        if canon == "provider_overloaded":
+            return (
+                "Провайдер временно перегружен; обычно проходит само. "
+                "При длительной проблеме переключите провайдера в настройках ИИ."
+            )
     if not fallback_succeeded and has_fallback_configured:
         if canon == "timeout":
             return (
@@ -1541,17 +1965,6 @@ async def notify_admins_about_error(
     if is_ai_context:
         if stage and stage.strip().lower() in _OPERATION_LABELS:
             message_lines.append(f"Операция: {html.escape(format_operation_label(stage))}")
-        ai_reason_desc = (
-            describe_error_classification(
-                classification,
-                failure=prov_failure,
-                provider=provider,
-            )
-            if (classification or prov_failure is not None)
-            else classification_description
-        )
-        if ai_reason_desc:
-            message_lines.append(f"Что произошло: {html.escape(ai_reason_desc)}.")
         is_fallback_ok = bool(
             stage == "ai_provider_fallback"
             or (
@@ -1559,14 +1972,68 @@ async def notify_admins_about_error(
                 and any(str(att.get("status", "")).lower() == "success" for att in provider_attempts)
             )
         )
-        if is_fallback_ok:
-            message_lines.append("Последствия: Ответ от резервного AI-провайдера получен успешно.")
+        multi_failed_infos = []
+        if provider_attempts and not is_fallback_ok and len(provider_attempts) >= 2:
+            for att in provider_attempts:
+                if isinstance(att, dict):
+                    info = _extract_attempt_info(
+                        att,
+                        default_operation=_sanitize_safe_operation_token(stage, default="chat"),
+                        per_provider=True,
+                    )
+                    if not info["is_success"]:
+                        multi_failed_infos.append(info)
+        if len(multi_failed_infos) >= 2 and any(
+            info["classification"] != "unknown" or info["is_not_called"] for info in multi_failed_infos
+        ):
+            has_not_called = any(info["is_not_called"] for info in multi_failed_infos[1:])
+            if has_not_called:
+                message_lines.append(
+                    "Что произошло: Основной AI-провайдер не сработал, а резервный провайдер настроен некорректно и не был вызван."
+                )
+                message_lines.append(
+                    "Последствия: AI-запрос завершился ошибкой (резервный запрос не отправлялся) и не был выполнен."
+                )
+            else:
+                message_lines.append("Что произошло: Не сработали основной и резервный AI-провайдеры.")
+                message_lines.append("Последствия: AI-запрос завершился ошибкой на обоих провайдерах и не был выполнен.")
+            action_bullets: list[str] = []
+            for idx_info, info in enumerate(multi_failed_infos):
+                role_label = "Основной" if idx_info == 0 else "Резервный"
+                prov_label = f"{role_label} ({info['provider']})" if info["has_provider"] else role_label
+                mark = "⚙️" if info["is_not_called"] else "❌"
+                mod_disp = info["model"] or "—"
+                prov_disp = f"{info['provider']} / {mod_disp}" if info["has_provider"] else "не настроен"
+                message_lines.append(
+                    f"<b>{role_label}:</b> {html.escape(prov_disp)} {mark} — "
+                    f"{html.escape(_lowercase_first(info['reason_desc']))}{info['inline_tags']}"
+                )
+                if info["admin_action"]:
+                    action_bullets.append(
+                        f"• <b>{html.escape(prov_label)}:</b> {html.escape(info['admin_action'])}"
+                    )
+            if action_bullets:
+                message_lines.append("Что делать:\n" + "\n".join(action_bullets))
         else:
-            message_lines.append("Последствия: AI-запрос завершился ошибкой и не был выполнен.")
-        if classification or prov_failure is not None:
-            message_lines.append(
-                f"Что делать: {html.escape(describe_admin_action(classification, failure=prov_failure, fallback_succeeded=is_fallback_ok, provider=provider))}"
+            ai_reason_desc = (
+                describe_error_classification(
+                    classification,
+                    failure=prov_failure,
+                    provider=provider,
+                )
+                if (classification or prov_failure is not None)
+                else classification_description
             )
+            if ai_reason_desc:
+                message_lines.append(f"Что произошло: {html.escape(ai_reason_desc)}.")
+            if is_fallback_ok:
+                message_lines.append("Последствия: Ответ от резервного AI-провайдера получен успешно.")
+            else:
+                message_lines.append("Последствия: AI-запрос завершился ошибкой и не был выполнен.")
+            if classification or prov_failure is not None:
+                message_lines.append(
+                    f"Что делать: {html.escape(describe_admin_action(classification, failure=prov_failure, fallback_succeeded=is_fallback_ok, provider=provider))}"
+                )
     if user_id is not None:
         message_lines.append(f"Пользователь: {_user_ref(user_id, username, full_name)}")
     if provider:
@@ -1788,6 +2255,8 @@ async def send_terminal_ai_failure_alert(
     fallback_provider: str | None = None,
     fallback_model: str | None = None,
     exception: Exception | None = None,
+    primary_error: Exception | Any | None = None,
+    fallback_error: Exception | Any | None = None,
     classification: str | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
@@ -1892,7 +2361,7 @@ async def send_terminal_ai_failure_alert(
         target_incident_id = incident_id
         resolved_origin_id = origin_instance_id
         if target_incident_id is None:
-            err_for_inc = exception or Exception(err_type_str)
+            err_for_inc = primary_error or exception or Exception(err_type_str)
             target_inc = await record_ai_provider_failure(
                 origin_instance_id=origin_instance_id,
                 provider=primary_provider or provider or "unknown",
@@ -1942,49 +2411,312 @@ async def send_terminal_ai_failure_alert(
             title_suffix = _format_operation_title_suffix(request_type)
             alert_title = f"🚨 <b>{header_prefix}Сбой ИИ {html.escape(title_suffix)}</b>\n\n"
 
-        eff_failure = attached_failure or (
-            prov_failure
-            if (
-                prov_failure is not None
-                and (
-                    prov_failure.classification_source != "message_fallback"
-                    or prov_failure.http_status is not None
-                    or prov_failure.classification == cls_str
+        raw_req_op = _sanitize_safe_operation_token(request_type, default="chat")
+        valid_attempts = [att for att in (provider_attempts or ()) if isinstance(att, dict)]
+
+        # Identify primary and fallback-provider attempt dicts without confusing same-provider model retries
+        primary_att_dict: dict[str, Any] | None = None
+        fallback_att_dict: dict[str, Any] | None = None
+        primary_att_idx: int | None = None
+        fallback_att_idx: int | None = None
+        for idx_att, att in enumerate(valid_attempts):
+            r_role = str(att.get("attempt_role") or att.get("role") or "").strip().lower()
+            r_kind = str(att.get("fallback_kind") or "").strip().lower()
+            if r_kind == "provider" or (r_role == "fallback" and r_kind != "model"):
+                fallback_att_dict = att
+                fallback_att_idx = idx_att
+            elif r_role == "primary" and primary_att_dict is None:
+                primary_att_dict = att
+                primary_att_idx = idx_att
+
+        if primary_att_dict is None and valid_attempts:
+            primary_att_dict = valid_attempts[0]
+            primary_att_idx = 0
+
+        if fallback_att_dict is None and len(valid_attempts) >= 2:
+            if fallback_provider:
+                norm_fb_prov = str(fallback_provider).strip().lower()
+                for idx_att in range(len(valid_attempts) - 1, 0, -1):
+                    att = valid_attempts[idx_att]
+                    r_kind = str(att.get("fallback_kind") or "").strip().lower()
+                    if r_kind == "model":
+                        continue
+                    att_p = str(att.get("provider") or "").strip().lower()
+                    if att_p == norm_fb_prov or idx_att == len(valid_attempts) - 1:
+                        fallback_att_dict = att
+                        fallback_att_idx = idx_att
+                        break
+            else:
+                last_att = valid_attempts[-1]
+                last_st = str(last_att.get("status") or "").strip().upper()
+                last_kind = str(last_att.get("fallback_kind") or "").strip().lower()
+                if last_kind != "model" and last_st in ("CONFIGURATION_ERROR", "NOT_CALLED", "SKIPPED"):
+                    fallback_att_dict = last_att
+                    fallback_att_idx = len(valid_attempts) - 1
+
+        has_fallback_context = bool(
+            fallback_provider
+            or fallback_error is not None
+            or fallback_att_dict is not None
+        )
+        has_rich_per_provider_context = bool(
+            primary_error is not None
+            or fallback_error is not None
+            or (primary_att_dict is not None and fallback_att_dict is not None)
+        )
+
+        # Resolve per-provider failure details from ProviderFailure + attempt diagnostics (no parallel classifier)
+        if has_fallback_context and has_rich_per_provider_context:
+            primary_exc_obj = primary_error if primary_error is not None else (
+                exception if (fallback_error is None and fallback_att_dict is not None and str(fallback_att_dict.get("status") or "").upper() in ("CONFIGURATION_ERROR", "NOT_CALLED", "SKIPPED")) else None
+            )
+            fallback_exc_obj = fallback_error if fallback_error is not None else (
+                exception if (primary_error is not None and primary_error is not exception) else None
+            )
+            fallback_info = _extract_attempt_info(
+                fallback_att_dict,
+                provider=fallback_provider,
+                model=fallback_model,
+                exc=fallback_exc_obj,
+                default_operation=raw_req_op,
+                explicit_classification=classification if (fallback_exc_obj is None and fallback_att_dict is None) else None,
+                has_executed_fallback=True,
+                per_provider=True,
+            )
+            primary_info = _extract_attempt_info(
+                primary_att_dict,
+                provider=primary_provider,
+                model=primary_model,
+                exc=primary_exc_obj,
+                default_operation=raw_req_op,
+                explicit_classification=None,
+                has_executed_fallback=not fallback_info["is_not_called"],
+                per_provider=True,
+            )
+            if fallback_info["is_not_called"]:
+                # Mode 2: Primary executed & failed; fallback enabled/configured but NOT called due to config error
+                what_happened = (
+                    "Основной AI-провайдер не сработал, а резервный провайдер настроен некорректно и не был вызван."
                 )
-            )
-            else None
-        )
-        reasoning_confirmed = cls_str == "empty_response" and _has_confirmed_reasoning_without_visible_text(exception)
-        reason_desc = describe_error_classification(
-            cls_str,
-            failure=eff_failure,
-            provider=primary_provider,
-        )
-        reasoning_hint = _extract_empty_content_reasoning_hint(exception) if reasoning_confirmed else ""
-        reason_lower = _lowercase_first(reason_desc)
+                consequence = (
+                    "AI-запрос завершился сбоем (выполнялся только запрос к основному провайдеру; "
+                    "резервный запрос не отправлялся), ответ от ИИ по этому запросу не получен."
+                )
+                prim_disp = f"{primary_info['provider'] or primary_provider} / {primary_info['model'] or primary_model}"
+                primary_line = (
+                    f"<b>Основной:</b> {html.escape(prim_disp)} ❌ — "
+                    f"{html.escape(_lowercase_first(primary_info['reason_desc']))}{primary_info['inline_tags']}\n"
+                )
+                if fallback_info["has_provider"] and fallback_info["has_model"]:
+                    fb_disp = f"{fallback_info['provider']} / {fallback_info['model']}"
+                elif fallback_info["has_provider"]:
+                    fb_disp = f"{fallback_info['provider']} / не указана"
+                elif fallback_info["has_model"]:
+                    fb_disp = f"не указан / {fallback_info['model']}"
+                else:
+                    fb_disp = "не настроен"
+                fb_lines = (
+                    f"<b>Резервный:</b> {html.escape(fb_disp)} ⚙️ — "
+                    f"{html.escape(fallback_info['reason_desc'])}{fallback_info['inline_tags']}\n"
+                )
+                prim_action_label = f"Основной ({primary_info['provider'] or primary_provider})"
+                fb_action_label = f"Резервный ({fallback_info['provider']})" if fallback_info["has_provider"] else "Резервный"
+                admin_action_html = (
+                    f"\n• <b>{html.escape(prim_action_label)}:</b> {html.escape(primary_info['admin_action'])}\n"
+                    f"• <b>{html.escape(fb_action_label)}:</b> {html.escape(fallback_info['admin_action'])}"
+                )
+                tech_detail_lines = [
+                    f"Основной сбой: {primary_info['tech_summary']}",
+                    f"Резервный: {fallback_info['tech_summary']}",
+                ]
+                eff_cls_display = (
+                    primary_info["classification"]
+                    if primary_info["classification"] != "unknown"
+                    else cls_str
+                )
+            else:
+                # Mode 1: Both primary & fallback executed and failed
+                prim_http = primary_info["http_status"]
+                fb_http = fallback_info["http_status"]
+                causes_differ = (
+                    primary_info["classification"] != fallback_info["classification"]
+                    or (
+                        primary_info["detail_code"]
+                        and fallback_info["detail_code"]
+                        and primary_info["detail_code"].lower() != fallback_info["detail_code"].lower()
+                    )
+                    or primary_info["reason_desc"] != fallback_info["reason_desc"]
+                )
+                if prim_http is not None and fb_http is not None and prim_http == fb_http and causes_differ:
+                    what_happened = (
+                        f"Не сработали основной и резервный AI-провайдеры "
+                        f"(оба вернули HTTP {prim_http}, но причины сбоя разные)."
+                    )
+                elif causes_differ:
+                    what_happened = (
+                        "Не сработали основной и резервный AI-провайдеры (причины сбоя у них разные)."
+                    )
+                else:
+                    what_happened = "Не сработали основной и резервный AI-провайдеры."
+                consequence = "AI-запрос завершился сбоем на обоих провайдерах, ответ от ИИ по этому запросу не получен."
+                prim_disp = f"{primary_info['provider'] or primary_provider} / {primary_info['model'] or primary_model}"
+                fb_disp = f"{fallback_info['provider'] or fallback_provider or 'Unknown'} / {fallback_info['model'] or fallback_model or '—'}"
+                primary_line = (
+                    f"<b>Основной:</b> {html.escape(prim_disp)} ❌ — "
+                    f"{html.escape(_lowercase_first(primary_info['reason_desc']))}{primary_info['inline_tags']}\n"
+                )
+                fb_lines = (
+                    f"<b>Резервный:</b> {html.escape(fb_disp)} ❌ — "
+                    f"{html.escape(_lowercase_first(fallback_info['reason_desc']))}{fallback_info['inline_tags']}\n"
+                )
+                prim_action_label = f"Основной ({primary_info['provider'] or primary_provider})"
+                fb_action_label = f"Резервный ({fallback_info['provider'] or fallback_provider or 'резерв'})"
+                admin_action_html = (
+                    f"\n• <b>{html.escape(prim_action_label)}:</b> {html.escape(primary_info['admin_action'])}\n"
+                    f"• <b>{html.escape(fb_action_label)}:</b> {html.escape(fallback_info['admin_action'])}"
+                )
+                tech_detail_lines = [
+                    f"Основной сбой: {primary_info['tech_summary']}",
+                    f"Резервный сбой: {fallback_info['tech_summary']}",
+                ]
+                eff_cls_display = cls_str
 
-        if fallback_provider and cls_str == "configuration":
-            what_happened = (
-                f"Основной AI-провайдер не сработал, а резервный провайдер настроен некорректно — {reason_lower}."
+            # Show full attempts breakdown only when there are additional intermediate attempts (e.g. model retries)
+            extra_attempts_needed = len(valid_attempts) > 2
+            attempts_block = ""
+            if extra_attempts_needed:
+                lines = []
+                for att in valid_attempts:
+                    info = _extract_attempt_info(att, default_operation=raw_req_op, per_provider=True)
+                    mark = "✅" if info["is_success"] else ("⚙️" if info["is_not_called"] else "❌")
+                    p_disp = info["provider"] or "не указан"
+                    m_disp = info["model"] or "—"
+                    if info["is_success"]:
+                        cls_info = ""
+                    elif info["is_not_called"]:
+                        cls_info = f" — {html.escape(info['reason_desc'])}{info['inline_tags']}"
+                    elif info["classification"] != "unknown" or info["inline_tags"]:
+                        cls_info = f" — {html.escape(_lowercase_first(info['reason_desc']))}{info['inline_tags']}"
+                    else:
+                        cls_info = ""
+                    lines.append(f"• {html.escape(p_disp)} / {html.escape(m_disp)} {mark}{cls_info}")
+                if lines:
+                    attempts_block = "<b>Попытки:</b>\n" + "\n".join(lines) + "\n"
+        elif has_fallback_context:
+            # Mode 4: Legacy direct caller passed fallback_provider without per-attempt/per-error details
+            eff_failure = attached_failure or (
+                prov_failure
+                if (
+                    prov_failure is not None
+                    and (
+                        prov_failure.classification_source != "message_fallback"
+                        or prov_failure.http_status is not None
+                        or prov_failure.classification == cls_str
+                    )
+                )
+                else None
             )
-            consequence = "AI-запрос завершился сбоем, ответ от ИИ по этому запросу не получен."
-        elif fallback_provider:
-            what_happened = (
-                f"Не сработали основной и резервный AI-провайдеры — {reason_lower}{reasoning_hint}."
+            reasoning_confirmed = cls_str == "empty_response" and _has_confirmed_reasoning_without_visible_text(exception)
+            reason_desc = describe_error_classification(
+                cls_str,
+                failure=eff_failure,
+                provider=primary_provider,
             )
-            consequence = "AI-запрос завершился сбоем на обоих провайдерах, ответ от ИИ по этому запросу не получен."
+            reasoning_hint = _extract_empty_content_reasoning_hint(exception) if reasoning_confirmed else ""
+            reason_lower = _lowercase_first(reason_desc)
+            primary_line = f"<b>Основной:</b> {html.escape(primary_provider)} / {html.escape(primary_model)} ❌\n"
+            if cls_str == "configuration":
+                what_happened = (
+                    f"Основной AI-провайдер не сработал, а резервный провайдер настроен некорректно и не был вызван — {reason_lower}."
+                )
+                consequence = (
+                    "AI-запрос завершился сбоем (выполнялся только запрос к основному провайдеру; "
+                    "резервный запрос не отправлялся), ответ от ИИ по этому запросу не получен."
+                )
+                fb_lines = (
+                    f"<b>Резервный:</b> {html.escape(fallback_provider or 'не настроен')} / "
+                    f"{html.escape(fallback_model or '—')} ⚙️ — не вызывался: {html.escape(reason_lower)}\n"
+                )
+            else:
+                what_happened = (
+                    f"Не сработали основной и резервный AI-провайдеры — {reason_lower}{reasoning_hint}."
+                )
+                consequence = "AI-запрос завершился сбоем на обоих провайдерах, ответ от ИИ по этому запросу не получен."
+                fb_lines = (
+                    f"<b>Резервный:</b> {html.escape(fallback_provider or 'Unknown')} / "
+                    f"{html.escape(fallback_model or '—')} ❌\n"
+                )
+            admin_action = describe_admin_action(
+                cls_str,
+                failure=eff_failure,
+                fallback_succeeded=False,
+                has_fallback_configured=bool(fallback_provider and cls_str != "configuration"),
+                provider=primary_provider,
+                reasoning_confirmed=reasoning_confirmed,
+            )
+            admin_action_html = f" {html.escape(admin_action)}"
+            tech_meta = _format_safe_technical_meta(
+                failure=eff_failure,
+                classification=cls_str,
+                err_type_str=err_type_str,
+            )
+            tech_detail_lines = [tech_meta] if tech_meta else []
+            eff_cls_display = cls_str
+            attempts_block = ""
         else:
-            what_happened = f"AI-провайдер не смог выполнить запрос — {reason_lower}{reasoning_hint}."
-            consequence = "AI-запрос завершился сбоем, ответ от ИИ по этому запросу не получен."
+            # Mode 3: Single provider only (fallback disabled, not configured, or not called)
+            single_exc = primary_error if primary_error is not None else exception
+            primary_info = _extract_attempt_info(
+                primary_att_dict,
+                provider=primary_provider,
+                model=primary_model,
+                exc=single_exc,
+                default_operation=raw_req_op,
+                explicit_classification=cls_str if cls_str != "provider_failure" else None,
+                has_executed_fallback=False,
+                per_provider=False,
+            )
+            reason_lower = _lowercase_first(primary_info["reason_desc"])
+            what_happened = f"AI-провайдер не смог выполнить запрос — {reason_lower}."
+            consequence = (
+                "AI-запрос завершился сбоем (резервный провайдер не вызывался), "
+                "ответ от ИИ по этому запросу не получен."
+            )
+            primary_line = f"<b>Основной:</b> {html.escape(primary_provider)} / {html.escape(primary_model)} ❌\n"
+            fb_lines = ""
+            admin_action_html = f" {html.escape(primary_info['admin_action'])}"
+            eff_cls_display = (
+                primary_info["classification"]
+                if primary_info["classification"] != "unknown"
+                else cls_str
+            )
+            tech_meta = _format_safe_technical_meta(
+                failure=primary_info["failure"],
+                detail_code=primary_info["detail_code"],
+                classification=eff_cls_display,
+                err_type_str=err_type_str,
+            )
+            tech_detail_lines = [tech_meta] if tech_meta else []
+            attempts_block = ""
+            if len(valid_attempts) >= 2:
+                lines = []
+                for att in valid_attempts:
+                    info = _extract_attempt_info(att, default_operation=raw_req_op, per_provider=True)
+                    mark = "✅" if info["is_success"] else ("⚙️" if info["is_not_called"] else "❌")
+                    p_disp = info["provider"] or "не указан"
+                    m_disp = info["model"] or "—"
+                    if info["is_success"]:
+                        cls_info = ""
+                    elif info["is_not_called"]:
+                        cls_info = f" — {html.escape(info['reason_desc'])}{info['inline_tags']}"
+                    elif info["classification"] != "unknown" or info["inline_tags"]:
+                        cls_info = f" — {html.escape(_lowercase_first(info['reason_desc']))}{info['inline_tags']}"
+                    else:
+                        cls_info = ""
+                    lines.append(f"• {html.escape(p_disp)} / {html.escape(m_disp)} {mark}{cls_info}")
+                if lines:
+                    attempts_block = "<b>Попытки:</b>\n" + "\n".join(lines) + "\n"
 
-        admin_action = describe_admin_action(
-            cls_str,
-            failure=eff_failure,
-            fallback_succeeded=False,
-            has_fallback_configured=bool(fallback_provider and cls_str != "configuration"),
-            provider=primary_provider,
-            reasoning_confirmed=reasoning_confirmed,
-        )
         operation_label = format_operation_label(request_type)
 
         ai_log_line = "AI Log: не удалось сохранить"
@@ -1994,38 +2726,8 @@ async def send_terminal_ai_failure_alert(
                 label = "AI Log:" if len(safe_logs) == 1 else "AI Log IDs:"
                 ai_log_line = f"{label} {', '.join(safe_logs)}"
 
-        fb_lines = ""
-        if fallback_provider:
-            fb_lines = f"<b>Резервный:</b> {html.escape(fallback_provider)} / {html.escape(fallback_model or '—')} ❌\n"
-
-        attempts_block = ""
-        if provider_attempts:
-            lines = []
-            for att in provider_attempts:
-                if not isinstance(att, dict):
-                    continue
-                p = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(att.get("provider") or "Unknown"))[:32] or "Unknown"
-                m = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(att.get("model") or "—"))[:64] or "—"
-                st = str(att.get("status") or "UNKNOWN").upper()
-                mark = "✅" if st in ("SUCCESS", "TRUE", "1") else "❌"
-                raw_cls = att.get("classification")
-                canon_att_cls = canonical_classification(raw_cls) if raw_cls else None
-                if canon_att_cls and canon_att_cls in CANONICAL_CLASSES and canon_att_cls != "unknown":
-                    att_desc = _lowercase_first(describe_error_classification(canon_att_cls, provider=p))
-                    cls_info = f" — {html.escape(att_desc)} (<code>{html.escape(canon_att_cls)}</code>)"
-                else:
-                    cls_info = ""
-                lines.append(f"• {html.escape(p)} / {html.escape(m)} {mark}{cls_info}")
-            if lines:
-                attempts_block = "<b>Попытки:</b>\n" + "\n".join(lines) + "\n"
-
         tech_platform = platform_norm or "не определена"
-        tech_meta = _format_safe_technical_meta(
-            failure=eff_failure,
-            classification=cls_str,
-            err_type_str=err_type_str,
-        )
-        tech_meta_line = f"{tech_meta}\n" if tech_meta else ""
+        extra_tech_block = ("\n".join(tech_detail_lines) + "\n") if tech_detail_lines else ""
 
         # Strictly typed diagnostic snapshot: ZERO PII (no user ID, chat ID, or raw exception/input strings)
         text = (
@@ -2033,16 +2735,16 @@ async def send_terminal_ai_failure_alert(
             f"<b>Бот:</b> {format_bot_identity_line(b_name, platform_norm)}\n"
             f"<b>Операция:</b> {html.escape(operation_label)}\n"
             f"<b>Что произошло:</b> {html.escape(what_happened)}\n"
-            f"<b>Основной:</b> {html.escape(primary_provider)} / {html.escape(primary_model)} ❌\n"
+            f"{primary_line}"
             f"{fb_lines}"
             f"{attempts_block}"
             f"<b>Последствия:</b> {html.escape(consequence)}\n"
-            f"<b>Что делать:</b> {html.escape(admin_action)}\n\n"
+            f"<b>Что делать:</b>{admin_action_html}\n\n"
             f"<i>Технические детали:</i>\n"
             f"Платформа: <code>{html.escape(tech_platform)}</code> | Канал: <code>{html.escape(request_type)}</code>\n"
+            f"{extra_tech_block}"
             f"Ошибка: <code>{html.escape(err_type_str)}</code>\n"
-            f"Классификация: <code>{html.escape(cls_str)}</code>\n"
-            f"{tech_meta_line}"
+            f"Классификация: <code>{html.escape(eff_cls_display)}</code>\n"
             f"{ai_log_line}"
         )
         text = sanitize_secret_values(text)
@@ -2494,18 +3196,19 @@ async def send_ai_fallback_used_alert(
             for att in eff_attempts:
                 if not isinstance(att, dict):
                     continue
-                p = re.sub(r"[^A-Za-z0-9_\-\.]", "", str(att.get("provider") or "Unknown"))[:32] or "Unknown"
-                m = re.sub(r"[^A-Za-z0-9_\-\./:]", "", str(att.get("model") or "—"))[:64] or "—"
-                st = str(att.get("status") or "UNKNOWN").upper()
-                mark = "✅" if st in ("SUCCESS", "TRUE", "1") else "❌"
-                raw_cls = att.get("classification")
-                canon_att_cls = canonical_classification(raw_cls) if raw_cls else None
-                if canon_att_cls and canon_att_cls in CANONICAL_CLASSES and canon_att_cls != "unknown":
-                    att_desc = _lowercase_first(describe_error_classification(canon_att_cls, provider=p))
-                    cls_info = f" — {html.escape(att_desc)} (<code>{html.escape(canon_att_cls)}</code>)"
+                info = _extract_attempt_info(att, default_operation=req_type_clean, per_provider=True)
+                mark = "✅" if info["is_success"] else ("⚙️" if info["is_not_called"] else "❌")
+                p_disp = info["provider"] or "Unknown"
+                m_disp = info["model"] or "—"
+                if info["is_success"]:
+                    cls_info = ""
+                elif info["is_not_called"]:
+                    cls_info = f" — {html.escape(info['reason_desc'])}{info['inline_tags']}"
+                elif info["classification"] != "unknown" or info["inline_tags"]:
+                    cls_info = f" — {html.escape(_lowercase_first(info['reason_desc']))}{info['inline_tags']}"
                 else:
                     cls_info = ""
-                lines.append(f"• {html.escape(p)} / {html.escape(m)} {mark}{cls_info}")
+                lines.append(f"• {html.escape(p_disp)} / {html.escape(m_disp)} {mark}{cls_info}")
             if lines:
                 attempts_block = "<b>Попытки:</b>\n" + "\n".join(lines) + "\n"
 

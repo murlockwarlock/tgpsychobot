@@ -641,10 +641,12 @@ async def test_all_ai_notification_types_end_to_end_telegram_and_max(
     txt_cfg = msgs[0].text
     _assert_bot_identity(txt_cfg)
     assert "Анализ изображения" in txt_cfg
-    assert "резервный провайдер настроен некорректно" in txt_cfg
-    assert "Попытки:" in txt_cfg
-    assert "провайдер не ответил вовремя" in txt_cfg
-    assert "ошибка конфигурации приложения или провайдера" in txt_cfg
+    assert "резервный провайдер настроен некорректно и не был вызван" in txt_cfg
+    assert "<b>Основной:</b> KIE / gemini-3-flash ❌ — провайдер не ответил вовремя" in txt_cfg
+    assert "<b>Резервный:</b> OpenAI / gpt-5.6-terra ⚙️ — не вызывался: ошибка конфигурации приложения или провайдера" in txt_cfg
+    assert "резервный запрос не отправлялся" in txt_cfg
+    assert "<b>Основной (KIE):</b>" in txt_cfg
+    assert "<b>Резервный (OpenAI):</b>" in txt_cfg
 
     # Anti-spam: immediate repeat terminal alert for same incident is suppressed by 30m cooldown
     _activate_source()
@@ -2311,3 +2313,802 @@ async def test_real_postgresql_ai_notification_provider_semantics_and_outbox(pg_
     txt_rec = (await _drain_outbox_veraveda(monkeypatch, pg_quality_session_maker))[0].text
     assert "<code>se13639182_bot</code> (MAX)" in txt_rec
     assert "не гарантирует стабильность по другим операциям и моделям" in txt_rec
+
+    # 3. Real PostgreSQL dual-provider terminal_failure: same HTTP 429, different causes & actions
+    import ai_integration as ai_mod
+
+    _configure_env(monkeypatch, bot_instance_id="tg_veraveda777_bot_legacy", bot_token=VERAVEDA_TG_TOKEN)
+    pplx_429_err = RuntimeError("Perplexity 429 exhausted credits")
+    pplx_429_err.failure = ProviderFailure(
+        provider="Perplexity",
+        operation="chat",
+        classification="insufficient_balance_quota",
+        detail_code="billing_or_credit_exhaustion",
+        http_status=429,
+        retryable=False,
+        transient=False,
+        operator_action_required=True,
+        classification_source="message_fallback",
+    )
+    oai_429_err = RuntimeError("OpenAI 429 rate_limit_error")
+    oai_429_err.failure = ProviderFailure(
+        provider="OpenAI",
+        operation="chat",
+        classification="rate_limit",
+        detail_code="rate_limit_error",
+        http_status=429,
+        retryable=True,
+        transient=True,
+        operator_action_required=False,
+        retry_after_seconds=5.0,
+        classification_source="provider_structured",
+    )
+    dual_attempts = (
+        ai_mod._build_ai_attempt("Perplexity", "fast-search", pplx_429_err, attempt_role="primary"),
+        ai_mod._build_ai_attempt("OpenAI", "gpt-5.6-terra", oai_429_err, include_context=False, attempt_role="fallback"),
+    )
+    bot_pg, tg_session_pg = _make_veraveda_bot()
+    assert await error_reporting.send_terminal_ai_failure_alert(
+        bot=bot_pg,
+        platform="telegram",
+        request_type="chat",
+        primary_provider="Perplexity",
+        primary_model="fast-search",
+        fallback_provider="OpenAI",
+        fallback_model="gpt-5.6-terra",
+        exception=oai_429_err,
+        primary_error=pplx_429_err,
+        fallback_error=oai_429_err,
+        provider_attempts=dual_attempts,
+        classification="rate_limit",
+        ai_log_ids=[9101, 9102],
+        session_maker=pg_quality_session_maker,
+    )
+    assert len(tg_session_pg.sent_messages) == len(VERAVEDA_TG_ADMINS)
+    txt_dual_pg = tg_session_pg.sent_messages[0].text
+    assert "<code>@veraveda777_bot</code> (Telegram)" in txt_dual_pg
+    assert "оба вернули HTTP 429, но причины сбоя разные" in txt_dual_pg
+    assert "<b>Основной:</b> Perplexity / fast-search ❌" in txt_dual_pg
+    assert "billing_or_credit_exhaustion" in txt_dual_pg
+    assert "<b>Резервный:</b> OpenAI / gpt-5.6-terra ❌" in txt_dual_pg
+    assert "rate_limit_error" in txt_dual_pg
+    assert "Retry-After: <code>5 сек</code>" in txt_dual_pg
+    assert "<b>Основной (Perplexity):</b> Требуется вмешательство оператора: пополните баланс" in txt_dual_pg
+    assert "<b>Резервный (OpenAI):</b> Провайдер временно ограничил частоту запросов (пополнение баланса не требуется)" in txt_dual_pg
+
+
+def _patch_shared_session_maker(monkeypatch, session_maker):
+    """Bind all runtime DB session makers to the isolated test DB (identical to production single-DB setup)."""
+    import ai_integration as ai_mod
+    import database as db_mod
+    from max_messenger_bot import ai as max_ai
+
+    monkeypatch.setattr(db_mod, "async_session_maker", session_maker)
+    monkeypatch.setattr(ai_incident_manager, "async_session_maker", session_maker)
+    monkeypatch.setattr(error_reporting, "async_session_maker", session_maker)
+    monkeypatch.setattr(ai_mod, "async_session_maker", session_maker)
+    monkeypatch.setattr(max_ai, "async_session_maker", session_maker)
+
+
+def _make_routed_openai_client_cls(*, openai_exc: Exception | None = None, deepseek_exc: Exception | None = None):
+    """Build a drop-in AsyncOpenAI replacement routing OpenAI vs DeepSeek calls to realistic SDK exceptions."""
+
+    class _RoutedCompletions:
+        def __init__(self, target_exc: Exception | None):
+            self._exc = target_exc
+
+        async def create(self, **kwargs):
+            if self._exc is not None:
+                raise self._exc
+            raise AssertionError("Unexpected successful completion call in failure E2E test")
+
+    class _RoutedChat:
+        def __init__(self, target_exc: Exception | None):
+            self.completions = _RoutedCompletions(target_exc)
+
+    class _RoutedAsyncOpenAI:
+        def __init__(self, **kwargs):
+            base_url = str(kwargs.get("base_url") or "").lower()
+            target_exc = deepseek_exc if "deepseek" in base_url else openai_exc
+            self.chat = _RoutedChat(target_exc)
+
+        async def close(self):
+            pass
+
+    return _RoutedAsyncOpenAI
+
+
+def _make_fake_anthropic_client_cls(exc: Exception):
+    class _Messages:
+        async def create(self, **kwargs):
+            raise exc
+
+    class _FakeAnthropic:
+        def __init__(self, **kwargs):
+            self.messages = _Messages()
+
+        async def close(self):
+            pass
+
+    return _FakeAnthropic
+
+
+async def _clear_incident_tables(session_maker) -> None:
+    """Reset incident/outbox rows between independent runtime scenarios in the same test."""
+    from sqlalchemy import delete
+
+    async with session_maker() as session:
+        await session.execute(delete(AIIncidentNotificationModel))
+        await session.execute(delete(AIProviderIncidentModel))
+        await session.commit()
+
+
+async def _drain_all_outbox_veraveda(monkeypatch, session_maker) -> list[SendMessage]:
+    """Drain all pending outbox notifications (e.g. opened + terminal_failure) via @veraveda777_bot."""
+    _configure_env(monkeypatch, bot_instance_id="tg_veraveda777_bot_legacy", bot_token=VERAVEDA_TG_TOKEN)
+    bot, tg_session = _make_veraveda_bot()
+    delivered = await ai_incident_manager.process_ai_incident_notifications(bot, session_maker=session_maker)
+    assert delivered >= len(VERAVEDA_TG_ADMINS)
+    assert delivered % len(VERAVEDA_TG_ADMINS) == 0
+    assert {m.chat_id for m in tg_session.sent_messages} == VERAVEDA_TG_ADMINS
+    return tg_session.sent_messages
+
+
+@pytest.mark.asyncio
+async def test_telegram_chat_runtime_terminal_failure_all_mandatory_scenarios_e2e(quality_db_session_maker, monkeypatch):
+    """Real ai_integration.get_ai_response() -> outbox -> SendMessage for all 4 mandatory terminal_failure scenarios."""
+    import ai_integration as ai_mod
+    import provider_adapters
+    from database import User
+
+    _configure_env(monkeypatch, bot_instance_id="tg_veraveda777_bot_legacy", bot_token=VERAVEDA_TG_TOKEN)
+    _patch_shared_session_maker(monkeypatch, quality_db_session_maker)
+    monkeypatch.setattr(provider_adapters.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(ai_mod, "build_runtime_context", AsyncMock(return_value="runtime"))
+
+    async with quality_db_session_maker() as sess:
+        sess.add(User(id=777001, username="tg_client_secret", name="Secret Client"))
+        await sess.commit()
+
+    # ── Scenario 1: Primary = OpenAI insufficient_balance_quota (HTTP 429 credit_balance_exhausted),
+    #                Fallback = DeepSeek timeout ──────────────────────────────────────────────────────
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "OpenAI"
+        cfg.openai_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-secret-term-1"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = "Deepseek"
+        cfg.fallback_model = "deepseek-v4-flash"
+        cfg.deepseek_api_key = "sk-deepseek-secret-term-1"
+        await sess.commit()
+
+    openai_balance_exc = _FakeSDKHTTPError(
+        429,
+        {
+            "error": {
+                "code": "credit_balance_exhausted",
+                "type": "insufficient_quota",
+                "message": "Your credit balance is exhausted for sk-openai-secret-term-1",
+            }
+        },
+    )
+    deepseek_timeout_exc = httpx.ReadTimeout("DeepSeek read timed out after 60s")
+    monkeypatch.setattr(
+        ai_mod,
+        "AsyncOpenAI",
+        _make_routed_openai_client_cls(openai_exc=openai_balance_exc, deepseek_exc=deepseek_timeout_exc),
+    )
+
+    bot1, tg_session1 = _make_veraveda_bot()
+    with pytest.raises(ai_mod.AIServiceError):
+        await ai_mod.get_ai_response(777001, "Привет", "Secret Client", "unknown", bot=bot1, include_test_context=False)
+
+    assert len(tg_session1.sent_messages) == len(VERAVEDA_TG_ADMINS)
+    assert {m.chat_id for m in tg_session1.sent_messages} == VERAVEDA_TG_ADMINS
+    txt1 = tg_session1.sent_messages[0].text
+    assert "<code>@veraveda777_bot</code> (Telegram)" in txt1
+    assert "Текстовый диалог" in txt1
+    assert "причины сбоя у них разные" in txt1
+    assert "<b>Основной:</b> OpenAI / gpt-5.6-terra ❌ — недостаточно средств или кредитов на балансе провайдера" in txt1
+    assert "HTTP <code>429</code>" in txt1
+    assert "<code>credit_balance_exhausted</code>" in txt1
+    assert "<b>Резервный:</b> Deepseek / deepseek-v4-flash ❌ — провайдер не ответил вовремя (<code>timeout</code>)" in txt1
+    assert "AI-запрос завершился сбоем на обоих провайдерах" in txt1
+    assert "<b>Основной (OpenAI):</b> Требуется вмешательство оператора: пополните баланс (кредиты) в кабинете провайдера." in txt1
+    assert "<b>Резервный (Deepseek):</b> Если случай единичный — срочных действий не требуется." in txt1
+    assert "настройте резервный провайдер" not in txt1
+    assert "sk-openai-secret-term-1" not in txt1
+    assert "777001" not in txt1
+    assert "Secret Client" not in txt1
+
+    # ── Scenario 2: Primary = Claude HTTP 529 overloaded_error,
+    #                Fallback = OpenAI HTTP 401 invalid_api_key ────────────────────────────────────────
+    await _clear_incident_tables(quality_db_session_maker)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "Claude"
+        cfg.claude_model = "claude-sonnet-5"
+        cfg.claude_api_key = "sk-ant-secret-term-2"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = "OpenAI"
+        cfg.fallback_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-bad-key-term-2"
+        await sess.commit()
+
+    claude_overload_exc = _FakeSDKHTTPError(
+        529,
+        {"error": {"type": "overloaded_error", "message": "Overloaded"}},
+    )
+    openai_auth_exc = _FakeSDKHTTPError(
+        401,
+        {"error": {"code": "invalid_api_key", "type": "invalid_request_error", "message": "Incorrect API key sk-openai-bad-key-term-2"}},
+    )
+    monkeypatch.setattr(ai_mod.anthropic, "AsyncAnthropic", _make_fake_anthropic_client_cls(claude_overload_exc))
+    monkeypatch.setattr(ai_mod, "AsyncOpenAI", _make_routed_openai_client_cls(openai_exc=openai_auth_exc))
+
+    bot2, tg_session2 = _make_veraveda_bot()
+    with pytest.raises(ai_mod.AIServiceError):
+        await ai_mod.get_ai_response(777001, "Привет", "Secret Client", "unknown", bot=bot2, include_test_context=False)
+
+    assert len(tg_session2.sent_messages) == len(VERAVEDA_TG_ADMINS)
+    txt2 = tg_session2.sent_messages[0].text
+    assert "<b>Основной:</b> Claude / claude-sonnet-5 ❌ — серверы провайдера временно перегружены (HTTP 529 / overload)" in txt2
+    assert "HTTP <code>529</code>" in txt2
+    assert "<b>Резервный:</b> OpenAI / gpt-5.6-terra ❌ — провайдер отклонил API-ключ или учетные данные" in txt2
+    assert "HTTP <code>401</code>" in txt2
+    assert "<code>invalid_api_key</code>" in txt2
+    assert "<b>Основной (Claude):</b> Провайдер временно перегружен; обычно проходит само." in txt2
+    assert "<b>Резервный (OpenAI):</b> Требуется вмешательство оператора: проверьте и обновите API-ключ провайдера в настройках ИИ бота." in txt2
+    assert "sk-openai-bad-key-term-2" not in txt2
+
+    # ── Scenario 3: SAME HTTP 429, DIFFERENT causes —
+    #                Primary = Perplexity HTTP 429 credits exhausted vs
+    #                Fallback = OpenAI HTTP 429 transient rate_limit_error + Retry-After: 5 ────────────
+    await _clear_incident_tables(quality_db_session_maker)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "Perplexity"
+        cfg.perplexity_model = "fast"
+        cfg.perplexity_api_key = "pplx-secret-term-3"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = "OpenAI"
+        cfg.fallback_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-secret-term-3"
+        await sess.commit()
+
+    pplx_route = provider_adapters.ProviderNetworkRoute(proxy_url=None, proxy_source="direct", is_proxied=False)
+    pplx_transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            429,
+            json={"error": {"message": "You have exhausted your credits. Please top up your Perplexity account."}},
+        )
+    )
+    monkeypatch.setattr(
+        provider_adapters,
+        "build_provider_http_client",
+        lambda provider, **kw: (httpx.AsyncClient(transport=pplx_transport, timeout=kw.get("timeout", 30.0)), pplx_route),
+    )
+    openai_rl_exc = _FakeSDKHTTPError(
+        429,
+        {"error": {"code": "rate_limit_error", "type": "rate_limit_error", "message": "Rate limit reached for RPM"}},
+        headers={"Retry-After": "5"},
+    )
+    monkeypatch.setattr(ai_mod, "AsyncOpenAI", _make_routed_openai_client_cls(openai_exc=openai_rl_exc))
+
+    bot3, tg_session3 = _make_veraveda_bot()
+    with pytest.raises(ai_mod.AIServiceError):
+        await ai_mod.get_ai_response(777001, "Привет", "Secret Client", "unknown", bot=bot3, include_test_context=False)
+
+    assert len(tg_session3.sent_messages) == len(VERAVEDA_TG_ADMINS)
+    txt3 = tg_session3.sent_messages[0].text
+    assert "оба вернули HTTP 429, но причины сбоя разные" in txt3
+    assert "<b>Основной:</b> Perplexity / fast ❌ — исчерпаны кредиты аккаунта провайдера (HTTP 429 по причине исчерпания баланса" in txt3
+    assert "<code>billing_or_credit_exhaustion</code>" in txt3
+    assert "<b>Резервный:</b> OpenAI / gpt-5.6-terra ❌ — провайдер временно ограничил частоту запросов (повтор рекомендован через ~5 сек.)" in txt3
+    assert "<code>rate_limit_error</code>" in txt3
+    assert "Retry-After: <code>5 сек</code>" in txt3
+    assert "<b>Основной (Perplexity):</b> Требуется вмешательство оператора: пополните баланс (кредиты) в кабинете провайдера." in txt3
+    assert "<b>Резервный (OpenAI):</b> Провайдер временно ограничил частоту запросов (пополнение баланса не требуется)." in txt3
+    assert "pplx-secret-term-3" not in txt3
+
+    # ── Scenario 4a: Fallback DISABLED (allow_fallback=False even though fallback_provider is populated) ─
+    await _clear_incident_tables(quality_db_session_maker)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "OpenAI"
+        cfg.openai_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-secret-term-4a"
+        cfg.allow_fallback = False
+        cfg.fallback_provider = "Deepseek"
+        cfg.fallback_model = "deepseek-v4-flash"
+        cfg.deepseek_api_key = "sk-deepseek-unused"
+        await sess.commit()
+
+    monkeypatch.setattr(ai_mod, "AsyncOpenAI", _make_routed_openai_client_cls(openai_exc=openai_balance_exc))
+    bot4a, tg_session4a = _make_veraveda_bot()
+    with pytest.raises((ai_mod.AIServiceError, ai_mod.InsufficientBalanceError)):
+        await ai_mod.get_ai_response(777001, "Привет", "Secret Client", "unknown", bot=bot4a, include_test_context=False)
+
+    # Note: operator incident opened + terminal_failure; inspect the terminal_failure alert specifically
+    term_msgs_4a = [m for m in tg_session4a.sent_messages if m.chat_id == 272982544 and "Сбой ИИ в текстовом диалоге" in m.text]
+    assert len(term_msgs_4a) == 1
+    txt4a = term_msgs_4a[0].text
+    assert "<b>Резервный:</b>" not in txt4a
+    assert "Deepseek" not in txt4a
+    assert "резервный провайдер не вызывался" in txt4a
+    assert "на обоих провайдерах" not in txt4a
+    assert "недостаточно средств или кредитов на балансе провайдера" in txt4a
+
+    # ── Scenario 4b: Fallback enabled, API key MISSING -> fallback MUST NOT be shown as executed ❌ ──────
+    await _clear_incident_tables(quality_db_session_maker)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "OpenAI"
+        cfg.openai_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-secret-term-4b"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = "Deepseek"
+        cfg.fallback_model = "deepseek-v4-flash"
+        cfg.deepseek_api_key = None
+        await sess.commit()
+
+    monkeypatch.setattr(ai_mod, "AsyncOpenAI", _make_routed_openai_client_cls(openai_exc=openai_balance_exc))
+    bot4b, tg_session4b = _make_veraveda_bot()
+    with pytest.raises(ai_mod.AIServiceError):
+        await ai_mod.get_ai_response(777001, "Привет", "Secret Client", "unknown", bot=bot4b, include_test_context=False)
+
+    term_msgs_4b = [m for m in tg_session4b.sent_messages if m.chat_id == 272982544 and "Сбой ИИ в текстовом диалоге" in m.text]
+    assert len(term_msgs_4b) == 1
+    txt4b = term_msgs_4b[0].text
+    assert "резервный провайдер настроен некорректно и не был вызван" in txt4b
+    assert "<b>Основной:</b> OpenAI / gpt-5.6-terra ❌ — недостаточно средств или кредитов на балансе провайдера" in txt4b
+    assert "HTTP <code>429</code>" in txt4b
+    assert "<b>Резервный:</b> Deepseek / deepseek-v4-flash ⚙️ — не вызывался: не задан API-ключ резервного провайдера" in txt4b
+    assert "<code>not_called</code>" in txt4b
+    assert "<code>fallback_api_key_missing</code>" in txt4b
+    assert "Deepseek / deepseek-v4-flash ❌" not in txt4b
+    assert "резервный запрос не отправлялся" in txt4b
+    assert "на обоих провайдерах" not in txt4b
+    assert "<b>Основной (OpenAI):</b> Требуется вмешательство оператора: пополните баланс (кредиты) в кабинете провайдера." in txt4b
+    assert "<b>Резервный (Deepseek):</b> Требуется вмешательство оператора: добавьте API-ключ для резервного провайдера" in txt4b
+
+    # ── Scenario 4c: Fallback enabled, provider/model NOT configured -> NOT shown as executed ❌ ─────────
+    await _clear_incident_tables(quality_db_session_maker)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "Claude"
+        cfg.claude_model = "claude-sonnet-5"
+        cfg.claude_api_key = "sk-ant-secret-term-4c"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = None
+        cfg.fallback_model = None
+        await sess.commit()
+
+    monkeypatch.setattr(ai_mod.anthropic, "AsyncAnthropic", _make_fake_anthropic_client_cls(claude_overload_exc))
+    bot4c, tg_session4c = _make_veraveda_bot()
+    with pytest.raises(ai_mod.AIServiceError):
+        await ai_mod.get_ai_response(777001, "Привет", "Secret Client", "unknown", bot=bot4c, include_test_context=False)
+
+    term_msgs_4c = [m for m in tg_session4c.sent_messages if m.chat_id == 272982544 and "Сбой ИИ в текстовом диалоге" in m.text]
+    assert len(term_msgs_4c) == 1
+    txt4c = term_msgs_4c[0].text
+    assert "<b>Основной:</b> Claude / claude-sonnet-5 ❌ — серверы провайдера временно перегружены (HTTP 529 / overload)" in txt4c
+    assert "<b>Резервный:</b> не настроен ⚙️ — не вызывался: в настройках ИИ не указаны провайдер и/или модель резерва" in txt4c
+    assert "<code>fallback_configuration_incomplete</code>" in txt4c
+    assert "резервный запрос не отправлялся" in txt4c
+    assert "на обоих провайдерах" not in txt4c
+    assert "<b>Резервный:</b> Требуется вмешательство оператора: укажите резервного провайдера и модель" in txt4c
+
+
+@pytest.mark.asyncio
+async def test_max_chat_runtime_terminal_failure_same_http_402_and_uninvoked_fallback_e2e(
+    quality_db_session_maker,
+    monkeypatch,
+):
+    """Real max_messenger_bot.ai.get_ai_response() -> outbox -> companion SendMessage for same HTTP 402 & uninvoked fallback."""
+    import provider_adapters
+    from database import User
+    from max_messenger_bot import ai as max_ai
+
+    _patch_shared_session_maker(monkeypatch, quality_db_session_maker)
+    monkeypatch.setattr(provider_adapters.asyncio, "sleep", AsyncMock())
+
+    max_user_id = 100000777002
+    async with quality_db_session_maker() as sess:
+        sess.add(User(id=max_user_id, username="max_secret_user", name="MAX Secret User"))
+        await sess.commit()
+
+    # ── Scenario A: SAME HTTP 402, OPPOSITE operator urgency —
+    #                Primary = OpenRouter HTTP 402 openrouter_in_flight_budget (Retry-After: 6, NOT balance!)
+    #                Fallback = DeepSeek HTTP 402 regular credit exhaustion (operator MUST top up balance!) ─
+    _configure_env(monkeypatch, bot_instance_id="max_se13639182_bot_legacy", companion_token=VERAVEDA_TG_TOKEN)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "OpenRouter"
+        cfg.openrouter_model = "deepseek/deepseek-v4.1-flash"
+        cfg.openrouter_api_key = "sk-or-max-secret-1"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = "Deepseek"
+        cfg.fallback_model = "deepseek-v4-flash"
+        cfg.deepseek_api_key = "sk-ds-max-secret-1"
+        await sess.commit()
+
+    or_route = provider_adapters.ProviderNetworkRoute(proxy_url=None, proxy_source="direct", is_proxied=False)
+    or_transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            402,
+            headers={"Retry-After": "6"},
+            json={
+                "error": {
+                    "code": 402,
+                    "message": "In-flight budget exceeded for sk-or-max-secret-1",
+                    "metadata": {"error_type": "payment_required", "limit_source": "openrouter_in_flight_budget"},
+                }
+            },
+        )
+    )
+    monkeypatch.setattr(
+        provider_adapters,
+        "build_provider_http_client",
+        lambda provider, **kw: (httpx.AsyncClient(transport=or_transport, timeout=kw.get("timeout", 30.0)), or_route),
+    )
+    ds_402_exc = _FakeSDKHTTPError(
+        402,
+        {"error": {"type": "insufficient_balance", "message": "Insufficient Balance on DeepSeek"}},
+    )
+    monkeypatch.setattr(max_ai, "AsyncOpenAI", _make_routed_openai_client_cls(deepseek_exc=ds_402_exc))
+
+    with pytest.raises(max_ai.AIServiceError):
+        await max_ai.get_ai_response(max_user_id, "Привет из MAX")
+
+    msgs_a = await _drain_outbox_veraveda(monkeypatch, quality_db_session_maker)
+    term_msgs_a = [m for m in msgs_a if m.chat_id == 272982544 and "Сбой ИИ в текстовом диалоге" in m.text]
+    assert len(term_msgs_a) == 1
+    txt_a = term_msgs_a[0].text
+    assert "[MAX]" in txt_a
+    assert "<code>se13639182_bot</code> (MAX)" in txt_a
+    assert "veraveda777_bot" not in txt_a
+    assert "оба вернули HTTP 402, но причины сбоя разные" in txt_a
+    assert "<b>Основной:</b> OpenRouter / deepseek/deepseek-v4.1-flash ❌ — временное ограничение OpenRouter на одновременные выполняющиеся запросы" in txt_a
+    assert "<code>openrouter_in_flight_budget</code>" in txt_a
+    assert "Retry-After: <code>6 сек</code>" in txt_a
+    assert "<b>Резервный:</b> Deepseek / deepseek-v4-flash ❌ — недостаточно средств или кредитов на балансе провайдера" in txt_a
+    assert "<b>Основной (OpenRouter):</b> Срочного пополнения баланса не требуется" in txt_a
+    assert "<b>Резервный (Deepseek):</b> Требуется вмешательство оператора: пополните баланс (кредиты) в кабинете провайдера." in txt_a
+    assert "sk-or-max-secret-1" not in txt_a
+    assert str(max_user_id) not in txt_a
+
+    # ── Scenario B: MAX allow_fallback=False while fallback_provider="OpenRouter" is STILL in DB ───────
+    #                (Direct regression test for MAX line 2317 bug where uninvoked fallback was shown ❌)
+    await _clear_incident_tables(quality_db_session_maker)
+    _configure_env(monkeypatch, bot_instance_id="max_se13639182_bot_legacy", companion_token=VERAVEDA_TG_TOKEN)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "Deepseek"
+        cfg.deepseek_model = "deepseek-v4-flash"
+        cfg.deepseek_api_key = "sk-ds-max-bad-key"
+        cfg.allow_fallback = False
+        cfg.fallback_provider = "OpenRouter"
+        cfg.fallback_model = "deepseek/deepseek-v4.1-flash"
+        cfg.openrouter_api_key = "sk-or-unused"
+        await sess.commit()
+
+    ds_auth_exc = _FakeSDKHTTPError(
+        401,
+        {"error": {"code": "invalid_api_key", "type": "authentication_error", "message": "Invalid API key"}},
+    )
+    monkeypatch.setattr(max_ai, "AsyncOpenAI", _make_routed_openai_client_cls(deepseek_exc=ds_auth_exc))
+
+    with pytest.raises(max_ai.AIServiceError):
+        await max_ai.get_ai_response(max_user_id, "Проверка без резерва")
+
+    msgs_b = await _drain_all_outbox_veraveda(monkeypatch, quality_db_session_maker)
+    term_msgs_b = [m for m in msgs_b if m.chat_id == 272982544 and "Сбой ИИ в текстовом диалоге" in m.text]
+    assert len(term_msgs_b) == 1
+    txt_b = term_msgs_b[0].text
+    assert "<code>se13639182_bot</code> (MAX)" in txt_b
+    assert "veraveda777_bot" not in txt_b
+    assert "<b>Резервный:</b>" not in txt_b
+    assert "OpenRouter" not in txt_b
+    assert "резервный провайдер не вызывался" in txt_b
+    assert "на обоих провайдерах" not in txt_b
+    assert "проверьте и обновите API-ключ" in txt_b
+
+    # ── Scenario C: MAX allow_fallback=True, fallback API key missing -> ⚙️ not_called ─────────────────
+    await _clear_incident_tables(quality_db_session_maker)
+    _configure_env(monkeypatch, bot_instance_id="max_se13639182_bot_legacy", companion_token=VERAVEDA_TG_TOKEN)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.provider = "Deepseek"
+        cfg.deepseek_model = "deepseek-v4-flash"
+        cfg.deepseek_api_key = "sk-ds-max-402"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = "OpenAI"
+        cfg.fallback_model = "gpt-5.6-terra"
+        cfg.openai_api_key = None
+        await sess.commit()
+
+    monkeypatch.setattr(max_ai, "AsyncOpenAI", _make_routed_openai_client_cls(deepseek_exc=ds_402_exc))
+
+    with pytest.raises(max_ai.AIServiceError):
+        await max_ai.get_ai_response(max_user_id, "Проверка без ключа резерва")
+
+    msgs_c = await _drain_all_outbox_veraveda(monkeypatch, quality_db_session_maker)
+    term_msgs_c = [m for m in msgs_c if m.chat_id == 272982544 and "Сбой ИИ в текстовом диалоге" in m.text]
+    assert len(term_msgs_c) == 1
+    txt_c = term_msgs_c[0].text
+    assert "<code>se13639182_bot</code> (MAX)" in txt_c
+    assert "veraveda777_bot" not in txt_c
+    assert "<b>Основной:</b> Deepseek / deepseek-v4-flash ❌ — недостаточно средств или кредитов на балансе провайдера" in txt_c
+    assert "<b>Резервный:</b> OpenAI / gpt-5.6-terra ⚙️ — не вызывался: не задан API-ключ резервного провайдера" in txt_c
+    assert "OpenAI / gpt-5.6-terra ❌" not in txt_c
+    assert "резервный запрос не отправлялся" in txt_c
+    assert "<b>Основной (Deepseek):</b> Требуется вмешательство оператора: пополните баланс" in txt_c
+    assert "<b>Резервный (OpenAI):</b> Требуется вмешательство оператора: добавьте API-ключ" in txt_c
+
+
+@pytest.mark.asyncio
+async def test_telegram_and_max_vision_runtime_terminal_failure_e2e(quality_db_session_maker, monkeypatch):
+    """Real Telegram & MAX Vision orchestrators -> outbox -> SendMessage preserve per-provider failures & uninvoked fallback."""
+    import ai_integration as ai_mod
+    from database import User
+    from max_messenger_bot import ai as max_ai
+    from vision_reliability import VisionExecutionContext
+
+    _patch_shared_session_maker(monkeypatch, quality_db_session_maker)
+
+    tg_uid = 777003
+    max_uid = 100000777003
+    async with quality_db_session_maker() as sess:
+        sess.add(User(id=tg_uid, username="tg_vis_user", name="TG Vision User"))
+        sess.add(User(id=max_uid, username="max_vis_user", name="MAX Vision User"))
+        await sess.commit()
+
+    # 1. Telegram Vision: Primary = Gemini HTTP 429 daily quota vs Fallback = OpenAI HTTP 401 invalid_api_key
+    _configure_env(monkeypatch, bot_instance_id="tg_veraveda777_bot_legacy", bot_token=VERAVEDA_TG_TOKEN)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.vision_provider = "Gemini"
+        cfg.vision_model = "gemini-3.7-flash"
+        cfg.gemini_api_key = "AIzaSyGeminiVisionSecretKey1234567890"
+        cfg.allow_vision_fallback = True
+        cfg.vision_fallback_provider = "OpenAI"
+        cfg.vision_fallback_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-vis-bad-key"
+        await sess.commit()
+
+    daily_quota_payload = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Daily quota exceeded",
+            "details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel"}]}],
+        }
+    }
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        ai_mod.httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(
+            transport=httpx.MockTransport(lambda req: httpx.Response(429, json=daily_quota_payload)),
+            timeout=kw.get("timeout", 30.0),
+        ),
+    )
+    openai_auth_exc = _FakeSDKHTTPError(
+        401,
+        {"error": {"code": "invalid_api_key", "type": "invalid_request_error", "message": "Incorrect API key"}},
+    )
+    monkeypatch.setattr(ai_mod, "AsyncOpenAI", _make_routed_openai_client_cls(openai_exc=openai_auth_exc))
+
+    bot_tg, tg_sess = _make_veraveda_bot()
+    tg_ctx = VisionExecutionContext(
+        user_id=tg_uid,
+        username="tg_vis_user",
+        full_name="TG Vision User",
+        dialogue_id=1,
+        topic_id=None,
+        platform="telegram",
+        chat_id=tg_uid,
+        bot=bot_tg,
+    )
+    with pytest.raises(ai_mod.AIServiceError):
+        await ai_mod.analyze_image_content(
+            b"\xff\xd8\xff\xe0fake-jpeg-bytes",
+            "Опиши рисунок",
+            execution_context=tg_ctx,
+        )
+
+    term_tg = [m for m in tg_sess.sent_messages if m.chat_id == 272982544 and "Сбой ИИ при анализе изображения" in m.text]
+    assert len(term_tg) == 1
+    txt_tg = term_tg[0].text
+    assert "<code>@veraveda777_bot</code> (Telegram)" in txt_tg
+    assert "Анализ изображения" in txt_tg
+    assert "<b>Основной:</b> Gemini / gemini-3.7-flash ❌ — исчерпана квота API провайдера" in txt_tg
+    assert "HTTP <code>429</code>" in txt_tg
+    assert "<code>quota_exceeded</code>" in txt_tg
+    assert "<b>Резервный:</b> OpenAI / gpt-5.6-terra ❌ — провайдер отклонил API-ключ или учетные данные" in txt_tg
+    assert "HTTP <code>401</code>" in txt_tg
+    assert "<code>invalid_api_key</code>" in txt_tg
+    assert "<b>Основной (Gemini):</b> Требуется вмешательство оператора: проверьте квоты и тарифный план" in txt_tg
+    assert "<b>Резервный (OpenAI):</b> Требуется вмешательство оператора: проверьте и обновите API-ключ" in txt_tg
+    assert "AIzaSyGeminiVisionSecretKey1234567890" not in txt_tg
+
+    # 2. MAX Vision: Primary = Gemini HTTP 500 INTERNAL (provider_5xx) vs Fallback = OpenAI Timeout -> both causes & MAX identity
+    await _clear_incident_tables(quality_db_session_maker)
+    _configure_env(monkeypatch, bot_instance_id="max_se13639182_bot_legacy", companion_token=VERAVEDA_TG_TOKEN)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.vision_provider = "Gemini"
+        cfg.vision_model = "gemini-3.7-flash"
+        cfg.gemini_api_key = "AIzaSyGeminiMaxVisionSecret1234567890"
+        cfg.allow_vision_fallback = True
+        cfg.vision_fallback_provider = "OpenAI"
+        cfg.vision_fallback_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-max-vis-key"
+        await sess.commit()
+
+    gem_500_payload = {
+        "error": {"code": 500, "status": "INTERNAL", "message": "Internal error encountered."}
+    }
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(
+            transport=httpx.MockTransport(lambda req: httpx.Response(500, json=gem_500_payload)),
+            timeout=kw.get("timeout", 30.0),
+        ),
+    )
+    monkeypatch.setattr(
+        max_ai,
+        "_build_gemini_proxy_transport",
+        lambda: httpx.MockTransport(lambda req: httpx.Response(500, json=gem_500_payload)),
+    )
+    monkeypatch.setattr(
+        max_ai,
+        "AsyncOpenAI",
+        _make_routed_openai_client_cls(openai_exc=httpx.ReadTimeout("OpenAI vision read timeout")),
+    )
+    max_ctx = VisionExecutionContext(
+        user_id=max_uid,
+        username="max_vis_user",
+        full_name="MAX Vision User",
+        dialogue_id=1,
+        topic_id=None,
+        platform="max",
+        chat_id=90001,
+        bot=None,
+    )
+    with pytest.raises(max_ai.AIServiceError):
+        await max_ai.analyze_image(
+            user_id=max_uid,
+            image_bytes=b"\xff\xd8\xff\xe0fake-jpeg-bytes",
+            prompt="Опиши рисунок MAX",
+            execution_context=max_ctx,
+        )
+
+    msgs_max = await _drain_all_outbox_veraveda(monkeypatch, quality_db_session_maker)
+    term_max = [m for m in msgs_max if m.chat_id == 272982544 and "Сбой ИИ при анализе изображения" in m.text]
+    assert len(term_max) == 1
+    txt_max = term_max[0].text
+    assert "[MAX]" in txt_max
+    assert "<code>se13639182_bot</code> (MAX)" in txt_max
+    assert "veraveda777_bot" not in txt_max
+    assert "<b>Основной:</b> Gemini / gemini-3.7-flash ❌" in txt_max
+    assert "HTTP <code>500</code>" in txt_max
+    assert "<code>provider_5xx</code>" in txt_max
+    assert "<b>Резервный:</b> OpenAI / gpt-5.6-terra ❌ — провайдер не ответил вовремя (<code>timeout</code>)" in txt_max
+    assert "<b>Основной (Gemini):</b>" in txt_max
+    assert "<b>Резервный (OpenAI):</b>" in txt_max
+
+    # 3. MAX Vision with fallback disabled: OpenAI balance error, NO fallback shown as failed
+    await _clear_incident_tables(quality_db_session_maker)
+    _configure_env(monkeypatch, bot_instance_id="max_se13639182_bot_legacy", companion_token=VERAVEDA_TG_TOKEN)
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.vision_provider = "OpenAI"
+        cfg.vision_model = "gpt-5.6-terra"
+        cfg.openai_api_key = "sk-openai-max-vis-nofb"
+        cfg.allow_vision_fallback = False
+        cfg.vision_fallback_provider = "Gemini"
+        cfg.vision_fallback_model = "gemini-3.7-flash"
+        await sess.commit()
+
+    oai_429_bal = _FakeSDKHTTPError(
+        429,
+        {"error": {"code": "credit_balance_exhausted", "type": "insufficient_quota", "message": "Balance exhausted"}},
+    )
+    monkeypatch.setattr(max_ai, "AsyncOpenAI", _make_routed_openai_client_cls(openai_exc=oai_429_bal))
+    with pytest.raises((max_ai.AIServiceError, max_ai.InsufficientBalanceError)):
+        await max_ai.analyze_image(
+            user_id=max_uid,
+            image_bytes=b"\xff\xd8\xff\xe0fake-jpeg-bytes",
+            prompt="Опиши рисунок MAX без резерва",
+            execution_context=max_ctx,
+        )
+
+    msgs_max_nofb = await _drain_all_outbox_veraveda(monkeypatch, quality_db_session_maker)
+    term_max_nofb = [m for m in msgs_max_nofb if m.chat_id == 272982544 and "Сбой ИИ при анализе изображения" in m.text]
+    assert len(term_max_nofb) == 1
+    txt_nofb = term_max_nofb[0].text
+    assert "<code>se13639182_bot</code> (MAX)" in txt_nofb
+    assert "<b>Резервный:</b>" not in txt_nofb
+    assert "Gemini" not in txt_nofb
+    assert "резервный провайдер не вызывался" in txt_nofb
+    assert "на обоих провайдерах" not in txt_nofb
+
+
+@pytest.mark.asyncio
+async def test_transcription_dual_failure_preserves_both_provider_causes_e2e(quality_db_session_maker, monkeypatch):
+    """Real ai_integration.transcribe_voice_message() dual failure -> notify_admins_about_error shows both provider causes/actions."""
+    import ai_integration as ai_mod
+
+    _configure_env(monkeypatch, bot_instance_id="tg_veraveda777_bot_legacy", bot_token=VERAVEDA_TG_TOKEN)
+    _patch_shared_session_maker(monkeypatch, quality_db_session_maker)
+
+    async with quality_db_session_maker() as sess:
+        cfg = await sess.get(AIConfig, 1)
+        cfg.transcription_provider = "KIE"
+        cfg.kie_api_key = "kie-stt-secret-key"
+        cfg.kie_transcription_model = "elevenlabs/speech-to-text"
+        cfg.openai_api_key = "sk-openai-stt-secret-key"
+        await sess.commit()
+
+    kie_timeout = ai_mod.AIServiceError("KIE upload timed out")
+    kie_timeout.failure = ProviderFailure(
+        provider="KIE",
+        operation="kie_upload",
+        classification="timeout",
+        detail_code="timeout",
+        retryable=True,
+        transient=True,
+        operator_action_required=False,
+        classification_source="transport",
+    )
+    oai_rl = ai_mod.AIServiceError("OpenAI Whisper rate limit")
+    oai_rl.failure = ProviderFailure(
+        provider="OpenAI",
+        operation="transcription",
+        classification="rate_limit",
+        detail_code="rate_limit_error",
+        http_status=429,
+        retryable=True,
+        transient=True,
+        operator_action_required=False,
+        retry_after_seconds=8.0,
+        classification_source="provider_structured",
+    )
+    monkeypatch.setattr(ai_mod, "_call_kie_transcribe", AsyncMock(side_effect=kie_timeout))
+    monkeypatch.setattr(ai_mod, "_call_openai_transcribe", AsyncMock(side_effect=oai_rl))
+
+    with pytest.raises(ai_mod.AIServiceError) as raised:
+        await ai_mod.transcribe_voice_message(b"OggS-test-voice", "voice.ogg")
+
+    attempts = raised.value.provider_attempts
+    assert len(attempts) == 2
+    assert attempts[0]["provider"] == "KIE"
+    assert attempts[0]["diagnostics"]["classification"] == "timeout"
+    assert attempts[1]["provider"] == "OpenAI"
+    assert attempts[1]["diagnostics"]["classification"] == "rate_limit"
+    assert attempts[1]["diagnostics"]["retry_after_seconds"] == 8.0
+
+    bot, tg_session = _make_veraveda_bot()
+    monkeypatch.setattr(error_reporting, "get_all_admin_ids", AsyncMock(return_value=[272982544]))
+    await error_reporting.notify_admins_about_error(
+        bot,
+        title="Сбой транскрибации",
+        stage="voice_transcription",
+        provider_attempts=attempts,
+        exception=raised.value,
+        include_traceback=False,
+    )
+    assert len(tg_session.sent_messages) == 1
+    txt = tg_session.sent_messages[0].text
+    assert "<code>@veraveda777_bot</code> (Telegram)" in txt
+    assert "Распознавание речи (транскрибация)" in txt
+    assert "<b>Основной:</b> KIE / elevenlabs/speech-to-text ❌ — провайдер не ответил вовремя (этап загрузки файла в KIE)" in txt
+    assert "<b>Резервный:</b> OpenAI / whisper-1 ❌ — провайдер временно ограничил частоту запросов (повтор рекомендован через ~8 сек.)" in txt
+    assert "<b>Основной (KIE):</b>" in txt
+    assert "<b>Резервный (OpenAI):</b>" in txt
+    assert "kie-stt-secret-key" not in txt
+    assert "sk-openai-stt-secret-key" not in txt
