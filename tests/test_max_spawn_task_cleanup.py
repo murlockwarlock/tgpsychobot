@@ -57,6 +57,8 @@ class _RecordingMaxClient:
         self.entered = False
         self.exited = False
         self.bot_name = "test_max_bot"
+        self.polling_entered = asyncio.Event()
+        self.polling_block = asyncio.Event()
 
     async def __aenter__(self) -> "_RecordingMaxClient":
         self.entered = True
@@ -67,6 +69,11 @@ class _RecordingMaxClient:
 
     async def get_me(self) -> dict:
         return {"user_id": 519010411655, "is_bot": True, "username": "test_max_bot"}
+
+    async def get_updates(self, *args, **kwargs) -> dict:
+        self.polling_entered.set()
+        await self.polling_block.wait()
+        return {"updates": [], "marker": None}
 
     async def set_commands(self, commands: list[dict]) -> None:
         return None
@@ -339,6 +346,158 @@ async def test_max_spawn_ai_user_task_create_task_and_registration_failures_clea
 
 
 @pytest.mark.asyncio
+async def test_max_spawn_registration_failure_preserves_existing_previous_task_state_and_lease(
+    monkeypatch,
+):
+    """When _track_task fails while a previous task for the same user is active:
+
+    - Part A: _spawn_message_topic_task / spawn_user_task failing _track_task MUST NOT
+      lose the active AI previous_task in user_tasks, background_tasks, or its single_flight lease.
+    - Part B: spawn_ai_user_task failing _track_task MUST release its own lease, close its own coro,
+      and preserve an existing active plain previous_task in user_tasks and background_tasks.
+    - Part C: Normal _spawn_message_topic_task queues cleanly behind an active task and runs in order.
+    """
+    app = MaxBotApplication(client=_RecordingMaxClient())
+    real_track_task = max_app_module._track_task
+
+    # --- Part A: active AI previous_task preserved when _spawn_message_topic_task fails _track_task ---
+    u1 = 70025
+    prev_lease = single_flight.try_claim("max", u1)
+    assert prev_lease is not None
+    prev_started = asyncio.Event()
+    prev_release = asyncio.Event()
+    prev_finished = False
+
+    async def prev_ai_coro_fn():
+        nonlocal prev_finished
+        prev_started.set()
+        await prev_release.wait()
+        prev_finished = True
+
+    prev_coro = prev_ai_coro_fn()
+    app.spawn_ai_user_task(u1, prev_coro, prev_lease)
+    prev_task = app.user_tasks[u1]
+    await asyncio.wait_for(prev_started.wait(), timeout=5.0)
+
+    monkeypatch.setattr(
+        max_app_module,
+        "_track_task",
+        lambda tasks, task: (_ for _ in ()).throw(RuntimeError("_track_task failed for topic")),
+    )
+
+    async def topic_coro_fn():
+        return "never runs"
+
+    topic_coro = topic_coro_fn()
+    with pytest.raises(RuntimeError, match="_track_task failed for topic"):
+        await app._spawn_message_topic_task(u1, topic_coro)
+
+    monkeypatch.setattr(max_app_module, "_track_task", real_track_task)
+
+    assert topic_coro.cr_frame is None
+    assert app.user_tasks.get(u1) is prev_task
+    assert prev_task in app.background_tasks
+    assert not prev_task.done()
+    assert single_flight.is_busy("max", u1) is True
+
+    # Let failed task's cancellation & _on_done run; prev_task must still remain registered & intact.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert app.user_tasks.get(u1) is prev_task
+    assert prev_task in app.background_tasks
+    assert single_flight.is_busy("max", u1) is True
+
+    prev_release.set()
+    await await_max_user_task(app, u1)
+    assert prev_finished is True
+    assert prev_coro.cr_frame is None
+    assert_max_runtime_idle(app, u1, observed_tasks=(prev_task,))
+
+    # --- Part B: active plain previous_task preserved when spawn_ai_user_task fails _track_task ---
+    u2 = 70026
+    plain_started = asyncio.Event()
+    plain_release = asyncio.Event()
+    plain_finished = False
+
+    async def prev_plain_coro_fn():
+        nonlocal plain_finished
+        plain_started.set()
+        await plain_release.wait()
+        plain_finished = True
+
+    prev_plain_coro = prev_plain_coro_fn()
+    prev_plain_task = app.spawn_user_task(u2, prev_plain_coro)
+    await asyncio.wait_for(plain_started.wait(), timeout=5.0)
+
+    new_lease = single_flight.try_claim("max", u2)
+    assert new_lease is not None
+    monkeypatch.setattr(
+        max_app_module,
+        "_track_task",
+        lambda tasks, task: (_ for _ in ()).throw(RuntimeError("_track_task failed for ai")),
+    )
+
+    async def failing_ai_coro_fn():
+        return "never runs"
+
+    failing_ai_coro = failing_ai_coro_fn()
+    with pytest.raises(RuntimeError, match="_track_task failed for ai"):
+        app.spawn_ai_user_task(u2, failing_ai_coro, new_lease)
+
+    monkeypatch.setattr(max_app_module, "_track_task", real_track_task)
+
+    assert failing_ai_coro.cr_frame is None
+    assert not single_flight.is_busy("max", u2)
+    assert app.user_tasks.get(u2) is prev_plain_task
+    assert prev_plain_task in app.background_tasks
+    assert not prev_plain_task.done()
+
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert app.user_tasks.get(u2) is prev_plain_task
+    assert prev_plain_task in app.background_tasks
+
+    plain_release.set()
+    await await_max_user_task(app, u2)
+    assert plain_finished is True
+    assert prev_plain_coro.cr_frame is None
+    assert_max_runtime_idle(app, u2, observed_tasks=(prev_plain_task,))
+
+    # --- Part C: normal _spawn_message_topic_task sequential handoff behind active task ---
+    u3 = 70027
+    order: list[str] = []
+    first_started = asyncio.Event()
+    first_release = asyncio.Event()
+
+    async def first_task_fn():
+        order.append("first_start")
+        first_started.set()
+        await first_release.wait()
+        order.append("first_end")
+
+    async def queued_topic_fn():
+        order.append("topic_run")
+
+    lease3 = single_flight.try_claim("max", u3)
+    assert lease3 is not None
+    app.spawn_ai_user_task(u3, first_task_fn(), lease3)
+    first_task = app.user_tasks[u3]
+    await asyncio.wait_for(first_started.wait(), timeout=5.0)
+
+    # Active previous task exists -> _spawn_message_topic_task returns queued task without awaiting it
+    queued_task = await app._spawn_message_topic_task(u3, queued_topic_fn())
+    assert queued_task is not first_task
+    assert app.user_tasks.get(u3) is queued_task
+    assert order == ["first_start"]
+
+    first_release.set()
+    await await_max_user_task(app, u3)
+    assert order == ["first_start", "first_end", "topic_run"]
+    assert_max_runtime_idle(app, u3, observed_tasks=(first_task, queued_task))
+    assert _pending_other_tasks() == []
+
+
+@pytest.mark.asyncio
 async def test_max_stale_lease_never_releases_new_lease_or_pops_new_task():
     """Repeated cleanup / stale generation lease must never affect a newer active turn for the same user."""
     app = MaxBotApplication(client=_RecordingMaxClient())
@@ -535,11 +694,17 @@ async def test_max_next_request_succeeds_after_all_cancellation_modes_and_preser
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_polling", [False, True], ids=["webhook_mode", "polling_mode"])
 async def test_max_on_shutdown_cleanly_cancels_polling_and_all_background_tasks(
-    max_test_db, monkeypatch
+    max_test_db, monkeypatch, use_polling
 ):
-    """Real create_web_app() on_shutdown must cancel & await polling_task and all background tasks
-    (unstarted, lock-waiting, in-flight AI, and plain user task) with zero leaks or warnings.
+    """Real create_web_app() on_shutdown in BOTH webhook and polling modes must:
+
+    - Synchronously cancel polling_task (when polling) and all background tasks BEFORE the
+      first await so unstarted tasks are genuinely cancelled before runner()'s first step
+      (proven via unlocked locks + entered==False + task.cancelled()==True).
+    - Cleanly cancel lock-waiting and active in-flight AI tasks.
+    - Leave zero leaks in user_tasks, background_tasks, single_flight, coroutines, or pending tasks.
     """
     fake_client = _RecordingMaxClient()
     fake_settings = SimpleNamespace(
@@ -549,7 +714,9 @@ async def test_max_on_shutdown_cleanly_cancels_polling_and_all_background_tasks(
         webhook_base_url="",
         webhook_path="/max/webhook",
         webhook_secret="",
-        use_polling=False,
+        use_polling=use_polling,
+        polling_timeout=30,
+        polling_limit=50,
         update_types=("message_created", "message_callback"),
         host="127.0.0.1",
         port=8099,
@@ -583,76 +750,105 @@ async def test_max_on_shutdown_cleanly_cancels_polling_and_all_background_tasks(
     bot_app: MaxBotApplication = web_app["bot_app"]
     assert fake_client.entered is True
 
-    # Attach a running polling task
-    polling_started = asyncio.Event()
+    web_app.freeze()
+    await web_app.startup()
 
-    async def fake_polling():
-        polling_started.set()
-        await asyncio.Event().wait()
+    polling_task = web_app.get("polling_task")
+    if use_polling:
+        assert polling_task is not None
+        await asyncio.wait_for(fake_client.polling_entered.wait(), timeout=5.0)
+    else:
+        assert polling_task is None
 
-    polling_task = asyncio.create_task(fake_polling())
-    web_app["polling_task"] = polling_task
-    await polling_started.wait()
-
-    # 1. In-flight AI task
+    # 1. In-flight AI task (already running inside coro)
     u_inflight = 72001
     lease_inflight = single_flight.try_claim("max", u_inflight)
     assert lease_inflight is not None
     inflight_started = asyncio.Event()
+    inflight_finally_ran = False
 
     async def inflight_ai():
+        nonlocal inflight_finally_ran
         inflight_started.set()
-        await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            inflight_finally_ran = True
 
     coro_inflight = inflight_ai()
     bot_app.spawn_ai_user_task(u_inflight, coro_inflight, lease_inflight)
-    await inflight_started.wait()
+    task_inflight = bot_app.user_tasks[u_inflight]
+    await asyncio.wait_for(inflight_started.wait(), timeout=5.0)
 
-    # 2. Lock-waiting AI task
+    # 2. Lock-waiting AI task (runner entered try: and is suspended on `async with lock:`)
     u_lock = 72002
     lock_u = bot_app._user_locks.setdefault(u_lock, asyncio.Lock())
     await lock_u.acquire()
     lease_lock = single_flight.try_claim("max", u_lock)
     assert lease_lock is not None
+    lock_waiting_entered = False
 
     async def lock_waiting_ai():
+        nonlocal lock_waiting_entered
+        lock_waiting_entered = True
         return "never runs"
 
     coro_lock = lock_waiting_ai()
     bot_app.spawn_ai_user_task(u_lock, coro_lock, lease_lock)
-    await asyncio.sleep(0)  # runner() enters and blocks on lock
+    task_lock = bot_app.user_tasks[u_lock]
+    await asyncio.sleep(0)  # allow runner() to enter try: and block on lock.acquire()
+    assert bool(lock_u._waiters), "runner() must be deterministically suspended waiting on lock"
 
-    # 3. Unstarted AI task (NEVER yielded before shutdown!)
+    # 3. Unstarted AI task (unlocked lock, ZERO yields before shutdown -> proves cancel before step 1!)
     u_unstarted = 72003
     lease_unstarted = single_flight.try_claim("max", u_unstarted)
     assert lease_unstarted is not None
+    unstarted_ai_entered = False
 
     async def unstarted_ai():
+        nonlocal unstarted_ai_entered
+        unstarted_ai_entered = True
         return "never runs"
 
     coro_unstarted = unstarted_ai()
     bot_app.spawn_ai_user_task(u_unstarted, coro_unstarted, lease_unstarted)
+    task_unstarted_ai = bot_app.user_tasks[u_unstarted]
 
-    # 4. Unstarted plain user task (NEVER yielded before shutdown!)
+    # 4. Unstarted plain user task (unlocked lock, ZERO yields before shutdown!)
     u_plain = 72004
+    unstarted_plain_entered = False
 
     async def unstarted_plain():
+        nonlocal unstarted_plain_entered
+        unstarted_plain_entered = True
         return "never runs"
 
     coro_plain = unstarted_plain()
-    bot_app.spawn_user_task(u_plain, coro_plain)
+    task_unstarted_plain = bot_app.spawn_user_task(u_plain, coro_plain)
 
     assert len(bot_app.background_tasks) == 4
     assert set(bot_app.user_tasks.keys()) == {u_inflight, u_lock, u_unstarted, u_plain}
 
     try:
-        # Invoke real aiohttp application shutdown lifecycle (triggers on_shutdown)
-        web_app.freeze()
+        # Immediately invoke real aiohttp shutdown lifecycle (zero yields after spawning 3 & 4)
         await web_app.shutdown()
     finally:
         lock_u.release()
 
-    assert polling_task.done()
+    if use_polling:
+        assert polling_task is not None and polling_task.done() and polling_task.cancelled()
+
+    # Mathematical proof: with unlocked locks, entered==False + cancelled()==True proves
+    # on_shutdown cancelled both unstarted tasks BEFORE runner()'s first step in BOTH modes.
+    assert unstarted_ai_entered is False
+    assert task_unstarted_ai.cancelled() is True
+    assert unstarted_plain_entered is False
+    assert task_unstarted_plain.cancelled() is True
+    assert lock_waiting_entered is False
+    assert task_lock.cancelled() is True
+    assert inflight_finally_ran is True
+    assert task_inflight.cancelled() is True
+
     assert fake_client.exited is True
     assert bot_app.user_tasks == {}
     assert bot_app.background_tasks == set()

@@ -258,12 +258,13 @@ class MaxBotApplication:
                 self.user_tasks.pop(user_id, None)
 
         runner_coro = runner()
+        previous_task = self.user_tasks.get(user_id)
         task: asyncio.Task[None] | None = None
         try:
             task = asyncio.create_task(runner_coro)
             task.add_done_callback(_on_done)
-            self.user_tasks[user_id] = task
             _track_task(self.background_tasks, task)
+            self.user_tasks[user_id] = task
         except BaseException:
             if task is None:
                 _close_unawaited_coroutine(runner_coro)
@@ -271,7 +272,10 @@ class MaxBotApplication:
             else:
                 task.cancel()
                 if self.user_tasks.get(user_id) is task:
-                    self.user_tasks.pop(user_id, None)
+                    if previous_task is not None and not previous_task.done():
+                        self.user_tasks[user_id] = previous_task
+                    else:
+                        self.user_tasks.pop(user_id, None)
                 self.background_tasks.discard(task)
                 _close_unawaited_coroutine(coro)
             raise
@@ -302,12 +306,13 @@ class MaxBotApplication:
                 self.user_tasks.pop(user_id, None)
 
         runner_coro = runner()
+        previous_task = self.user_tasks.get(user_id)
         task: asyncio.Task[None] | None = None
         try:
             task = asyncio.create_task(runner_coro)
             task.add_done_callback(_on_done)
-            self.user_tasks[user_id] = task
             _track_task(self.background_tasks, task)
+            self.user_tasks[user_id] = task
         except BaseException:
             if task is None:
                 _close_unawaited_coroutine(runner_coro)
@@ -316,7 +321,10 @@ class MaxBotApplication:
             else:
                 task.cancel()
                 if self.user_tasks.get(user_id) is task:
-                    self.user_tasks.pop(user_id, None)
+                    if previous_task is not None and not previous_task.done():
+                        self.user_tasks[user_id] = previous_task
+                    else:
+                        self.user_tasks.pop(user_id, None)
                 self.background_tasks.discard(task)
                 _close_unawaited_coroutine(coro)
                 single_flight.release(lease)
@@ -4097,16 +4105,23 @@ async def create_web_app() -> web.Application:
             max_log.info("MAX webhook app started path=%s", settings.webhook_path)
 
     async def on_shutdown(app: web.Application) -> None:
-        task = app.get("polling_task")
-        if task:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        polling_task = app.get("polling_task")
         background_tasks: set[asyncio.Task[None]] = app.get("background_tasks", set())
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        if polling_task:
+            tasks_to_cancel.append(polling_task)
         if background_tasks:
-            tasks_to_cancel = list(background_tasks)
-            for bg_task in tasks_to_cancel:
-                bg_task.cancel()
+            tasks_to_cancel.extend(list(background_tasks))
+        for pending_task in tasks_to_cancel:
+            pending_task.cancel()
+        if tasks_to_cancel:
             await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        # Cancel any follow-up background tasks spawned during polling_task unwind before closing client.
+        if background_tasks:
+            remaining_tasks = list(background_tasks)
+            for bg_task in remaining_tasks:
+                bg_task.cancel()
+            await asyncio.gather(*remaining_tasks, return_exceptions=True)
         await client.__aexit__(None, None, None)
         max_log.info("MAX application shutdown completed")
 
