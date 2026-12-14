@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Canonical safety helpers for deploy_prod.sh.
 
-Provides:
-- Non-blocking server-side deploy locking (fcntl.flock with O_CLOEXEC)
-- Release archive integrity verification and safe atomic file extraction
-- Target/ecosystem/registry parity validation and partial PROD_PM2_NAMES disclosure
+Single source of truth for:
+- Canonical server-side lock, transaction state, and staging path derivation
+  from os.path.realpath(REMOTE_DIR)
+- Bootstrap archive validation, candidate extraction, and lock-inheriting exec
+- Deploy transaction state tracking (fail-closed detection of interrupted mutations)
+- Release archive integrity verification (SHA-256, bytes, git PAX commit, tar safety)
+- Candidate PM2 ecosystem config validation (script, args, cwd, interpreter,
+  BOT_INSTANCE_ID, ports, and redacted secret/database fingerprint parity)
+- Partial PROD_PM2_NAMES fail-closed shared-directory policy
 - Read-only cutover preflight validation before mutating REMOTE_DIR
-- Fail-closed TCP listener & process ownership verification (zero blind kill -9)
+- Fail-closed TCP listener & OS process ownership verification (zero blind kill -9)
+- Lock-guarded PM2 execution preventing FD inheritance to persistent PM2 daemons
 """
 
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -25,27 +30,13 @@ import pwd
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any, Callable, Iterator
-
-
-_SCRIPTS_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _SCRIPTS_DIR.parent
-if str(_SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_DIR))
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-try:
-    from scripts import cutover_bot_instance as cutover
-    from scripts import verify_bot_instances as verifier
-except ModuleNotFoundError:
-    import cutover_bot_instance as cutover  # type: ignore[no-redef]
-    import verify_bot_instances as verifier  # type: ignore[no-redef]
+from typing import Any, Callable
 
 
 VALID_REVISION_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -53,6 +44,17 @@ VALID_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 VALID_PM2_CONFIG_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 SS_PID_RE = re.compile(r"pid=(\d+)")
 ROUTING_ENV_KEYS = frozenset({"BOT_INSTANCE_ID", "APP_PORT", "MAX_APP_PORT"})
+
+DEPLOY_PHASES = frozenset(
+    {
+        "applying_archive",
+        "archive_applied",
+        "reloading_pm2",
+        "cutting_over",
+        "verifying_runtime",
+        "completed",
+    }
+)
 
 BASE_REQUIRED_ARCHIVE_FILES = (
     "main.py",
@@ -65,34 +67,61 @@ BASE_REQUIRED_ARCHIVE_FILES = (
 )
 
 _ECOSYSTEM_LOADER_JS = r"""
+const crypto = require("crypto");
 const path = require("path");
+const { URL } = require("url");
+
+function fp(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex").slice(0, 12);
+}
+
+function dbName(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  try {
+    const parsed = new URL(value);
+    const seg = parsed.pathname ? parsed.pathname.split("/").filter(Boolean).pop() : null;
+    return seg || null;
+  } catch (_err) {
+    const idx = value.lastIndexOf("/");
+    return idx >= 0 && idx + 1 < value.length ? value.slice(idx + 1) : null;
+  }
+}
+
 const configPath = path.resolve(process.argv[1]);
 const cfg = require(configPath);
 if (!cfg || !Array.isArray(cfg.apps)) {
   process.stderr.write("ecosystem config missing apps array\n");
   process.exit(2);
 }
-const apps = cfg.apps.map((app) => ({
-  name: app && app.name ? String(app.name) : "",
-  script: app && app.script ? String(app.script) : "",
-  args: app && app.args
-    ? (Array.isArray(app.args) ? app.args.map(String).join(" ") : String(app.args))
-    : "",
-  cwd: app && app.cwd ? String(app.cwd) : "",
-  interpreter: app && app.interpreter ? String(app.interpreter) : "",
-  app_port:
-    app && app.env && app.env.APP_PORT !== undefined && app.env.APP_PORT !== null
-      ? String(app.env.APP_PORT)
-      : null,
-  max_app_port:
-    app && app.env && app.env.MAX_APP_PORT !== undefined && app.env.MAX_APP_PORT !== null
-      ? String(app.env.MAX_APP_PORT)
-      : null,
-  bot_instance_id:
-    app && app.env && app.env.BOT_INSTANCE_ID !== undefined && app.env.BOT_INSTANCE_ID !== null
-      ? String(app.env.BOT_INSTANCE_ID)
-      : null,
-}));
+
+const apps = cfg.apps.map((app) => {
+  const env = app && typeof app.env === "object" && app.env !== null ? app.env : {};
+  const argsList = app && app.args
+    ? (Array.isArray(app.args) ? app.args.map(String) : String(app.args).trim().split(/\s+/).filter(Boolean))
+    : [];
+  return {
+    name: app && app.name ? String(app.name) : "",
+    script: app && app.script ? String(app.script) : "",
+    args: argsList.join(" "),
+    args_list: argsList,
+    cwd: app && app.cwd ? String(app.cwd) : "",
+    interpreter: app && app.interpreter ? String(app.interpreter) : "",
+    error_file: app && app.error_file ? String(app.error_file) : "",
+    out_file: app && app.out_file ? String(app.out_file) : "",
+    app_port: env.APP_PORT !== undefined && env.APP_PORT !== null ? String(env.APP_PORT) : null,
+    max_app_port: env.MAX_APP_PORT !== undefined && env.MAX_APP_PORT !== null ? String(env.MAX_APP_PORT) : null,
+    bot_instance_id:
+      env.BOT_INSTANCE_ID !== undefined && env.BOT_INSTANCE_ID !== null
+        ? String(env.BOT_INSTANCE_ID)
+        : null,
+    bot_token_fp: fp(env.BOT_TOKEN),
+    max_bot_token_fp: fp(env.MAX_BOT_TOKEN),
+    companion_token_fp: fp(env.COMPANION_TELEGRAM_BOT_TOKEN),
+    database_url_fp: fp(env.DATABASE_URL),
+    database_name: dbName(env.DATABASE_URL),
+  };
+});
 process.stdout.write(JSON.stringify(apps));
 """.strip()
 
@@ -101,8 +130,17 @@ class DeploySafetyError(RuntimeError):
     """Fail-closed deployment safety error."""
 
 
-class DeployLockBusyError(DeploySafetyError):
-    """Raised when the server-side deploy lock is already held."""
+class IncompleteDeployError(DeploySafetyError):
+    """Raised when a prior deploy was interrupted during/after mutation."""
+
+
+@dataclass(frozen=True)
+class CanonicalLockPaths:
+    canonical_remote_dir: Path
+    target_key: str
+    lock_path: Path
+    state_path: Path
+    stage_prefix: str
 
 
 @dataclass(frozen=True)
@@ -137,6 +175,183 @@ class ProcessInfo:
     cmdline: str
     cwd: str | None
     environ_routing: dict[str, str]
+    environ_available: bool = False
+
+
+def _load_verifier():
+    scripts_dir = Path(__file__).resolve().parent
+    repo_root = scripts_dir.parent
+    for entry in (str(scripts_dir), str(repo_root)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+    try:
+        from scripts import verify_bot_instances as verifier_mod
+    except ModuleNotFoundError:
+        import verify_bot_instances as verifier_mod  # type: ignore[no-redef]
+    return verifier_mod
+
+
+def _load_cutover():
+    scripts_dir = Path(__file__).resolve().parent
+    repo_root = scripts_dir.parent
+    for entry in (str(scripts_dir), str(repo_root)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+    try:
+        from scripts import cutover_bot_instance as cutover_mod
+    except ModuleNotFoundError:
+        import cutover_bot_instance as cutover_mod  # type: ignore[no-redef]
+    return cutover_mod
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def canonical_lock_paths(remote_dir: str | Path) -> CanonicalLockPaths:
+    """Derive canonical lock, state, and staging paths strictly from realpath(remote_dir).
+
+    Cannot be overridden by operator env vars and resolves symlink/path aliases
+    to the exact same lock and state files for both normal and rename modes.
+    """
+    resolved = Path(os.path.realpath(str(remote_dir)))
+    if not resolved.is_dir():
+        raise DeploySafetyError(f"remote_dir_missing:{remote_dir}")
+    if resolved == resolved.parent:
+        raise DeploySafetyError("remote_dir_cannot_be_filesystem_root")
+    lock_dir = resolved.parent
+    if not lock_dir.is_dir():
+        raise DeploySafetyError(f"lock_parent_dir_missing:{lock_dir}")
+    target_key = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+    return CanonicalLockPaths(
+        canonical_remote_dir=resolved,
+        target_key=target_key,
+        lock_path=lock_dir / f".deploy_prod.{target_key}.lock",
+        state_path=lock_dir / f".deploy_prod.{target_key}.state.json",
+        stage_prefix=f".deploy_prod_stage_{target_key}_",
+    )
+
+
+def verify_inherited_lock_fd(remote_dir: str | Path, lock_fd: int) -> CanonicalLockPaths:
+    """Verify that lock_fd refers to the exact canonical lock inode for remote_dir."""
+    paths = canonical_lock_paths(remote_dir)
+    try:
+        fd_stat = os.fstat(lock_fd)
+        path_stat = os.stat(paths.lock_path)
+    except OSError as exc:
+        raise DeploySafetyError(f"lock_fd_invalid:{lock_fd}:{type(exc).__name__}") from exc
+    if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+        raise DeploySafetyError(f"lock_fd_inode_mismatch:{paths.lock_path}")
+    return paths
+
+
+def _check_optional_env_lock_fd(remote_dir: str | Path) -> CanonicalLockPaths:
+    paths = canonical_lock_paths(remote_dir)
+    raw_fd = os.environ.get("DEPLOY_LOCK_FD", "").strip()
+    if raw_fd:
+        if not raw_fd.isdigit():
+            raise DeploySafetyError(f"invalid_deploy_lock_fd:{raw_fd!r}")
+        verify_inherited_lock_fd(remote_dir, int(raw_fd))
+    return paths
+
+
+def read_deploy_state(state_path: Path) -> dict[str, Any] | None:
+    if not state_path.exists():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise IncompleteDeployError(
+            f"corrupted_deploy_state:{state_path}:{type(exc).__name__}"
+        ) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("state"), str):
+        raise IncompleteDeployError(f"corrupted_deploy_state:{state_path}:invalid_schema")
+    return data
+
+
+def ensure_deploy_state_clean(remote_dir: str | Path) -> CanonicalLockPaths:
+    """Fail-closed if the previous deploy was interrupted during/after mutation."""
+    paths = canonical_lock_paths(remote_dir)
+    state = read_deploy_state(paths.state_path)
+    if state is None:
+        return paths
+    phase = state.get("state")
+    if phase != "completed":
+        summary = json.dumps(
+            {
+                "state": phase,
+                "mode": state.get("mode"),
+                "target_revision": state.get("target_revision"),
+                "previous_revision": state.get("previous_revision"),
+                "pm2_names": state.get("pm2_names"),
+                "started_at": state.get("started_at"),
+                "updated_at": state.get("updated_at"),
+                "state_path": str(paths.state_path),
+            },
+            ensure_ascii=True,
+            sort_keys=True,
+        )
+        raise IncompleteDeployError(
+            f"incomplete_deploy=detected detail={summary} "
+            "Previous deploy was interrupted or failed after starting production mutations; "
+            "refusing blind re-run until operator inspects production state."
+        )
+    return paths
+
+
+def write_deploy_state(
+    remote_dir: str | Path,
+    *,
+    phase: str,
+    mode: str,
+    target_revision: str,
+    target_full_sha: str,
+    pm2_names: str,
+    previous_revision: str | None = None,
+) -> dict[str, Any]:
+    if phase not in DEPLOY_PHASES:
+        raise DeploySafetyError(f"invalid_deploy_phase:{phase!r}")
+    paths = _check_optional_env_lock_fd(remote_dir)
+    existing = read_deploy_state(paths.state_path) if paths.state_path.exists() else None
+
+    if previous_revision is None:
+        if existing and existing.get("state") != "completed" and existing.get("previous_revision") is not None:
+            previous_revision = existing.get("previous_revision")
+        else:
+            rev_file = paths.canonical_remote_dir / "REVISION"
+            try:
+                previous_revision = rev_file.read_text(encoding="utf-8").strip() or None
+            except OSError:
+                previous_revision = None
+
+    now = _utc_now_iso()
+    started_at = (
+        existing.get("started_at")
+        if existing and existing.get("state") != "completed" and existing.get("started_at")
+        else now
+    )
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "state": phase,
+        "mode": mode,
+        "target_revision": target_revision,
+        "target_full_sha": target_full_sha,
+        "previous_revision": previous_revision,
+        "pm2_names": pm2_names,
+        "remote_dir": str(paths.canonical_remote_dir),
+        "started_at": started_at,
+        "updated_at": now,
+        "pid": os.getpid(),
+    }
+    if phase == "completed":
+        payload["completed_at"] = now
+
+    _atomic_write_bytes(
+        paths.state_path,
+        (json.dumps(payload, ensure_ascii=True, sort_keys=True, indent=2) + "\n").encode("utf-8"),
+        mode=0o600,
+    )
+    return payload
 
 
 def validate_relative_pm2_config(pm2_config: str) -> str:
@@ -303,24 +518,20 @@ def _atomic_write_bytes(dest: Path, content: bytes, mode: int | None = None) -> 
         raise
 
 
-def apply_verified_archive(
+def extract_verified_archive(
     archive_path: str | Path,
-    target_dir: str | Path,
+    dest_dir: str | Path,
     *,
-    revision: str,
     expected_sha256: str,
     expected_bytes: int,
     expected_file_count: int | None = None,
     expected_full_sha: str | None = None,
     pm2_config: str = "ecosystem.config.js",
+    atomic_files: bool = True,
 ) -> dict[str, Any]:
-    if not VALID_REVISION_RE.fullmatch(revision):
-        raise DeploySafetyError(f"invalid_revision:{revision!r}")
-    if expected_full_sha is not None:
-        if not VALID_FULL_SHA_RE.fullmatch(expected_full_sha) or not expected_full_sha.startswith(revision):
-            raise DeploySafetyError(f"revision_sha_mismatch:revision={revision}:full_sha={expected_full_sha!r}")
+    """Single canonical tar verification and extraction implementation."""
     archive_file = Path(archive_path)
-    target_root = Path(target_dir)
+    target_root = Path(dest_dir)
     if not archive_file.is_file():
         raise DeploySafetyError(f"archive_not_found:{archive_file}")
     if not target_root.is_dir():
@@ -360,10 +571,15 @@ def apply_verified_archive(
                     extracted = archive.extractfile(member)
                     if extracted is None:
                         raise DeploySafetyError(f"unreadable_tar_member:{rel_path}")
+                    file_mode = (member.mode & 0o777) or 0o644
                     with extracted:
                         data = extracted.read()
-                    file_mode = (member.mode & 0o777) or 0o644
-                    _atomic_write_bytes(dest, data, mode=file_mode)
+                    if atomic_files:
+                        _atomic_write_bytes(dest, data, mode=file_mode)
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(data)
+                        os.chmod(dest, file_mode)
                 elif member.issym():
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     tmp_link = dest.parent / f".{dest.name}.symlink-{os.getpid()}"
@@ -382,79 +598,251 @@ def apply_verified_archive(
     except DeploySafetyError:
         raise
     except (tarfile.TarError, EOFError, OSError) as exc:
-        raise DeploySafetyError(f"archive_apply_failed:{type(exc).__name__}") from exc
+        raise DeploySafetyError(f"archive_extract_failed:{type(exc).__name__}") from exc
 
-    revision_file = target_root / "REVISION"
+    return {
+        "file_count": file_count,
+        "sha256": actual_sha256,
+        "bytes": actual_bytes,
+    }
+
+
+def apply_verified_archive(
+    archive_path: str | Path,
+    target_dir: str | Path,
+    *,
+    revision: str,
+    expected_sha256: str,
+    expected_bytes: int,
+    expected_file_count: int | None = None,
+    expected_full_sha: str | None = None,
+    pm2_config: str = "ecosystem.config.js",
+    mode: str = "normal",
+    pm2_names: str = "",
+) -> dict[str, Any]:
+    if not VALID_REVISION_RE.fullmatch(revision):
+        raise DeploySafetyError(f"invalid_revision:{revision!r}")
+    if expected_full_sha is not None:
+        if not VALID_FULL_SHA_RE.fullmatch(expected_full_sha) or not expected_full_sha.startswith(revision):
+            raise DeploySafetyError(
+                f"revision_sha_mismatch:revision={revision}:full_sha={expected_full_sha!r}"
+            )
+
+    paths = _check_optional_env_lock_fd(target_dir)
+    ensure_deploy_state_clean(paths.canonical_remote_dir)
+
+    # Record mutating transaction BEFORE writing the first byte to REMOTE_DIR.
+    write_deploy_state(
+        paths.canonical_remote_dir,
+        phase="applying_archive",
+        mode=mode,
+        target_revision=revision,
+        target_full_sha=expected_full_sha or revision,
+        pm2_names=pm2_names,
+    )
+
+    extracted = extract_verified_archive(
+        archive_path,
+        paths.canonical_remote_dir,
+        expected_sha256=expected_sha256,
+        expected_bytes=expected_bytes,
+        expected_file_count=expected_file_count,
+        expected_full_sha=expected_full_sha,
+        pm2_config=pm2_config,
+        atomic_files=True,
+    )
+
+    revision_file = paths.canonical_remote_dir / "REVISION"
     _atomic_write_bytes(revision_file, f"{revision}\n".encode("utf-8"), mode=0o644)
     actual_revision = revision_file.read_text(encoding="utf-8").strip()
     if actual_revision != revision:
         raise DeploySafetyError("revision_write_verification_failed")
 
+    write_deploy_state(
+        paths.canonical_remote_dir,
+        phase="archive_applied",
+        mode=mode,
+        target_revision=revision,
+        target_full_sha=expected_full_sha or revision,
+        pm2_names=pm2_names,
+    )
+
     return {
-        "applied_files": file_count,
+        "applied_files": extracted["file_count"],
         "revision": revision,
-        "sha256": actual_sha256,
+        "sha256": extracted["sha256"],
     }
 
 
-@contextmanager
-def acquire_deploy_lock(
-    lock_path: str | Path,
+def _linux_pdeathsig_preexec() -> Callable[[], None] | None:
+    if sys.platform != "linux":
+        return None
+    import ctypes
+
+    parent_pid = os.getpid()
+    PR_SET_PDEATHSIG = 1
+
+    def _preexec() -> None:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"prctl(PR_SET_PDEATHSIG) failed: errno={err}")
+        if os.getppid() != parent_pid:
+            os._exit(137)
+
+    return _preexec
+
+
+def run_pm2_guarded(
+    command: list[str],
     *,
-    metadata: dict[str, Any] | None = None,
-) -> Iterator[int]:
-    """Acquire a non-blocking exclusive kernel flock with O_CLOEXEC.
+    remote_dir: str | Path,
+    phase: str | None = None,
+    mode: str = "normal",
+    revision: str = "",
+    full_sha: str = "",
+    pm2_names: str = "",
+) -> int:
+    """Execute a pm2 CLI command while THIS process holds the inherited deploy flock.
 
-    Never unlinks lock_path so all concurrent processes synchronize on the exact
-    same inode; kernel automatically releases the lock on crash or SSH drop.
+    - The pm2 child runs with close_fds=True so persistent PM2 daemons/bots NEVER
+      inherit DEPLOY_LOCK_FD.
+    - On Linux, PR_SET_PDEATHSIG(SIGKILL) kills the short-lived pm2 CLI immediately
+      if this lock-holding parent dies with SIGKILL.
+    - If bash dies with SIGKILL while pm2 is running, THIS process still holds
+      DEPLOY_LOCK_FD until pm2 completes, preventing any concurrent deploy.
     """
-    path = Path(lock_path)
-    if not path.parent.is_dir():
-        raise DeploySafetyError(f"lock_parent_dir_missing:{path.parent}")
+    if not command or command[0] != "pm2":
+        raise DeploySafetyError(f"run_pm2_requires_pm2_command:{command!r}")
 
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(str(path), flags, 0o600)
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError as exc:
-            holder = ""
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                holder = os.read(fd, 4096).decode("utf-8", errors="replace").strip()
-            except OSError:
-                pass
-            raise DeployLockBusyError(
-                f"deploy_lock_busy:{path}:holder={holder or 'unknown'}"
-            ) from exc
-
-        payload = dict(metadata or {})
-        payload.setdefault("pid", os.getpid())
-        payload.setdefault(
-            "started_at",
-            datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    paths = _check_optional_env_lock_fd(remote_dir)
+    if phase:
+        write_deploy_state(
+            paths.canonical_remote_dir,
+            phase=phase,
+            mode=mode,
+            target_revision=revision,
+            target_full_sha=full_sha or revision,
+            pm2_names=pm2_names,
         )
-        encoded = (json.dumps(payload, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8")
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, encoded)
+
+    proc = subprocess.Popen(
+        command,
+        cwd=str(paths.canonical_remote_dir),
+        stdin=subprocess.DEVNULL,
+        close_fds=True,
+        preexec_fn=_linux_pdeathsig_preexec(),
+    )
+    return int(proc.wait())
+
+
+def bootstrap_exec(payload_b64: str, stage_dir: str, lock_fd: int) -> int:
+    """Validate state + release archive under inherited lock_fd and exec bash in-place.
+
+    Replaces the current process with bash (same PID, same inherited lock_fd),
+    eliminating any separate wrapper/worker process split.
+    """
+    import base64
+
+    stage_path = Path(stage_dir)
+    try:
+        payload = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
+        remote_dir = str(payload["remote_dir"])
+        mode = str(payload["mode"])
+        revision = str(payload["revision"])
+        full_sha = str(payload["full_sha"])
+        pm2_names = str(payload["pm2_names"])
+        pm2_config = validate_relative_pm2_config(str(payload["pm2_config"]))
+        expected_sha256 = str(payload["archive_sha256"])
+        expected_bytes = int(payload["archive_bytes"])
+        expected_file_count = int(payload["archive_file_count"])
+        deploy_script = str(payload["deploy_script"])
+
+        if not VALID_REVISION_RE.fullmatch(revision) or not VALID_FULL_SHA_RE.fullmatch(full_sha):
+            raise DeploySafetyError("invalid_revision_metadata")
+        if not full_sha.startswith(revision):
+            raise DeploySafetyError("revision_sha_mismatch")
+
+        paths = verify_inherited_lock_fd(remote_dir, lock_fd)
+        # Fail-closed BEFORE touching staging cleanup or extracting candidate if a prior
+        # deploy was interrupted during/after mutation (preserves forensics too).
+        ensure_deploy_state_clean(paths.canonical_remote_dir)
+
+        # Exclusive lock is held & prior state is clean: safe to purge stale stage dirs
+        # from any previously SIGKILL'd preflight run (except our own active stage_dir).
+        resolved_stage = stage_path.resolve()
+        for stale in paths.lock_path.parent.glob(f"{paths.stage_prefix}*"):
+            if stale.is_dir() and not stale.is_symlink():
+                try:
+                    if stale.resolve() == resolved_stage:
+                        continue
+                except OSError:
+                    continue
+                shutil.rmtree(stale, ignore_errors=True)
+
+        archive_path = stage_path / "release.tar.gz"
+        candidate_dir = stage_path / "candidate"
+        candidate_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        extracted = extract_verified_archive(
+            archive_path,
+            candidate_dir,
+            expected_sha256=expected_sha256,
+            expected_bytes=expected_bytes,
+            expected_file_count=expected_file_count,
+            expected_full_sha=full_sha,
+            pm2_config=pm2_config,
+            atomic_files=False,
+        )
+        (candidate_dir / "REVISION").write_text(f"{revision}\n", encoding="utf-8")
+
+        sys.stdout.write(
+            f"candidate_stage=ok revision={revision} files={extracted['file_count']} "
+            f"sha256={extracted['sha256'][:12]}\n"
+        )
+        sys.stdout.flush()
+
+        # Ensure stdin is /dev/null, signals are not inherited as SIG_IGN from
+        # non-interactive wrappers, and lock_fd stays inheritable across execvp.
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
         try:
-            os.fsync(fd)
-        except OSError:
-            pass
-        yield fd
-    finally:
-        if locked:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+            os.dup2(devnull_fd, 0)
+        finally:
+            os.close(devnull_fd)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.set_inheritable(lock_fd, True)
+
+        child_env = os.environ.copy()
+        child_env.update(
+            {
+                "DEPLOY_STAGE_DIR": str(stage_path),
+                "DEPLOY_CANDIDATE_DIR": str(candidate_dir),
+                "DEPLOY_ARCHIVE_PATH": str(archive_path),
+                "DEPLOY_ARCHIVE_SHA256": extracted["sha256"],
+                "DEPLOY_ARCHIVE_BYTES": str(extracted["bytes"]),
+                "DEPLOY_ARCHIVE_FILE_COUNT": str(extracted["file_count"]),
+                "DEPLOY_LOCK_PATH": str(paths.lock_path),
+                "DEPLOY_STATE_PATH": str(paths.state_path),
+                "DEPLOY_LOCK_FD": str(lock_fd),
+                "DEPLOY_CANONICAL_REMOTE_DIR": str(paths.canonical_remote_dir),
+                "DEPLOY_MODE_ACTUAL": mode,
+                "DEPLOY_REVISION": revision,
+                "DEPLOY_FULL_SHA": full_sha,
+                "DEPLOY_PM2_NAMES_ACTUAL": pm2_names,
+            }
+        )
+        os.chdir(str(stage_path))
+        os.execvpe("bash", ["bash", "-euo", "pipefail", "-c", deploy_script], child_env)
+    except IncompleteDeployError as exc:
+        shutil.rmtree(stage_path, ignore_errors=True)
+        sys.stderr.write(f"deploy_preflight=failed reason={exc}\n")
+        return 76
+    except (DeploySafetyError, ValueError, KeyError, tarfile.TarError, EOFError, OSError) as exc:
+        shutil.rmtree(stage_path, ignore_errors=True)
+        sys.stderr.write(f"artifact_integrity=failed reason={exc}\n")
+        return 1
+    return 1
 
 
 def load_ecosystem_apps(
@@ -504,11 +892,211 @@ def _parse_valid_port(raw_value: Any, *, context: str) -> int:
     return port
 
 
+def _paths_equal_normalized(actual: str, expected: Path, *, resolve_leaf: bool = True) -> bool:
+    if not actual:
+        return False
+    try:
+        if resolve_leaf:
+            return os.path.normpath(os.path.realpath(actual)) == os.path.normpath(
+                os.path.realpath(str(expected))
+            )
+        actual_p = Path(actual)
+        return (
+            os.path.normpath(os.path.realpath(str(actual_p.parent)))
+            == os.path.normpath(os.path.realpath(str(expected.parent)))
+            and actual_p.name == expected.name
+        )
+    except OSError:
+        return os.path.normpath(actual) == os.path.normpath(str(expected))
+
+
+def validate_candidate_ecosystem_config(
+    registry: dict[str, Any],
+    ecosystem_apps: list[dict[str, Any]],
+    target_names: list[str],
+    *,
+    remote_dir: str | Path | None = None,
+    remote_py: str | None = None,
+    candidate_dir: str | Path | None = None,
+    runtime_environment: dict[str, str] | None = None,
+    verify_all_managed_structure: bool = True,
+) -> list[str]:
+    """Validate candidate PM2 launch configuration BEFORE mutating REMOTE_DIR.
+
+    Validates script, args, cwd, interpreter, BOT_INSTANCE_ID, log paths, ports,
+    and (when runtime_environment is supplied) SHA-256 fingerprints of token,
+    companion token, and database mappings without exposing any secret values.
+    """
+    verifier = _load_verifier()
+    errors: list[str] = []
+
+    apps_by_name: dict[str, dict[str, Any]] = {}
+    for app in ecosystem_apps:
+        if not isinstance(app, dict):
+            errors.append("ecosystem_app_not_object")
+            continue
+        app_name = str(app.get("name") or "").strip()
+        if not app_name:
+            errors.append("ecosystem_app_missing_name")
+            continue
+        if app_name in apps_by_name:
+            errors.append(f"duplicate_ecosystem_app:{app_name}")
+            continue
+        apps_by_name[app_name] = app
+
+    structural_entries: list[dict[str, Any]] = []
+    if verify_all_managed_structure:
+        structural_entries = list(verifier.managed_instances(registry))
+    selected_entries, sel_errors = verifier.selected_instances(registry, target_names)
+    errors.extend(sel_errors)
+    seen_names = {entry["pm2_name"] for entry in structural_entries}
+    for entry in selected_entries:
+        if entry["pm2_name"] not in seen_names:
+            structural_entries.append(entry)
+            seen_names.add(entry["pm2_name"])
+
+    expected_remote = Path(remote_dir) if remote_dir else None
+    expected_py = Path(remote_py) if remote_py else None
+    candidate_root = Path(candidate_dir) if candidate_dir else None
+
+    for entry in structural_entries:
+        pm2_name = entry["pm2_name"]
+        app = apps_by_name.get(pm2_name)
+        if app is None:
+            errors.append(f"candidate_missing_ecosystem_app:{pm2_name}")
+            continue
+
+        expected_instance_id = entry.get("bot_instance_id") or pm2_name
+        actual_instance_id = str(app.get("bot_instance_id") or "").strip()
+        if not actual_instance_id:
+            errors.append(f"candidate_missing_bot_instance_id:{pm2_name}")
+        elif actual_instance_id != expected_instance_id:
+            errors.append(
+                f"candidate_bot_instance_id_mismatch:{pm2_name}:"
+                f"expected={expected_instance_id}:actual={actual_instance_id}"
+            )
+
+        if not str(app.get("error_file") or "").strip():
+            errors.append(f"candidate_missing_error_file:{pm2_name}")
+        if not str(app.get("out_file") or "").strip():
+            errors.append(f"candidate_missing_out_file:{pm2_name}")
+
+        script = str(app.get("script") or "").strip()
+        interpreter = str(app.get("interpreter") or "").strip()
+        cwd = str(app.get("cwd") or "").strip()
+        args_list = [str(item) for item in (app.get("args_list") or [])]
+
+        if entry["platform"] == "telegram":
+            if not script or Path(script).name != "main.py":
+                errors.append(f"candidate_invalid_telegram_script:{pm2_name}")
+            elif expected_remote is not None and not _paths_equal_normalized(
+                script, expected_remote / "main.py"
+            ):
+                errors.append(f"candidate_telegram_script_path_mismatch:{pm2_name}")
+            if candidate_root is not None and not (candidate_root / "main.py").is_file():
+                errors.append(f"candidate_missing_entrypoint_file:{pm2_name}:main.py")
+            if not interpreter or interpreter == "none":
+                errors.append(f"candidate_invalid_telegram_interpreter:{pm2_name}")
+            elif expected_py is not None and not _paths_equal_normalized(
+                interpreter, expected_py, resolve_leaf=False
+            ):
+                errors.append(f"candidate_interpreter_mismatch:{pm2_name}")
+            if cwd and expected_remote is not None and not _paths_equal_normalized(cwd, expected_remote):
+                errors.append(f"candidate_cwd_mismatch:{pm2_name}")
+        elif entry["platform"] == "max":
+            if interpreter != "none":
+                errors.append(f"candidate_invalid_max_interpreter:{pm2_name}")
+            if not script:
+                errors.append(f"candidate_missing_max_script:{pm2_name}")
+            elif expected_py is not None and not _paths_equal_normalized(
+                script, expected_py, resolve_leaf=False
+            ):
+                errors.append(f"candidate_max_python_script_mismatch:{pm2_name}")
+            has_module_args = any(
+                args_list[idx] == "-m"
+                and idx + 1 < len(args_list)
+                and args_list[idx + 1] == "max_messenger_bot.app"
+                for idx in range(len(args_list))
+            )
+            if not has_module_args:
+                errors.append(f"candidate_invalid_max_args:{pm2_name}")
+            if candidate_root is not None and not (candidate_root / "max_messenger_bot" / "app.py").is_file():
+                errors.append(f"candidate_missing_entrypoint_file:{pm2_name}:max_messenger_bot/app.py")
+            if not cwd:
+                errors.append(f"candidate_missing_max_cwd:{pm2_name}")
+            elif expected_remote is not None and not _paths_equal_normalized(cwd, expected_remote):
+                errors.append(f"candidate_max_cwd_mismatch:{pm2_name}")
+
+        if expected_py is not None and not (expected_py.is_file() and os.access(expected_py, os.X_OK)):
+            if "candidate_remote_python_unexecutable" not in errors:
+                errors.append("candidate_remote_python_unexecutable")
+
+    if runtime_environment is not None:
+        token_groups: dict[tuple[str, str], set[str]] = {}
+        for entry in selected_entries:
+            pm2_name = entry["pm2_name"]
+            app = apps_by_name.get(pm2_name)
+            if app is None:
+                continue
+
+            expected_token = runtime_environment.get(entry["token_env"])
+            expected_token_fp = verifier.fingerprint_token(expected_token)
+            actual_token_fp = (
+                app.get("max_bot_token_fp")
+                if entry["runtime_token_env"] == "MAX_BOT_TOKEN"
+                else app.get("bot_token_fp")
+            )
+            if not expected_token_fp:
+                errors.append(f"candidate_missing_runtime_secret:{entry['token_env']}")
+            elif not actual_token_fp:
+                errors.append(f"candidate_ecosystem_missing_token:{pm2_name}")
+            elif actual_token_fp != expected_token_fp:
+                errors.append(f"candidate_token_mapping_mismatch:{pm2_name}")
+            else:
+                token_groups.setdefault((entry["platform"], actual_token_fp), set()).add(pm2_name)
+
+            expected_db = runtime_environment.get(entry["database_env"])
+            expected_db_fp = verifier.fingerprint_token(expected_db)
+            actual_db_fp = app.get("database_url_fp")
+            actual_db_name = app.get("database_name")
+            if not expected_db_fp:
+                errors.append(f"candidate_missing_runtime_secret:{entry['database_env']}")
+            elif not actual_db_fp:
+                errors.append(f"candidate_ecosystem_missing_database:{pm2_name}")
+            elif actual_db_fp != expected_db_fp:
+                errors.append(f"candidate_database_mapping_mismatch:{pm2_name}")
+            if actual_db_name != entry["database"]:
+                errors.append(f"candidate_database_name_mismatch:{pm2_name}")
+
+            if entry["platform"] == "max":
+                companion_env_key = entry.get("companion_token_env")
+                if companion_env_key:
+                    expected_comp_fp = verifier.fingerprint_token(
+                        runtime_environment.get(companion_env_key)
+                    )
+                    actual_comp_fp = app.get("companion_token_fp")
+                    if not expected_comp_fp:
+                        errors.append(f"candidate_missing_runtime_secret:{companion_env_key}")
+                    elif not actual_comp_fp:
+                        errors.append(f"candidate_ecosystem_missing_companion_token:{pm2_name}")
+                    elif actual_comp_fp != expected_comp_fp:
+                        errors.append(f"candidate_companion_token_mismatch:{pm2_name}")
+
+        for (platform, fp_val), names in token_groups.items():
+            if len(names) > 1:
+                errors.append(
+                    f"candidate_duplicate_token_mapping:{platform}:{fp_val}:{','.join(sorted(names))}"
+                )
+
+    return errors
+
+
 def resolve_target_ports(
     registry: dict[str, Any],
     ecosystem_apps: list[dict[str, Any]],
     target_names: list[str],
 ) -> tuple[list[TargetPortSpec], list[str]]:
+    verifier = _load_verifier()
     errors: list[str] = []
     if not target_names:
         return [], ["empty_target_pm2_names"]
@@ -555,9 +1143,19 @@ def resolve_target_ports(
         if isinstance(item, dict) and isinstance(item.get("port"), int):
             registry_ports.setdefault(item["port"], []).append(str(item.get("pm2_name") or ""))
 
+    # Verify port parity for ALL managed instances too since REMOTE_DIR/ecosystem is shared.
+    managed_names = {entry["pm2_name"] for entry in verifier.managed_instances(registry)}
+    target_set = set(target_names)
+    all_to_check = list(entries) + [
+        entry
+        for entry in verifier.managed_instances(registry)
+        if entry["pm2_name"] not in target_set
+    ]
+
     specs: list[TargetPortSpec] = []
-    for entry in entries:
+    for entry in all_to_check:
         pm2_name = entry["pm2_name"]
+        is_target = pm2_name in target_set
         app = apps_by_name.get(pm2_name)
         if app is None:
             errors.append(f"missing_ecosystem_app:{pm2_name}")
@@ -596,18 +1194,21 @@ def resolve_target_ports(
             )
             continue
 
-        specs.append(
-            TargetPortSpec(
-                pm2_name=pm2_name,
-                legacy_pm2_name=entry.get("legacy_pm2_name"),
-                platform=entry["platform"],
-                port=reg_port,
-                bot_instance_id=expected_instance_id,
-                script=str(app.get("script") or ""),
-                args=str(app.get("args") or ""),
-                cwd=str(app.get("cwd") or ""),
+        if is_target:
+            specs.append(
+                TargetPortSpec(
+                    pm2_name=pm2_name,
+                    legacy_pm2_name=entry.get("legacy_pm2_name"),
+                    platform=entry["platform"],
+                    port=reg_port,
+                    bot_instance_id=expected_instance_id,
+                    script=str(app.get("script") or ""),
+                    args=str(app.get("args") or ""),
+                    cwd=str(app.get("cwd") or ""),
+                )
             )
-        )
+        elif pm2_name not in managed_names:
+            continue
 
     return specs, errors
 
@@ -619,15 +1220,24 @@ def analyze_target_scope(
     *,
     mode: str,
     remote_dir: str | None = None,
+    allow_partial_shared_reload: bool = False,
 ) -> dict[str, Any]:
+    verifier = _load_verifier()
     if mode not in {"normal", "rename"}:
         raise DeploySafetyError(f"invalid_deploy_mode:{mode}")
     if mode == "rename" and len(target_names) != 1:
         raise DeploySafetyError("rename_mode_requires_single_target")
 
     specs, errors = resolve_target_ports(registry, ecosystem_apps, target_names)
-    if errors:
-        raise DeploySafetyError(",".join(errors))
+    config_errors = validate_candidate_ecosystem_config(
+        registry,
+        ecosystem_apps,
+        target_names,
+        verify_all_managed_structure=True,
+    )
+    all_errors = errors + config_errors
+    if all_errors:
+        raise DeploySafetyError(",".join(dict.fromkeys(all_errors)))
 
     all_managed = verifier.registry_pm2_names(registry)
     selected_set = set(target_names)
@@ -636,10 +1246,20 @@ def analyze_target_scope(
     is_partial_reload = mode == "normal" and selected_set != managed_set
     target_label = remote_dir or "REMOTE_DIR"
 
+    if is_partial_reload and not allow_partial_shared_reload:
+        raise DeploySafetyError(
+            f"partial_shared_reload_refused:selected={len(target_names)}/{len(all_managed)} "
+            f"Refusing partial PROD_PM2_NAMES in normal mode: {target_label} is shared by all "
+            f"{len(all_managed)} managed instances, so partial reload causes mixed-revision skew "
+            f"and is NOT an isolated single-instance deploy. Omit PROD_PM2_NAMES to reload all "
+            f"managed instances, or set PROD_ALLOW_PARTIAL_SHARED_RELOAD=1 to explicitly acknowledge "
+            f"shared-directory mixed-revision risk."
+        )
+
     warning: str | None = None
     if is_partial_reload:
         warning = (
-            f"WARNING [non-isolated partial reload]: PROD_PM2_NAMES selects "
+            f"WARNING [acknowledged non-isolated partial reload]: PROD_PM2_NAMES selects "
             f"{len(target_names)}/{len(all_managed)} managed instance(s) "
             f"({','.join(target_names)}), while {target_label} is shared across all "
             f"managed instances. Updating files in {target_label} changes on-disk code "
@@ -650,7 +1270,8 @@ def analyze_target_scope(
     elif mode == "rename":
         warning = (
             f"NOTE [shared code directory cutover]: rename mode updates shared "
-            f"{target_label} on disk while cutting over only '{target_names[0]}'."
+            f"{target_label} on disk (all {len(all_managed)} managed configs validated) "
+            f"while cutting over only '{target_names[0]}'."
         )
 
     return {
@@ -669,9 +1290,12 @@ def preflight_cutover(
     environment: dict[str, str],
     pm2_name: str,
     *,
-    snapshot_loader: Callable[[], dict[str, dict[str, Any]]] = verifier.load_pm2_snapshot,
+    snapshot_loader: Callable[[], dict[str, dict[str, Any]]] | None = None,
 ) -> str:
     """Read-only cutover preflight executed BEFORE mutating REMOTE_DIR or PM2."""
+    verifier = _load_verifier()
+    cutover = _load_cutover()
+    loader = snapshot_loader or verifier.load_pm2_snapshot
     entries, errors = verifier.selected_instances(registry, [pm2_name])
     if errors:
         raise DeploySafetyError(",".join(errors))
@@ -679,7 +1303,7 @@ def preflight_cutover(
         raise DeploySafetyError(f"unregistered_pm2_name:{pm2_name}")
     entry = entries[0]
     try:
-        snapshot = snapshot_loader()
+        snapshot = loader()
     except Exception as exc:
         raise DeploySafetyError(f"pm2_snapshot_unavailable:{type(exc).__name__}") from exc
 
@@ -938,7 +1562,10 @@ def inspect_process(
     proc_root: Path = Path("/proc"),
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> ProcessInfo:
-    """Inspect real OS process owner, PPID, cmdline, cwd, and non-secret routing env."""
+    """Inspect real OS process owner, PPID, cmdline, cwd, and non-secret routing env.
+
+    Fail-closed on unreadable /proc/<pid>/status, /proc/<pid>/cmdline, or /proc/<pid>/environ.
+    """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         raise DeploySafetyError(f"invalid_pid:{pid!r}")
 
@@ -975,18 +1602,19 @@ def inspect_process(
         except OSError:
             cwd = None
 
+        # On Linux /proc/<pid>/environ MUST be readable so routing env is never silently skipped.
         environ_routing: dict[str, str] = {}
         try:
             raw_env = (proc_dir / "environ").read_bytes()
-            for item in raw_env.split(b"\0"):
-                key, sep, val = item.partition(b"=")
-                if not sep:
-                    continue
-                key_str = key.decode("utf-8", errors="ignore")
-                if key_str in ROUTING_ENV_KEYS:
-                    environ_routing[key_str] = val.decode("utf-8", errors="ignore")
-        except OSError:
-            pass
+        except OSError as exc:
+            raise DeploySafetyError(f"process_environ_unverifiable:pid={pid}") from exc
+        for item in raw_env.split(b"\0"):
+            key, sep, val = item.partition(b"=")
+            if not sep:
+                continue
+            key_str = key.decode("utf-8", errors="ignore")
+            if key_str in ROUTING_ENV_KEYS:
+                environ_routing[key_str] = val.decode("utf-8", errors="ignore")
 
         return ProcessInfo(
             pid=pid,
@@ -997,6 +1625,7 @@ def inspect_process(
             cmdline=cmdline,
             cwd=cwd,
             environ_routing=environ_routing,
+            environ_available=True,
         )
 
     # macOS / BSD fallback via ps + lsof
@@ -1053,6 +1682,7 @@ def inspect_process(
         cmdline=cmdline,
         cwd=cwd,
         environ_routing={},
+        environ_available=False,
     )
 
 
@@ -1082,6 +1712,11 @@ def _command_matches_managed_entrypoint(
     proc_info: ProcessInfo,
     remote_dir: Path,
 ) -> bool:
+    """Strictly verify OS command line & cwd match the managed entrypoint.
+
+    Never returns True when cwd is required to disambiguate a relative path or
+    `-m max_messenger_bot.app` invocation and cwd is unavailable.
+    """
     resolved_remote = remote_dir.resolve()
     argv = proc_info.argv
 
@@ -1098,28 +1733,25 @@ def _command_matches_managed_entrypoint(
                 except OSError:
                     continue
             else:
-                if proc_info.cwd:
-                    try:
-                        if (Path(proc_info.cwd) / token_path).resolve() == expected_main:
-                            return True
-                    except OSError:
-                        continue
-                else:
-                    return True
+                if not proc_info.cwd:
+                    return False
+                try:
+                    if (Path(proc_info.cwd) / token_path).resolve() == expected_main:
+                        return True
+                except OSError:
+                    return False
         return False
 
     if spec.platform == "max":
         expected_max_app = (resolved_remote / "max_messenger_bot" / "app.py").resolve()
         for idx, token in enumerate(argv):
             if token == "-m" and idx + 1 < len(argv) and argv[idx + 1] == "max_messenger_bot.app":
-                if proc_info.cwd:
-                    try:
-                        if Path(proc_info.cwd).resolve() == resolved_remote:
-                            return True
-                    except OSError:
-                        return False
-                else:
-                    return True
+                if not proc_info.cwd:
+                    return False
+                try:
+                    return Path(proc_info.cwd).resolve() == resolved_remote
+                except OSError:
+                    return False
             if token.endswith("max_messenger_bot/app.py"):
                 token_path = Path(token)
                 if token_path.is_absolute():
@@ -1128,14 +1760,14 @@ def _command_matches_managed_entrypoint(
                             return True
                     except OSError:
                         continue
-                elif proc_info.cwd:
+                else:
+                    if not proc_info.cwd:
+                        return False
                     try:
                         if (Path(proc_info.cwd) / token_path).resolve() == expected_max_app:
                             return True
                     except OSError:
-                        continue
-                else:
-                    return True
+                        return False
         return False
 
     return False
@@ -1154,24 +1786,40 @@ def verify_ports_safety(
     *,
     mode: str,
     remote_dir: str | Path,
-    snapshot_loader: Callable[[], dict[str, dict[str, Any]]] = verifier.load_pm2_snapshot,
+    remote_py: str | None = None,
+    candidate_dir: str | Path | None = None,
+    runtime_environment: dict[str, str] | None = None,
+    snapshot_loader: Callable[[], dict[str, dict[str, Any]]] | None = None,
     listener_discoverer: Callable[[int], list[ListenerRecord]] = discover_tcp_listeners,
     process_inspector: Callable[[int], ProcessInfo] = inspect_process,
     current_euid: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Fail-closed verification of actual TCP listeners for configured target ports.
+    """Fail-closed verification of candidate PM2 config + actual TCP listeners.
 
     Never sends signals or terminates any process.
     """
+    verifier = _load_verifier()
+    loader = snapshot_loader or verifier.load_pm2_snapshot
     if mode not in {"normal", "rename"}:
         return [], [f"invalid_deploy_mode:{mode}"]
 
-    specs, config_errors = resolve_target_ports(registry, ecosystem_apps, target_names)
+    specs, port_config_errors = resolve_target_ports(registry, ecosystem_apps, target_names)
+    candidate_errors = validate_candidate_ecosystem_config(
+        registry,
+        ecosystem_apps,
+        target_names,
+        remote_dir=remote_dir,
+        remote_py=remote_py,
+        candidate_dir=candidate_dir,
+        runtime_environment=runtime_environment,
+        verify_all_managed_structure=True,
+    )
+    config_errors = list(dict.fromkeys(port_config_errors + candidate_errors))
     if config_errors:
         return [], config_errors
 
     try:
-        snapshot = snapshot_loader()
+        snapshot = loader()
     except Exception as exc:
         return [], [f"pm2_snapshot_unavailable:{type(exc).__name__}"]
 
@@ -1196,6 +1844,7 @@ def verify_ports_safety(
 
     for spec in specs:
         allowed_owners: set[str] = {spec.pm2_name}
+        is_legacy_owner_expected = False
         if mode == "rename" and spec.legacy_pm2_name:
             canonical_proc = snapshot.get(spec.pm2_name)
             legacy_proc = snapshot.get(spec.legacy_pm2_name)
@@ -1209,6 +1858,7 @@ def verify_ports_safety(
             )
             if legacy_online and not canonical_online:
                 allowed_owners = {spec.legacy_pm2_name}
+                is_legacy_owner_expected = True
             elif canonical_online and legacy_proc is None:
                 allowed_owners = {spec.pm2_name}
 
@@ -1296,7 +1946,8 @@ def verify_ports_safety(
                 continue
 
             matched_name = matched_allowed[0]
-            pm2_user = _pm2_process_username(snapshot[matched_name])
+            matched_proc = snapshot[matched_name]
+            pm2_user = _pm2_process_username(matched_proc)
             if pm2_user and proc_info.user and proc_info.user != pm2_user:
                 errors.append(
                     f"port_owner_user_mismatch:{spec.pm2_name}:{spec.port}:"
@@ -1321,24 +1972,73 @@ def verify_ports_safety(
                 port_ok = False
                 continue
 
-            actual_instance_id = proc_info.environ_routing.get("BOT_INSTANCE_ID")
-            if actual_instance_id and actual_instance_id != spec.bot_instance_id:
-                errors.append(
-                    f"port_owner_instance_id_mismatch:{spec.pm2_name}:{spec.port}:"
-                    f"pid={pid}:expected={spec.bot_instance_id}:actual={actual_instance_id}"
-                )
-                port_ok = False
-                continue
-
             port_env_key = "MAX_APP_PORT" if spec.platform == "max" else "APP_PORT"
-            actual_port_env = proc_info.environ_routing.get(port_env_key)
-            if actual_port_env and actual_port_env.strip() != str(spec.port):
-                errors.append(
-                    f"port_owner_env_port_mismatch:{spec.pm2_name}:{spec.port}:"
-                    f"pid={pid}:expected={spec.port}:actual={actual_port_env}"
-                )
-                port_ok = False
-                continue
+            pm2_proc_env = verifier.process_env(matched_proc)
+
+            # Verify port env and BOT_INSTANCE_ID fail-closed.
+            # Legacy pre-cutover processes may legitimately lack BOT_INSTANCE_ID,
+            # so BOT_INSTANCE_ID is mandatory in normal mode and checked if present in rename mode.
+            if proc_info.environ_available:
+                actual_port_env = proc_info.environ_routing.get(port_env_key)
+                if not actual_port_env:
+                    errors.append(
+                        f"port_owner_missing_port_env:{spec.pm2_name}:{spec.port}:pid={pid}:{port_env_key}"
+                    )
+                    port_ok = False
+                    continue
+                if actual_port_env.strip() != str(spec.port):
+                    errors.append(
+                        f"port_owner_env_port_mismatch:{spec.pm2_name}:{spec.port}:"
+                        f"pid={pid}:expected={spec.port}:actual={actual_port_env}"
+                    )
+                    port_ok = False
+                    continue
+
+                actual_instance_id = proc_info.environ_routing.get("BOT_INSTANCE_ID")
+                if mode == "normal" and not actual_instance_id:
+                    errors.append(
+                        f"port_owner_missing_instance_id:{spec.pm2_name}:{spec.port}:pid={pid}"
+                    )
+                    port_ok = False
+                    continue
+                if actual_instance_id and actual_instance_id != spec.bot_instance_id:
+                    errors.append(
+                        f"port_owner_instance_id_mismatch:{spec.pm2_name}:{spec.port}:"
+                        f"pid={pid}:expected={spec.bot_instance_id}:actual={actual_instance_id}"
+                    )
+                    port_ok = False
+                    continue
+            else:
+                # Non-/proc OS (e.g. macOS): still strictly verify PM2 process env metadata.
+                pm2_port_env = pm2_proc_env.get(port_env_key)
+                if not pm2_port_env:
+                    errors.append(
+                        f"port_owner_missing_port_env:{spec.pm2_name}:{spec.port}:pid={pid}:{port_env_key}"
+                    )
+                    port_ok = False
+                    continue
+                if str(pm2_port_env).strip() != str(spec.port):
+                    errors.append(
+                        f"port_owner_env_port_mismatch:{spec.pm2_name}:{spec.port}:"
+                        f"pid={pid}:expected={spec.port}:actual={pm2_port_env}"
+                    )
+                    port_ok = False
+                    continue
+
+                pm2_instance_id = pm2_proc_env.get("BOT_INSTANCE_ID")
+                if mode == "normal" and not is_legacy_owner_expected and not pm2_instance_id:
+                    errors.append(
+                        f"port_owner_missing_instance_id:{spec.pm2_name}:{spec.port}:pid={pid}"
+                    )
+                    port_ok = False
+                    continue
+                if pm2_instance_id and pm2_instance_id != spec.bot_instance_id:
+                    errors.append(
+                        f"port_owner_instance_id_mismatch:{spec.pm2_name}:{spec.port}:"
+                        f"pid={pid}:expected={spec.bot_instance_id}:actual={pm2_instance_id}"
+                    )
+                    port_ok = False
+                    continue
 
             verified_listeners.append(
                 {
@@ -1366,13 +2066,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    boot_p = subparsers.add_parser("bootstrap-exec")
+    boot_p.add_argument("--payload-b64", required=True)
+    boot_p.add_argument("--stage-dir", required=True)
+    boot_p.add_argument("--lock-fd", type=int, required=True)
+
     analyze_p = subparsers.add_parser("analyze-targets")
-    analyze_p.add_argument("--registry", default=str(verifier.DEFAULT_REGISTRY))
+    analyze_p.add_argument("--registry", required=True)
     analyze_p.add_argument("--pm2-config", default="ecosystem.config.js")
     analyze_p.add_argument("--pm2-names", required=True)
     analyze_p.add_argument("--mode", choices=("normal", "rename"), required=True)
     analyze_p.add_argument("--remote-dir", default="")
     analyze_p.add_argument("--runtime-env", default="")
+    analyze_p.add_argument("--allow-partial-shared-reload", action="store_true")
 
     inspect_p = subparsers.add_parser("inspect-archive")
     inspect_p.add_argument("--archive", required=True)
@@ -1380,16 +2086,18 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("--expected-full-sha")
 
     cutover_p = subparsers.add_parser("preflight-cutover")
-    cutover_p.add_argument("--registry", default=str(verifier.DEFAULT_REGISTRY))
+    cutover_p.add_argument("--registry", required=True)
     cutover_p.add_argument("--runtime-env", required=True)
     cutover_p.add_argument("--pm2-name", required=True)
 
     ports_p = subparsers.add_parser("preflight-ports")
     ports_p.add_argument("--mode", choices=("normal", "rename"), required=True)
-    ports_p.add_argument("--registry", default=str(verifier.DEFAULT_REGISTRY))
+    ports_p.add_argument("--registry", required=True)
     ports_p.add_argument("--pm2-config", required=True)
     ports_p.add_argument("--pm2-names", required=True)
     ports_p.add_argument("--remote-dir", required=True)
+    ports_p.add_argument("--remote-py", default="")
+    ports_p.add_argument("--candidate-dir", default="")
     ports_p.add_argument("--runtime-env", default="")
 
     apply_p = subparsers.add_parser("apply-archive")
@@ -1401,6 +2109,25 @@ def build_parser() -> argparse.ArgumentParser:
     apply_p.add_argument("--expected-file-count", type=int)
     apply_p.add_argument("--expected-full-sha")
     apply_p.add_argument("--pm2-config", default="ecosystem.config.js")
+    apply_p.add_argument("--mode", choices=("normal", "rename"), default="normal")
+    apply_p.add_argument("--pm2-names", default="")
+
+    pm2_p = subparsers.add_parser("run-pm2")
+    pm2_p.add_argument("--remote-dir", required=True)
+    pm2_p.add_argument("--phase", default="")
+    pm2_p.add_argument("--mode", choices=("normal", "rename"), default="normal")
+    pm2_p.add_argument("--revision", default="")
+    pm2_p.add_argument("--full-sha", default="")
+    pm2_p.add_argument("--pm2-names", default="")
+    pm2_p.add_argument("pm2_command", nargs=argparse.REMAINDER)
+
+    phase_p = subparsers.add_parser("mark-phase")
+    phase_p.add_argument("--remote-dir", required=True)
+    phase_p.add_argument("--phase", required=True)
+    phase_p.add_argument("--mode", choices=("normal", "rename"), default="normal")
+    phase_p.add_argument("--revision", required=True)
+    phase_p.add_argument("--full-sha", required=True)
+    phase_p.add_argument("--pm2-names", required=True)
 
     return parser
 
@@ -1408,7 +2135,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "bootstrap-exec":
+            return bootstrap_exec(args.payload_b64, args.stage_dir, args.lock_fd)
+
         if args.command == "analyze-targets":
+            verifier = _load_verifier()
             registry = verifier.load_registry(args.registry)
             count_errors = verifier.validate_deploy_managed_count(registry)
             if count_errors:
@@ -1424,6 +2155,7 @@ def main(argv: list[str] | None = None) -> int:
                 names,
                 mode=args.mode,
                 remote_dir=args.remote_dir or None,
+                allow_partial_shared_reload=args.allow_partial_shared_reload,
             )
             if report["warning"]:
                 print(report["warning"], file=sys.stderr)
@@ -1444,6 +2176,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "preflight-cutover":
+            verifier = _load_verifier()
             registry = verifier.load_registry(args.registry)
             count_errors = verifier.validate_deploy_managed_count(registry)
             if count_errors:
@@ -1454,6 +2187,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "preflight-ports":
+            verifier = _load_verifier()
             registry = verifier.load_registry(args.registry)
             count_errors = verifier.validate_deploy_managed_count(registry)
             if count_errors:
@@ -1462,6 +2196,11 @@ def main(argv: list[str] | None = None) -> int:
                 args.pm2_config,
                 runtime_env_path=args.runtime_env or None,
             )
+            runtime_env = (
+                verifier.canonical_environment(runtime_env_path=args.runtime_env)
+                if args.runtime_env
+                else None
+            )
             names = verifier.parse_names(args.pm2_names)
             results, errors = verify_ports_safety(
                 registry,
@@ -1469,6 +2208,9 @@ def main(argv: list[str] | None = None) -> int:
                 names,
                 mode=args.mode,
                 remote_dir=args.remote_dir,
+                remote_py=args.remote_py or None,
+                candidate_dir=args.candidate_dir or None,
+                runtime_environment=runtime_env,
             )
             for item in results:
                 print(
@@ -1492,12 +2234,43 @@ def main(argv: list[str] | None = None) -> int:
                 expected_file_count=args.expected_file_count,
                 expected_full_sha=args.expected_full_sha,
                 pm2_config=args.pm2_config,
+                mode=args.mode,
+                pm2_names=args.pm2_names,
             )
             print(
                 f"archive_apply=ok revision={result['revision']} "
                 f"files={result['applied_files']} sha256={result['sha256'][:12]}"
             )
             return 0
+
+        if args.command == "run-pm2":
+            pm2_cmd = list(args.pm2_command)
+            if pm2_cmd and pm2_cmd[0] == "--":
+                pm2_cmd = pm2_cmd[1:]
+            return run_pm2_guarded(
+                pm2_cmd,
+                remote_dir=args.remote_dir,
+                phase=args.phase or None,
+                mode=args.mode,
+                revision=args.revision,
+                full_sha=args.full_sha,
+                pm2_names=args.pm2_names,
+            )
+
+        if args.command == "mark-phase":
+            payload = write_deploy_state(
+                args.remote_dir,
+                phase=args.phase,
+                mode=args.mode,
+                target_revision=args.revision,
+                target_full_sha=args.full_sha,
+                pm2_names=args.pm2_names,
+            )
+            print(f"deploy_state=ok phase={payload['state']} revision={payload['target_revision']}")
+            return 0
+    except IncompleteDeployError as exc:
+        print(f"deploy_safety=failed reason={exc}", file=sys.stderr)
+        return 76
     except (DeploySafetyError, ValueError, OSError, RuntimeError) as exc:
         print(f"deploy_safety=failed reason={exc}", file=sys.stderr)
         return 1

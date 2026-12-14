@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -21,12 +23,33 @@ class CutoverError(RuntimeError):
     pass
 
 
+def _linux_pdeathsig_preexec() -> Callable[[], None] | None:
+    if sys.platform != "linux":
+        return None
+    import ctypes
+
+    parent_pid = os.getpid()
+    PR_SET_PDEATHSIG = 1
+
+    def _preexec() -> None:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"prctl(PR_SET_PDEATHSIG) failed: errno={err}")
+        if os.getppid() != parent_pid:
+            os._exit(137)
+
+    return _preexec
+
+
 def run_pm2(arguments: list[str]) -> None:
     subprocess.run(
         ["pm2", *arguments],
         check=True,
         capture_output=True,
         text=True,
+        close_fds=True,
+        preexec_fn=_linux_pdeathsig_preexec(),
     )
 
 

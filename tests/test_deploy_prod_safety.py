@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import socket
@@ -66,6 +65,29 @@ def _wait_for_path(path: Path, timeout: float = 10.0) -> None:
     raise TimeoutError(f"Timed out waiting for {path}")
 
 
+def _wait_for_pid_exit(pid: int, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        time.sleep(0.05)
+    raise TimeoutError(f"PID {pid} did not exit within {timeout}s")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def _is_flock_busy(lock_path: Path) -> bool:
     if not lock_path.exists():
         return False
@@ -79,6 +101,13 @@ def _is_flock_busy(lock_path: Path) -> bool:
             return True
     finally:
         os.close(fd)
+
+
+def _wait_for_flock_free(lock_path: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while _is_flock_busy(lock_path) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _is_flock_busy(lock_path), f"flock still busy on {lock_path}"
 
 
 def _create_sqlite_general_config_db(db_path: Path) -> str:
@@ -128,7 +157,6 @@ class IsolatedDeployHarness:
         self.vps_base = tmp_path / "telegram_bots"
         self.remote_dir = self.vps_base / "newbots"
         self.runtime_env_path = self.vps_base / "runtime.env"
-        self.lock_path = self.vps_base / ".deploy_prod.lock"
         self.pm2_log_dir = tmp_path / "pm2_logs"
         self.db_dir = tmp_path / "dbs"
         self.bin_dir = tmp_path / "bin"
@@ -148,6 +176,11 @@ class IsolatedDeployHarness:
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
+        self.canonical_paths = deploy_safety.canonical_lock_paths(self.remote_dir)
+        self.lock_path = self.canonical_paths.lock_path
+        self.deploy_state_path = self.canonical_paths.state_path
+        self.stage_prefix = self.canonical_paths.stage_prefix
+
         self._init_shims()
         self._init_repo_and_remote()
 
@@ -166,14 +199,16 @@ class IsolatedDeployHarness:
         self.spawned_processes.clear()
 
     def _init_shims(self) -> None:
-        # Isolated fake ssh shim that runs the remote command locally via POSIX /bin/sh.
+        # Isolated fake ssh shim executing remote command via POSIX /bin/sh.
         # Hard-refuses any host other than isolated-test.invalid.
         _write_executable(
             self.bin_dir / "ssh",
             f"""#!{sys.executable}
 import os
+from pathlib import Path
 import subprocess
 import sys
+import time
 
 args = sys.argv[1:]
 idx = 0
@@ -210,9 +245,23 @@ proc = subprocess.Popen(
     env=os.environ.copy(),
 )
 assert proc.stdin is not None
+hold_stream_file = os.environ.get("TEST_SSH_HOLD_STREAM_FILE", "")
+entered_stream_file = os.environ.get("TEST_SSH_ENTERED_STREAM_FILE", "")
 try:
-    proc.stdin.write(stdin_bytes)
-    proc.stdin.close()
+    if hold_stream_file and len(stdin_bytes) > 128:
+        proc.stdin.write(stdin_bytes[:128])
+        proc.stdin.flush()
+        if entered_stream_file:
+            Path(entered_stream_file).write_text(str(proc.pid), encoding="utf-8")
+        deadline = time.monotonic() + 20.0
+        while Path(hold_stream_file).exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if proc.poll() is None:
+            proc.stdin.write(stdin_bytes[128:])
+            proc.stdin.close()
+    else:
+        proc.stdin.write(stdin_bytes)
+        proc.stdin.close()
 except BrokenPipeError:
     pass
 sys.exit(proc.wait())
@@ -269,7 +318,10 @@ hold_file = os.environ.get("TEST_PM2_HOLD_FILE", "")
 entered_file = os.environ.get("TEST_PM2_ENTERED_FILE", "")
 if cmd in ("startOrReload", "stop") and hold_file:
     if entered_file:
-        Path(entered_file).write_text(str(os.getpid()), encoding="utf-8")
+        Path(entered_file).write_text(
+            json.dumps({{"pid": os.getpid(), "ppid": os.getppid(), "cmd": cmd}}),
+            encoding="utf-8",
+        )
     deadline = time.monotonic() + 20.0
     while Path(hold_file).exists() and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -304,7 +356,6 @@ try:
                 pm2_env["restart_time"] = int(pm2_env.get("restart_time", 0)) + 1
                 pm2_env["pm_uptime"] = now_ms
             else:
-                # Cutover: derive canonical entry from template saved in env/state
                 templates = json.loads(os.environ.get("TEST_PM2_CANONICAL_TEMPLATES", "{{}}"))
                 if name not in templates:
                     sys.stderr.write(f"unknown canonical template: {{name}}\\n")
@@ -342,9 +393,10 @@ sys.exit(1)
 """,
         )
 
-        # Wrapper around real Python for PROD_REMOTE_PY: records verbatim argv and
-        # shortens only --startup-settle-seconds 30 / --settle-seconds 3 to 0
-        # so real verify_prod_runtime.py and cutover_bot_instance.py run fast.
+        # Wrapper around real Python for PROD_REMOTE_PY: records verbatim argv,
+        # shortens only --startup-settle-seconds 30 / --settle-seconds 3 to 0,
+        # and supports deterministic fault-injection pause barriers on real stages
+        # (preflight-ports, apply-archive mid-mutation, verify_prod_runtime).
         _write_executable(
             self.bin_dir / "remote_python",
             f"""#!{sys.executable}
@@ -359,17 +411,48 @@ orig_argv = sys.argv[1:]
 with log_path.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(orig_argv) + "\\n")
 
-hold_stage = os.environ.get("TEST_HOLD_ON_PREFLIGHT_PORTS", "")
-entered_stage = os.environ.get("TEST_ENTERED_PREFLIGHT_PORTS", "")
-if hold_stage and any("preflight-ports" == a for a in orig_argv):
-    if entered_stage:
-        Path(entered_stage).write_text(str(os.getpid()), encoding="utf-8")
+def _wait_barrier(hold_env: str, entered_env: str) -> None:
+    hold_path = os.environ.get(hold_env, "")
+    entered_path = os.environ.get(entered_env, "")
+    if not hold_path:
+        return
+    if entered_path:
+        Path(entered_path).write_text(
+            json.dumps({{"pid": os.getpid(), "ppid": os.getppid()}}),
+            encoding="utf-8",
+        )
     deadline = time.monotonic() + 20.0
-    while Path(hold_stage).exists() and time.monotonic() < deadline:
+    while Path(hold_path).exists() and time.monotonic() < deadline:
         time.sleep(0.05)
 
+first_arg = orig_argv[0] if orig_argv else ""
+if len(orig_argv) >= 2 and orig_argv[1] == "preflight-ports":
+    _wait_barrier("TEST_HOLD_ON_PREFLIGHT_PORTS", "TEST_ENTERED_PREFLIGHT_PORTS")
+
+if isinstance(first_arg, str) and first_arg.endswith("verify_prod_runtime.py") and "--log-baseline" in orig_argv:
+    _wait_barrier("TEST_HOLD_ON_FINAL_VERIFY", "TEST_ENTERED_FINAL_VERIFY")
+
+if len(orig_argv) >= 2 and orig_argv[1] == "apply-archive" and os.environ.get("TEST_HOLD_MID_APPLY_FILE"):
+    # Run the real candidate deploy_safety.py in-process while pausing mid-apply
+    # AFTER state="applying_archive" is written and BEFORE files are applied,
+    # keeping THIS process (with inherited DEPLOY_LOCK_FD!) genuinely alive.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("candidate_deploy_safety", first_arg)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["candidate_deploy_safety"] = mod
+    spec.loader.exec_module(mod)
+    orig_extract = mod.extract_verified_archive
+
+    def _paused_extract(*args, **kwargs):
+        _wait_barrier("TEST_HOLD_MID_APPLY_FILE", "TEST_ENTERED_MID_APPLY_FILE")
+        return orig_extract(*args, **kwargs)
+
+    mod.extract_verified_archive = _paused_extract
+    sys.exit(mod.main(orig_argv[1:]))
+
 rewritten = list(orig_argv)
-first_arg = rewritten[0] if rewritten else ""
 is_runtime_script = isinstance(first_arg, str) and (
     first_arg.endswith("verify_prod_runtime.py")
     or first_arg.endswith("cutover_bot_instance.py")
@@ -394,7 +477,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}, *rewritten])
 """,
         )
 
-        # Fast sleep shim in isolated test PATH that records real sleep arguments.
+        # Fast sleep shim in isolated test PATH recording real sleep arguments.
         _write_executable(
             self.bin_dir / "sleep",
             f"""#!{sys.executable}
@@ -412,6 +495,14 @@ sys.exit(0)
     def _render_registry_and_ecosystem(self) -> tuple[dict[str, Any], str]:
         registry = json.loads((REPO_ROOT / "config" / "bot_instances.json").read_text(encoding="utf-8"))
         ecosystem = (REPO_ROOT / "ecosystem.config.js").read_text(encoding="utf-8")
+
+        # Point isolated ecosystem config paths at the isolated sandbox's REMOTE_DIR and REMOTE_PY
+        # so candidate script/cwd/interpreter validation runs with real exact path matching.
+        ecosystem = ecosystem.replace("/root/telegram_bots/newbots", str(self.remote_dir))
+        ecosystem = ecosystem.replace(
+            "/root/telegram_bots/venv/bin/python",
+            str(self.bin_dir / "remote_python"),
+        )
 
         for entry in registry["instances"]:
             pm2_name = entry["pm2_name"]
@@ -443,7 +534,6 @@ sys.exit(0)
     def _init_repo_and_remote(self) -> None:
         registry, ecosystem = self._render_registry_and_ecosystem()
 
-        # Copy canonical deploy & verifier scripts verbatim into isolated repo.
         (self.repo_dir / "config").mkdir(parents=True, exist_ok=True)
         (self.repo_dir / "scripts").mkdir(parents=True, exist_ok=True)
         (self.repo_dir / "max_messenger_bot").mkdir(parents=True, exist_ok=True)
@@ -494,7 +584,6 @@ if __name__ == "__main__":
             encoding="utf-8",
         )
 
-        # Initialize bare origin + main branch cleanly synced.
         subprocess.run(["git", "init", "--bare", str(self.origin_dir)], check=True, capture_output=True)
         subprocess.run(["git", "init", "-b", "main"], cwd=self.repo_dir, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=self.repo_dir, check=True)
@@ -505,7 +594,10 @@ if __name__ == "__main__":
         subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.repo_dir, check=True, capture_output=True)
 
         # Seed initial production REMOTE_DIR with OLD revision + untracked runtime data.
-        (self.remote_dir / "main.py").write_text(listener_bot_code.replace("v1-candidate", "v0-old-prod"), encoding="utf-8")
+        (self.remote_dir / "main.py").write_text(
+            listener_bot_code.replace("v1-candidate", "v0-old-prod"),
+            encoding="utf-8",
+        )
         (self.remote_dir / "max_messenger_bot").mkdir(parents=True, exist_ok=True)
         (self.remote_dir / "max_messenger_bot" / "__init__.py").write_text("", encoding="utf-8")
         (self.remote_dir / "max_messenger_bot" / "app.py").write_text(
@@ -602,11 +694,19 @@ if __name__ == "__main__":
         subprocess.run(["git", "push", "origin", "main"], cwd=self.repo_dir, check=True, capture_output=True)
         return self.head_short()
 
-    def start_managed_listener(self, pm2_name: str, *, as_legacy: bool = False) -> subprocess.Popen[bytes]:
+    def start_managed_listener(
+        self,
+        pm2_name: str,
+        *,
+        as_legacy: bool = False,
+        omit_legacy_instance_id: bool = False,
+    ) -> subprocess.Popen[bytes]:
         entry = next(e for e in self.registry["instances"] if e["pm2_name"] == pm2_name)
         port = entry["port"]
         state = self.load_pm2_state()
         proc_env = dict(state[pm2_name]["pm2_env"]["env"])
+        if as_legacy and omit_legacy_instance_id:
+            proc_env.pop("BOT_INSTANCE_ID", None)
 
         env = os.environ.copy()
         for key in (
@@ -627,7 +727,7 @@ if __name__ == "__main__":
         else:
             env["APP_PORT"] = str(port)
             cmd = [sys.executable, str(self.remote_dir / "main.py")]
-        env["BOT_INSTANCE_ID"] = entry.get("bot_instance_id") or pm2_name
+
         proc = subprocess.Popen(
             cmd,
             cwd=str(self.remote_dir),
@@ -642,6 +742,8 @@ if __name__ == "__main__":
         if as_legacy:
             record = state.pop(pm2_name)
             record["name"] = runtime_name
+            if omit_legacy_instance_id:
+                record["pm2_env"]["env"].pop("BOT_INSTANCE_ID", None)
             state[runtime_name] = record
         state[runtime_name]["pid"] = proc.pid
         state[runtime_name]["pm2_env"]["pid"] = proc.pid
@@ -691,6 +793,7 @@ if __name__ == "__main__":
                 key in {
                     "PROD_PM2_NAMES",
                     "PROD_ALLOW_PM2_RENAME",
+                    "PROD_ALLOW_PARTIAL_SHARED_RELOAD",
                     "PROD_BLOCKED_HOSTS",
                     "PROD_ALLOW_BLOCKED_HOST",
                     "PROD_PASSWORD",
@@ -710,7 +813,6 @@ if __name__ == "__main__":
         env["PROD_USER"] = "tester"
         env["PROD_SSH_KEY"] = str(self.root / "nonexistent_key")
         env["PROD_REMOTE_DIR"] = str(self.remote_dir)
-        env["PROD_REMOTE_LOCK_PATH"] = str(self.lock_path)
         env["PROD_REMOTE_PY"] = str(self.bin_dir / "remote_python")
         env["PROD_RUNTIME_ENV"] = str(self.runtime_env_path)
         env["PROD_PM2_CONFIG"] = "ecosystem.config.js"
@@ -728,6 +830,7 @@ if __name__ == "__main__":
         *,
         pm2_names: str | None = None,
         allow_rename: bool = False,
+        allow_partial_shared_reload: bool = False,
         extra_env: dict[str, str] | None = None,
         repo_dir: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
@@ -736,6 +839,8 @@ if __name__ == "__main__":
             overrides["PROD_PM2_NAMES"] = pm2_names
         if allow_rename:
             overrides["PROD_ALLOW_PM2_RENAME"] = "1"
+        if allow_partial_shared_reload:
+            overrides["PROD_ALLOW_PARTIAL_SHARED_RELOAD"] = "1"
         return subprocess.run(
             ["bash", "deploy_prod.sh"],
             cwd=repo_dir or self.repo_dir,
@@ -745,36 +850,43 @@ if __name__ == "__main__":
             check=False,
         )
 
-    def clone_second_operator_repo(self) -> Path:
-        second_repo = self.root / "repo_operator_b"
-        subprocess.run(
-            ["git", "clone", "-b", "main", str(self.origin_dir), str(second_repo)],
-            check=True,
-            capture_output=True,
-        )
-        return second_repo
-
     def spawn_deploy(
         self,
         *,
         pm2_names: str | None = None,
         allow_rename: bool = False,
+        allow_partial_shared_reload: bool = False,
         extra_env: dict[str, str] | None = None,
+        repo_dir: Path | None = None,
     ) -> subprocess.Popen[str]:
         overrides = dict(extra_env or {})
         if pm2_names is not None:
             overrides["PROD_PM2_NAMES"] = pm2_names
         if allow_rename:
             overrides["PROD_ALLOW_PM2_RENAME"] = "1"
+        if allow_partial_shared_reload:
+            overrides["PROD_ALLOW_PARTIAL_SHARED_RELOAD"] = "1"
         return subprocess.Popen(
             ["bash", "deploy_prod.sh"],
-            cwd=self.repo_dir,
+            cwd=repo_dir or self.repo_dir,
             env=self.build_env(overrides),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
         )
+
+    def clone_second_operator_repo(self, suffix: str = "b") -> Path:
+        second_repo = self.root / f"repo_operator_{suffix}"
+        if second_repo.exists():
+            shutil.rmtree(second_repo)
+        subprocess.run(
+            ["git", "clone", "-b", "main", str(self.origin_dir), str(second_repo)],
+            check=True,
+            capture_output=True,
+        )
+        return second_repo
 
     def read_pm2_calls(self) -> list[list[str]]:
         if not self.pm2_calls_log.exists():
@@ -804,50 +916,158 @@ def deploy_harness(tmp_path):
 
 
 # =============================================================================
-# 1. Static safety & contract invariants
+# 1. Static invariants, deduplication, and shared-directory partial reload policy
 # =============================================================================
 
 
-def test_deploy_prod_has_no_blind_port_kill_loop():
+def test_deploy_prod_has_no_blind_port_kill_loop_lock_override_or_dead_lock_helper():
     script = (REPO_ROOT / "deploy_prod.sh").read_text(encoding="utf-8")
     assert "{8080..8100}" not in script
     assert "kill -9" not in script
     assert "lsof -t -i" not in script
+    assert "PROD_REMOTE_LOCK_PATH" not in script
+    assert "PROD_ALLOW_PARTIAL_SHARED_RELOAD" in script
+    assert "bootstrap-exec" in script
+    assert "run-pm2" in script
+    assert "mark-phase" in script
     assert "preflight-ports" in script
     assert "apply-archive" in script
     assert "deploy_lock=busy" in script
+    assert not hasattr(deploy_safety, "acquire_deploy_lock")
 
 
-def test_partial_pm2_names_discloses_shared_directory_non_isolation(deploy_harness):
-    result = subprocess.run(
-        [
-            sys.executable,
-            "scripts/deploy_safety.py",
-            "analyze-targets",
-            "--registry",
-            "config/bot_instances.json",
-            "--pm2-config",
-            "ecosystem.config.js",
-            "--pm2-names",
-            "tg_autobusbusbot_new",
-            "--mode",
-            "normal",
-            "--remote-dir",
-            "/root/telegram_bots/newbots",
-        ],
-        cwd=deploy_harness.repo_dir,
-        capture_output=True,
-        text=True,
-        check=False,
+def test_partial_pm2_names_refused_by_default_in_normal_mode(deploy_harness):
+    result = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=False,
     )
-    assert result.returncode == 0
-    assert "partial_reload=yes" in result.stdout
+    assert result.returncode != 0
+    assert "partial_shared_reload_refused" in result.stderr
     assert "NOT an isolated single-instance deploy" in result.stderr
-    assert "shared across all managed instances" in result.stderr
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
+    assert deploy_harness.read_pm2_calls() == []
+
+
+def test_broken_unselected_instance_in_shared_ecosystem_blocks_partial_and_rename_deploy(
+    deploy_harness,
+):
+    # Break a DIFFERENT bot's config on the shared ecosystem.config.js.
+    eco_path = deploy_harness.repo_dir / "ecosystem.config.js"
+    broken = eco_path.read_text(encoding="utf-8").replace(
+        '"APP_PORT": 8083',
+        '"APP_PORT": 9999',
+        1,
+    )
+    deploy_harness.commit_and_push_change("ecosystem.config.js", broken, "break unselected bot")
+
+    partial_res = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
+    assert partial_res.returncode != 0
+    assert "port_config_mismatch:tg_someonewithyou01_bot_new" in partial_res.stderr
+
+    rename_res = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_rename=True,
+    )
+    assert rename_res.returncode != 0
+    assert "port_config_mismatch:tg_someonewithyou01_bot_new" in rename_res.stderr
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
+    assert deploy_harness.read_pm2_calls() == []
 
 
 # =============================================================================
-# 2. Normal & Rename E2E with real managed TCP listeners and runtime data
+# 2. Candidate PM2 launch configuration validation BEFORE mutating REMOTE_DIR
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("find_text", "replace_text", "expected_error"),
+    [
+        (
+            'name: "tg_autobusbusbot_new",\n    script: "{REMOTE_DIR}/main.py",',
+            'name: "tg_autobusbusbot_new",\n    script: "/tmp/wrong_script.py",',
+            "candidate_invalid_telegram_script:tg_autobusbusbot_new",
+        ),
+        (
+            'name: "tg_autobusbusbot_new",\n    script: "{REMOTE_DIR}/main.py",\n    error_file: `${PM2_LOG_DIR}/psy5d-new-error.log`,\n    out_file: `${PM2_LOG_DIR}/psy5d-new-out.log`,\n    interpreter: "{REMOTE_PY}",',
+            'name: "tg_autobusbusbot_new",\n    script: "{REMOTE_DIR}/main.py",\n    error_file: `${PM2_LOG_DIR}/psy5d-new-error.log`,\n    out_file: `${PM2_LOG_DIR}/psy5d-new-out.log`,\n    interpreter: "/usr/bin/python3",',
+            "candidate_interpreter_mismatch:tg_autobusbusbot_new",
+        ),
+        (
+            'args: "-m max_messenger_bot.app",',
+            'args: "-m wrong.module",',
+            "candidate_invalid_max_args:max_se13639182_bot_legacy",
+        ),
+        (
+            'cwd: "{REMOTE_DIR}",',
+            'cwd: "/tmp",',
+            "candidate_max_cwd_mismatch:max_se13639182_bot_legacy",
+        ),
+        (
+            'app.env.BOT_INSTANCE_ID = app.name;',
+            'app.env.BOT_INSTANCE_ID = "wrong_identity";',
+            "candidate_bot_instance_id_mismatch",
+        ),
+        (
+            '"BOT_TOKEN": process.env.TELEGRAM_AUTOBUSBUSBOT_TOKEN || "",',
+            '"BOT_TOKEN": process.env.TELEGRAM_SOMEONEWITHYOU01_BOT_TOKEN || "",',
+            "candidate_token_mapping_mismatch:tg_autobusbusbot_new",
+        ),
+        (
+            '"DATABASE_URL": process.env.TELEGRAM_AUTOBUSBUSBOT_DATABASE_URL || "",',
+            '"DATABASE_URL": process.env.TELEGRAM_SOMEONEWITHYOU01_BOT_DATABASE_URL || "",',
+            "candidate_database_mapping_mismatch:tg_autobusbusbot_new",
+        ),
+        (
+            '"COMPANION_TELEGRAM_BOT_TOKEN": process.env.TELEGRAM_VERAVEDA777_BOT_TOKEN || "",',
+            '"COMPANION_TELEGRAM_BOT_TOKEN": "",',
+            "candidate_ecosystem_missing_companion_token:max_se13639182_bot_legacy",
+        ),
+    ],
+)
+def test_invalid_candidate_ecosystem_config_rejected_before_mutating_remote_dir(
+    deploy_harness,
+    find_text,
+    replace_text,
+    expected_error,
+):
+    eco_path = deploy_harness.repo_dir / "ecosystem.config.js"
+    original = eco_path.read_text(encoding="utf-8")
+    needle = find_text.replace("{REMOTE_DIR}", str(deploy_harness.remote_dir)).replace(
+        "{REMOTE_PY}", str(deploy_harness.bin_dir / "remote_python")
+    )
+    repl = replace_text.replace("{REMOTE_DIR}", str(deploy_harness.remote_dir)).replace(
+        "{REMOTE_PY}", str(deploy_harness.bin_dir / "remote_python")
+    )
+    assert needle in original
+    deploy_harness.commit_and_push_change(
+        "ecosystem.config.js",
+        original.replace(needle, repl, 1),
+        f"break candidate config {expected_error}",
+    )
+
+    before_main = (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
+    result = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new,max_se13639182_bot_legacy",
+        allow_partial_shared_reload=True,
+    )
+
+    assert result.returncode != 0
+    combined = result.stdout + "\n" + result.stderr
+    assert expected_error in combined
+    # Production directory, REVISION, and PM2 lifecycle untouched!
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
+    assert (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8") == before_main
+    assert not any(call and call[0] in ("startOrReload", "stop", "delete") for call in deploy_harness.read_pm2_calls())
+    # Zero raw secret values leaked to stdout/stderr!
+    for secret_val in deploy_harness.runtime_secrets.values():
+        assert secret_val not in combined
+
+
+# =============================================================================
+# 3. Normal (full 17/17 + acknowledged partial) & Rename E2E with real listeners
 # =============================================================================
 
 
@@ -856,7 +1076,6 @@ def test_normal_deploy_with_real_managed_listeners_preserves_runtime_and_verifie
     max_proc = deploy_harness.start_managed_listener("max_se13639182_bot_legacy")
     unmanaged_proc = deploy_harness.start_foreign_listener(deploy_harness.extra_free_port)
 
-    # Register unmanaged external bot (vitaliy_bot) on its own port in PM2 state.
     state = deploy_harness.load_pm2_state()
     state["vitaliy_bot"] = {
         "name": "vitaliy_bot",
@@ -874,6 +1093,7 @@ def test_normal_deploy_with_real_managed_listeners_preserves_runtime_and_verifie
     expected_rev = deploy_harness.head_short()
     result = deploy_harness.run_deploy(
         pm2_names="tg_autobusbusbot_new,max_se13639182_bot_legacy",
+        allow_partial_shared_reload=True,
         extra_env={"TEST_PM2_SPAWN_DETACHED_DAEMON": str(daemon_pid_file)},
     )
 
@@ -883,18 +1103,19 @@ def test_normal_deploy_with_real_managed_listeners_preserves_runtime_and_verifie
         assert "deploy_lock=acquired" in result.stdout
         assert "port_preflight=ok checked=2" in result.stdout
         assert "verification=ok" in result.stdout
+        assert "deploy_state=ok phase=completed" in result.stdout
         assert "NOT an isolated single-instance deploy" in result.stderr
 
-        # Candidate applied and REVISION updated cleanly.
         assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == expected_rev
         assert "v1-candidate" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
+        assert json.loads(deploy_harness.deploy_state_path.read_text(encoding="utf-8"))["state"] == "completed"
 
         # Untracked runtime data preserved untouched.
         assert (deploy_harness.remote_dir / "system_prompts" / "client_prompt.txt").read_text(encoding="utf-8") == "KEEP-ME\n"
         assert (deploy_harness.remote_dir / "chroma_db_custom" / "index.bin").read_text(encoding="utf-8") == "VECTOR-DATA\n"
         assert (deploy_harness.remote_dir / "logs" / "history.log").read_text(encoding="utf-8") == "OLD-LOG-HISTORY\n"
 
-        # Managed listeners and unmanaged external bot were NOT killed by port safety check.
+        # Managed listeners and unmanaged external bot were NOT killed.
         assert tg_proc.poll() is None
         assert max_proc.poll() is None
         assert unmanaged_proc.poll() is None
@@ -906,21 +1127,25 @@ def test_normal_deploy_with_real_managed_listeners_preserves_runtime_and_verifie
             if line.strip()
         ]
         assert any("--create-log-baseline" in call for call in py_calls)
-        verify_calls = [call for call in py_calls if any(a.endswith("verify_prod_runtime.py") for a in call) and "--log-baseline" in call]
+        verify_calls = [
+            call
+            for call in py_calls
+            if call and call[0].endswith("verify_prod_runtime.py") and "--log-baseline" in call
+        ]
         assert len(verify_calls) == 1
-        assert "--startup-settle-seconds" in verify_calls[0]
         assert verify_calls[0][verify_calls[0].index("--startup-settle-seconds") + 1] == "30"
         baseline_arg = verify_calls[0][verify_calls[0].index("--log-baseline") + 1]
-        assert not Path(baseline_arg).exists(), "log baseline temp file must be cleaned up by EXIT trap"
+        assert not Path(baseline_arg).exists(), "log baseline temp file must be cleaned up"
         assert "10" in deploy_harness.sleep_log.read_text(encoding="utf-8").splitlines()
 
         # No staging directory left behind.
-        assert list(deploy_harness.vps_base.glob("tgpsychobot-deploy-stage-*")) == []
+        assert list(deploy_harness.vps_base.glob(f"{deploy_harness.stage_prefix}*")) == []
 
-        # O_CLOEXEC proof: even while detached child daemon spawned by pm2 is alive,
-        # deploy lock was released cleanly when deploy exited!
+        # Persistent PM2 daemon proof: detached child daemon spawned by pm2 is STILL ALIVE,
+        # yet deploy lock was released immediately when deploy exited!
         assert daemon_pid_file.exists()
         daemon_pid = int(daemon_pid_file.read_text(encoding="utf-8").strip())
+        assert _is_pid_alive(daemon_pid)
         assert not _is_flock_busy(deploy_harness.lock_path)
         os.kill(daemon_pid, signal.SIGTERM)
     finally:
@@ -944,7 +1169,6 @@ def test_full_all_managed_normal_deploy_without_pm2_names_env(tmp_path):
         max_proc = harness.start_managed_listener("max_se13639182_bot_legacy")
         expected_rev = harness.head_short()
 
-        # Omit PROD_PM2_NAMES so deploy_prod.sh resolves all 17 managed instances canonically.
         result = harness.run_deploy(pm2_names=None)
 
         assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
@@ -955,14 +1179,24 @@ def test_full_all_managed_normal_deploy_without_pm2_names_env(tmp_path):
         assert "verification=ok" in result.stdout
         assert "Deploy complete." in result.stdout
         assert (harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == expected_rev
+        assert json.loads(harness.deploy_state_path.read_text(encoding="utf-8"))["state"] == "completed"
         assert tg_proc.poll() is None
         assert max_proc.poll() is None
+
+        # Consecutive clean deploy after completed state succeeds cleanly.
+        second = harness.run_deploy(pm2_names=None)
+        assert second.returncode == 0, f"stdout={second.stdout}\nstderr={second.stderr}"
     finally:
         harness.close()
 
 
-def test_rename_cutover_deploy_with_real_legacy_listener(deploy_harness):
-    legacy_proc = deploy_harness.start_managed_listener("tg_autobusbusbot_new", as_legacy=True)
+def test_rename_cutover_deploy_with_real_legacy_listener_without_bot_instance_id(deploy_harness):
+    # Real legacy pre-cutover process may not have BOT_INSTANCE_ID set yet.
+    legacy_proc = deploy_harness.start_managed_listener(
+        "tg_autobusbusbot_new",
+        as_legacy=True,
+        omit_legacy_instance_id=True,
+    )
     expected_rev = deploy_harness.head_short()
 
     result = deploy_harness.run_deploy(
@@ -974,31 +1208,35 @@ def test_rename_cutover_deploy_with_real_legacy_listener(deploy_harness):
     assert "cutover_preflight=ok pm2=tg_autobusbusbot_new state=ready_for_cutover" in result.stdout
     assert "port_preflight=ok checked=1" in result.stdout
     assert "cutover=ok pm2=tg_autobusbusbot_new result=migrated" in result.stdout
+    assert "deploy_state=ok phase=completed" in result.stdout
     assert "Deploy complete." in result.stdout
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == expected_rev
     assert "v1-candidate" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
 
-    # Legacy process deleted after verification; canonical process now present and online.
     final_state = deploy_harness.load_pm2_state()
     assert "tg_autobusbusbot_new" in final_state
     assert "psy5d_new" not in final_state
-    assert legacy_proc.poll() is None  # Port safety did not kill it; fake pm2 managed lifecycle.
+    assert legacy_proc.poll() is None
     assert not _is_flock_busy(deploy_harness.lock_path)
 
 
 # =============================================================================
-# 3. Server-side serialization: two concurrent deploys (normal+normal, normal+rename)
+# 4. Canonical lock serialization across modes, operator clones, and path aliases
 # =============================================================================
 
 
 @pytest.mark.parametrize("second_mode", ["normal", "rename"])
 @pytest.mark.parametrize("hold_phase", ["preflight", "pm2"])
-def test_concurrent_deploys_blocked_by_unified_server_lock(
+def test_canonical_lock_blocks_concurrent_deploys_including_symlink_alias_and_env_override(
     deploy_harness,
     second_mode,
     hold_phase,
 ):
     deploy_harness.start_managed_listener("tg_autobusbusbot_new")
+
+    # Create a symlink alias to REMOTE_DIR to prove path aliases share ONE canonical lock.
+    alias_dir = deploy_harness.root / "alias_to_newbots"
+    alias_dir.symlink_to(deploy_harness.remote_dir)
 
     hold_file = deploy_harness.root / f"hold_{hold_phase}.flag"
     entered_file = deploy_harness.root / f"entered_{hold_phase}.flag"
@@ -1016,40 +1254,42 @@ def test_concurrent_deploys_blocked_by_unified_server_lock(
         }
     )
 
-    # Start deploy #1 and pause while holding the VPS flock (either in preflight or PM2).
     first = deploy_harness.spawn_deploy(
         pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
         extra_env=extra_env,
     )
     try:
         _wait_for_path(entered_file, timeout=10.0)
         assert _is_flock_busy(deploy_harness.lock_path)
         if hold_phase == "preflight":
-            # Lock already covers preflight BEFORE any production files are modified.
             assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
 
-        # Record PM2 calls count before concurrent second deploy starts.
         calls_before_second = len(deploy_harness.read_pm2_calls())
 
-        # Concurrent deploy #2 from a SEPARATE operator clone (proving the lock
-        # lives on the VPS rather than the operator's machine) in either normal
-        # or rename mode must fail-closed on the SAME server lock without
-        # touching REMOTE_DIR or PM2!
+        # Concurrent deploy #2 from a SEPARATE operator clone using a SYMLINK ALIAS
+        # and attempting to pass a rogue PROD_REMOTE_LOCK_PATH must still hit the
+        # EXACT SAME canonical lock inode on VPS!
         second_operator_repo = deploy_harness.clone_second_operator_repo()
         second = deploy_harness.run_deploy(
             pm2_names="tg_autobusbusbot_new",
             allow_rename=(second_mode == "rename"),
+            allow_partial_shared_reload=(second_mode == "normal"),
             repo_dir=second_operator_repo,
+            extra_env={
+                "PROD_REMOTE_DIR": f"{alias_dir}/",
+                "PROD_REMOTE_LOCK_PATH": str(deploy_harness.root / "bypass.lock"),
+            },
         )
         assert second.returncode == 75
         assert "deploy_lock=busy" in second.stderr
-        assert "Refusing concurrent deploy" in second.stderr
+        assert str(deploy_harness.lock_path) in second.stderr
+        assert not (deploy_harness.root / "bypass.lock").exists()
         assert len(deploy_harness.read_pm2_calls()) == calls_before_second
         if hold_phase == "preflight":
             assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
             assert "v0-old-prod" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
 
-        # Release deploy #1 and confirm clean completion.
         hold_file.unlink()
         first_stdout, first_stderr = first.communicate(timeout=15.0)
         assert first.returncode == 0, f"stdout={first_stdout}\nstderr={first_stderr}"
@@ -1061,24 +1301,430 @@ def test_concurrent_deploys_blocked_by_unified_server_lock(
             os.killpg(first.pid, signal.SIGKILL)
             first.wait(timeout=5.0)
 
-    assert not _is_flock_busy(deploy_harness.lock_path)
+    _wait_for_flock_free(deploy_harness.lock_path)
 
 
 # =============================================================================
-# 4. SSH disconnect / abrupt crash releases kernel flock & allows clean re-run
+# 5. CRITICAL FAULT-INJECTION: SIGKILL of server controller across ALL 5 stages
 # =============================================================================
 
 
-@pytest.mark.parametrize("kill_sig", [signal.SIGHUP, signal.SIGTERM, signal.SIGKILL])
-def test_ssh_interruption_releases_lock_and_allows_clean_rerun(deploy_harness, kill_sig):
+def test_interruption_stage1_sigkill_during_archive_receipt_releases_lock_and_allows_rerun(
+    deploy_harness,
+):
     deploy_harness.start_managed_listener("tg_autobusbusbot_new")
+    hold_file = deploy_harness.root / "hold_stream.flag"
+    entered_file = deploy_harness.root / "entered_stream.flag"
+    hold_file.write_text("hold\n", encoding="utf-8")
 
+    first = deploy_harness.spawn_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+        extra_env={
+            "TEST_SSH_HOLD_STREAM_FILE": str(hold_file),
+            "TEST_SSH_ENTERED_STREAM_FILE": str(entered_file),
+        },
+    )
+    try:
+        _wait_for_path(entered_file, timeout=10.0)
+        # Wait until remote bootstrap has written its PID to canonical lock file.
+        deadline = time.monotonic() + 5.0
+        bootstrap_pid = None
+        while time.monotonic() < deadline:
+            if deploy_harness.lock_path.exists():
+                raw = deploy_harness.lock_path.read_text(encoding="utf-8").strip()
+                if raw:
+                    bootstrap_pid = int(json.loads(raw)["pid"])
+                    break
+            time.sleep(0.05)
+        assert bootstrap_pid is not None
+        assert _is_flock_busy(deploy_harness.lock_path)
+
+        # SIGKILL specifically the remote bootstrap PID mid-archive-stream.
+        os.kill(bootstrap_pid, signal.SIGKILL)
+        _wait_for_pid_exit(bootstrap_pid, timeout=5.0)
+        hold_file.unlink(missing_ok=True)
+        first.wait(timeout=5.0)
+    finally:
+        hold_file.unlink(missing_ok=True)
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=5.0)
+
+    _wait_for_flock_free(deploy_harness.lock_path)
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
+    assert "v0-old-prod" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
+    assert not deploy_harness.deploy_state_path.exists()
+
+    # Clean re-run acquires lock, purges stale stage dir safely under lock, and succeeds!
+    rerun = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
+    assert rerun.returncode == 0, f"stdout={rerun.stdout}\nstderr={rerun.stderr}"
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == deploy_harness.head_short()
+    assert list(deploy_harness.vps_base.glob(f"{deploy_harness.stage_prefix}*")) == []
+
+
+def test_interruption_stage2_sigkill_server_bash_during_preflight_keeps_lock_until_worker_exits(
+    deploy_harness,
+):
+    deploy_harness.start_managed_listener("tg_autobusbusbot_new")
     hold_file = deploy_harness.root / "hold_preflight.flag"
     entered_file = deploy_harness.root / "entered_preflight.flag"
     hold_file.write_text("hold\n", encoding="utf-8")
 
     first = deploy_harness.spawn_deploy(
         pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+        extra_env={
+            "TEST_HOLD_ON_PREFLIGHT_PORTS": str(hold_file),
+            "TEST_ENTERED_PREFLIGHT_PORTS": str(entered_file),
+        },
+    )
+    worker_pid: int | None = None
+    try:
+        _wait_for_path(entered_file, timeout=10.0)
+        info = json.loads(entered_file.read_text(encoding="utf-8"))
+        worker_pid = int(info["pid"])
+        server_bash_pid = int(info["ppid"])
+        lock_meta = json.loads(deploy_harness.lock_path.read_text(encoding="utf-8"))
+        # Confirm bootstrap exec'd into bash in-place (same PID) and worker is a distinct child.
+        assert server_bash_pid == int(lock_meta["pid"])
+        assert worker_pid != server_bash_pid
+
+        # SIGKILL ONLY the server bash controller while preflight worker stays alive!
+        os.kill(server_bash_pid, signal.SIGKILL)
+        _wait_for_pid_exit(server_bash_pid, timeout=5.0)
+        assert _is_pid_alive(worker_pid)
+
+        # CRITICAL INVARIANT: While old preflight worker is still alive,
+        # flock MUST remain held and Deploy #2 MUST be blocked!
+        assert _is_flock_busy(deploy_harness.lock_path)
+        second_repo = deploy_harness.clone_second_operator_repo("stage2")
+        second = deploy_harness.run_deploy(
+            pm2_names="tg_autobusbusbot_new",
+            allow_partial_shared_reload=True,
+            repo_dir=second_repo,
+        )
+        assert second.returncode == 75
+        assert "deploy_lock=busy" in second.stderr
+
+        # Now release old worker and verify lock releases cleanly.
+        hold_file.unlink()
+        _wait_for_pid_exit(worker_pid, timeout=5.0)
+        first.wait(timeout=5.0)
+    finally:
+        hold_file.unlink(missing_ok=True)
+        if worker_pid is not None and _is_pid_alive(worker_pid):
+            try:
+                os.kill(worker_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=5.0)
+
+    _wait_for_flock_free(deploy_harness.lock_path)
+    # Interruption happened BEFORE apply-archive -> production untouched, state clean.
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
+    assert "v0-old-prod" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
+    assert not deploy_harness.deploy_state_path.exists()
+
+    # Subsequent deploy succeeds cleanly!
+    rerun = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
+    assert rerun.returncode == 0, f"stdout={rerun.stdout}\nstderr={rerun.stderr}"
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == deploy_harness.head_short()
+
+
+@pytest.mark.parametrize("kill_worker_too", [False, True])
+def test_interruption_stage3_sigkill_server_bash_during_apply_archive_blocks_concurrent_and_flags_incomplete(
+    deploy_harness,
+    kill_worker_too,
+):
+    """Exact regression proof for Blocker #1 & #2:
+
+    SIGKILLs the server bash controller directly while apply-archive is alive mid-mutation.
+    Proves:
+    1) SECOND_LOCK_ACQUIRED=False while apply-archive is alive (zero concurrent mutation).
+    2) After apply-archive exits (whether finishing or also SIGKILL'd mid-write),
+       deploy_state.json records an incomplete deploy (archive_applied or applying_archive).
+    3) Blind re-run fails closed (exit 76, incomplete_deploy=detected) with NO false SUCCESS.
+    """
+    deploy_harness.start_managed_listener("tg_autobusbusbot_new")
+    hold_file = deploy_harness.root / "hold_apply.flag"
+    entered_file = deploy_harness.root / "entered_apply.flag"
+    hold_file.write_text("hold\n", encoding="utf-8")
+
+    first = deploy_harness.spawn_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+        extra_env={
+            "TEST_HOLD_MID_APPLY_FILE": str(hold_file),
+            "TEST_ENTERED_MID_APPLY_FILE": str(entered_file),
+        },
+    )
+    worker_pid: int | None = None
+    try:
+        _wait_for_path(entered_file, timeout=10.0)
+        info = json.loads(entered_file.read_text(encoding="utf-8"))
+        worker_pid = int(info["pid"])
+        server_bash_pid = int(info["ppid"])
+        assert worker_pid != server_bash_pid
+
+        # State file was ALREADY recorded as applying_archive before first byte wrote to REMOTE_DIR!
+        state_mid = json.loads(deploy_harness.deploy_state_path.read_text(encoding="utf-8"))
+        assert state_mid["state"] == "applying_archive"
+
+        # SIGKILL ONLY the server bash controller while apply-archive is STILL ALIVE!
+        os.kill(server_bash_pid, signal.SIGKILL)
+        _wait_for_pid_exit(server_bash_pid, timeout=5.0)
+        assert _is_pid_alive(worker_pid)
+
+        # CRITICAL INVARIANT: SECOND_LOCK_ACQUIRED MUST BE FALSE while apply-archive lives!
+        assert _is_flock_busy(deploy_harness.lock_path)
+        second_repo = deploy_harness.clone_second_operator_repo("stage3_concurrent")
+        second = deploy_harness.run_deploy(
+            pm2_names="tg_autobusbusbot_new",
+            allow_partial_shared_reload=True,
+            repo_dir=second_repo,
+        )
+        assert second.returncode == 75
+        assert "deploy_lock=busy" in second.stderr
+
+        if kill_worker_too:
+            # Simulate hard crash killing apply-archive mid-write too.
+            os.kill(worker_pid, signal.SIGKILL)
+            _wait_for_pid_exit(worker_pid, timeout=5.0)
+            expected_incomplete_state = "applying_archive"
+        else:
+            # Let apply-archive finish writing files after bash died (PM2 reload never ran).
+            hold_file.unlink()
+            _wait_for_pid_exit(worker_pid, timeout=5.0)
+            expected_incomplete_state = "archive_applied"
+        first.wait(timeout=5.0)
+    finally:
+        hold_file.unlink(missing_ok=True)
+        if worker_pid is not None and _is_pid_alive(worker_pid):
+            try:
+                os.kill(worker_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=5.0)
+
+    _wait_for_flock_free(deploy_harness.lock_path)
+    assert not any(call and call[0] == "startOrReload" for call in deploy_harness.read_pm2_calls())
+
+    # Verify actual on-disk file & REVISION state matches exact interruption point
+    # and prove no late mutations happen after flock is released.
+    if kill_worker_too:
+        assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
+        assert "v0-old-prod" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
+    else:
+        assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == deploy_harness.head_short()
+        assert "v1-candidate" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
+
+    snapshot_main_after_exit = (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
+    snapshot_rev_after_exit = (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8")
+
+    persisted_state = json.loads(deploy_harness.deploy_state_path.read_text(encoding="utf-8"))
+    assert persisted_state["state"] == expected_incomplete_state
+
+    # Blind re-run MUST fail closed and diagnose incomplete deploy without mutating files or PM2!
+    calls_before_rerun = len(deploy_harness.read_pm2_calls())
+    third_repo = deploy_harness.clone_second_operator_repo("stage3_rerun")
+    rerun = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+        repo_dir=third_repo,
+    )
+    assert rerun.returncode == 76
+    assert "incomplete_deploy=detected" in rerun.stderr
+    assert expected_incomplete_state in rerun.stderr
+    assert len(deploy_harness.read_pm2_calls()) == calls_before_rerun
+    assert (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8") == snapshot_main_after_exit
+    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8") == snapshot_rev_after_exit
+
+
+@pytest.mark.parametrize("mode", ["normal", "rename"])
+def test_interruption_stage4_sigkill_server_bash_during_pm2_or_cutover_blocks_concurrent_and_flags_incomplete(
+    deploy_harness,
+    mode,
+):
+    deploy_harness.start_managed_listener(
+        "tg_autobusbusbot_new",
+        as_legacy=(mode == "rename"),
+        omit_legacy_instance_id=(mode == "rename"),
+    )
+    hold_file = deploy_harness.root / f"hold_pm2_{mode}.flag"
+    entered_file = deploy_harness.root / f"entered_pm2_{mode}.flag"
+    daemon_pid_file = deploy_harness.root / f"pm2_daemon_{mode}.pid"
+    hold_file.write_text("hold\n", encoding="utf-8")
+
+    first = deploy_harness.spawn_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_rename=(mode == "rename"),
+        allow_partial_shared_reload=(mode == "normal"),
+        extra_env={
+            "TEST_PM2_HOLD_FILE": str(hold_file),
+            "TEST_PM2_ENTERED_FILE": str(entered_file),
+            "TEST_PM2_SPAWN_DETACHED_DAEMON": str(daemon_pid_file),
+        },
+    )
+    pm2_pid: int | None = None
+    guard_pid: int | None = None
+    try:
+        _wait_for_path(entered_file, timeout=10.0)
+        pm2_info = json.loads(entered_file.read_text(encoding="utf-8"))
+        pm2_pid = int(pm2_info["pid"])
+        guard_pid = int(pm2_info["ppid"])  # run-pm2 (normal) or cutover_bot_instance.py (rename)
+        lock_meta = json.loads(deploy_harness.lock_path.read_text(encoding="utf-8"))
+        server_bash_pid = int(lock_meta["pid"])
+        assert server_bash_pid != guard_pid
+        assert guard_pid != pm2_pid
+
+        # SIGKILL ONLY the server bash controller while run-pm2 / cutover is actively running pm2!
+        os.kill(server_bash_pid, signal.SIGKILL)
+        _wait_for_pid_exit(server_bash_pid, timeout=5.0)
+        assert _is_pid_alive(guard_pid)
+        assert _is_pid_alive(pm2_pid)
+
+        # While run-pm2 / cutover is alive waiting on pm2, flock MUST remain held!
+        assert _is_flock_busy(deploy_harness.lock_path)
+        second_repo = deploy_harness.clone_second_operator_repo(f"stage4_{mode}")
+        second = deploy_harness.run_deploy(
+            pm2_names="tg_autobusbusbot_new",
+            allow_rename=(mode == "rename"),
+            allow_partial_shared_reload=(mode == "normal"),
+            repo_dir=second_repo,
+        )
+        assert second.returncode == 75
+        assert "deploy_lock=busy" in second.stderr
+
+        # Release pm2 so run-pm2 / cutover finishes and exits.
+        hold_file.unlink()
+        _wait_for_pid_exit(guard_pid, timeout=10.0)
+        first.wait(timeout=5.0)
+    finally:
+        hold_file.unlink(missing_ok=True)
+        for pid in (pm2_pid, guard_pid):
+            if pid is not None and _is_pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=5.0)
+        if daemon_pid_file.exists():
+            try:
+                os.kill(int(daemon_pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+            except OSError:
+                pass
+
+    # Lock is released once guard exits (detached PM2 daemon does NOT hold flock!),
+    # and state is explicitly marked incomplete so blind re-run is blocked!
+    _wait_for_flock_free(deploy_harness.lock_path)
+    expected_phase = "reloading_pm2" if mode == "normal" else "cutting_over"
+    persisted = json.loads(deploy_harness.deploy_state_path.read_text(encoding="utf-8"))
+    assert persisted["state"] == expected_phase
+
+    rerun = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_rename=(mode == "rename"),
+        allow_partial_shared_reload=(mode == "normal"),
+    )
+    assert rerun.returncode == 76
+    assert "incomplete_deploy=detected" in rerun.stderr
+    assert expected_phase in rerun.stderr
+
+
+def test_interruption_stage5_sigkill_server_bash_during_final_verification_blocks_concurrent_and_flags_incomplete(
+    deploy_harness,
+):
+    deploy_harness.start_managed_listener("tg_autobusbusbot_new")
+    hold_file = deploy_harness.root / "hold_verify.flag"
+    entered_file = deploy_harness.root / "entered_verify.flag"
+    hold_file.write_text("hold\n", encoding="utf-8")
+
+    first = deploy_harness.spawn_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+        extra_env={
+            "TEST_HOLD_ON_FINAL_VERIFY": str(hold_file),
+            "TEST_ENTERED_FINAL_VERIFY": str(entered_file),
+        },
+    )
+    verifier_pid: int | None = None
+    try:
+        _wait_for_path(entered_file, timeout=10.0)
+        info = json.loads(entered_file.read_text(encoding="utf-8"))
+        verifier_pid = int(info["pid"])
+        server_bash_pid = int(info["ppid"])
+        assert verifier_pid != server_bash_pid
+
+        # SIGKILL ONLY server bash while verify_prod_runtime.py is actively verifying!
+        os.kill(server_bash_pid, signal.SIGKILL)
+        _wait_for_pid_exit(server_bash_pid, timeout=5.0)
+        assert _is_pid_alive(verifier_pid)
+
+        # Lock MUST stay held while verifier is still running!
+        assert _is_flock_busy(deploy_harness.lock_path)
+        second_repo = deploy_harness.clone_second_operator_repo("stage5")
+        second = deploy_harness.run_deploy(
+            pm2_names="tg_autobusbusbot_new",
+            allow_partial_shared_reload=True,
+            repo_dir=second_repo,
+        )
+        assert second.returncode == 75
+        assert "deploy_lock=busy" in second.stderr
+
+        # Release verifier; mark-phase completed never executes because bash died!
+        hold_file.unlink()
+        _wait_for_pid_exit(verifier_pid, timeout=10.0)
+        first.wait(timeout=5.0)
+    finally:
+        hold_file.unlink(missing_ok=True)
+        if verifier_pid is not None and _is_pid_alive(verifier_pid):
+            try:
+                os.kill(verifier_pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.wait(timeout=5.0)
+
+    _wait_for_flock_free(deploy_harness.lock_path)
+    persisted = json.loads(deploy_harness.deploy_state_path.read_text(encoding="utf-8"))
+    assert persisted["state"] == "verifying_runtime"
+
+    rerun = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
+    assert rerun.returncode == 76
+    assert "incomplete_deploy=detected" in rerun.stderr
+    assert "verifying_runtime" in rerun.stderr
+
+
+@pytest.mark.parametrize("kill_sig", [signal.SIGHUP, signal.SIGTERM])
+def test_ssh_session_signal_during_preflight_releases_lock_and_allows_clean_rerun(
+    deploy_harness,
+    kill_sig,
+):
+    deploy_harness.start_managed_listener("tg_autobusbusbot_new")
+    hold_file = deploy_harness.root / "hold_sig.flag"
+    entered_file = deploy_harness.root / "entered_sig.flag"
+    hold_file.write_text("hold\n", encoding="utf-8")
+
+    first = deploy_harness.spawn_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
         extra_env={
             "TEST_HOLD_ON_PREFLIGHT_PORTS": str(hold_file),
             "TEST_ENTERED_PREFLIGHT_PORTS": str(entered_file),
@@ -1087,58 +1733,54 @@ def test_ssh_interruption_releases_lock_and_allows_clean_rerun(deploy_harness, k
     try:
         _wait_for_path(entered_file, timeout=10.0)
         assert _is_flock_busy(deploy_harness.lock_path)
-
-        # Simulate abrupt SSH disconnect / crash by killing the entire deploy process group.
         os.killpg(first.pid, kill_sig)
         first.wait(timeout=5.0)
     finally:
-        if hold_file.exists():
-            hold_file.unlink()
+        hold_file.unlink(missing_ok=True)
 
-    # Wait briefly for OS kernel to reap process & release flock.
-    deadline = time.monotonic() + 3.0
-    while _is_flock_busy(deploy_harness.lock_path) and time.monotonic() < deadline:
-        time.sleep(0.05)
-
-    assert not _is_flock_busy(deploy_harness.lock_path)
-    # Preflight was interrupted BEFORE apply-archive: production untouched!
+    _wait_for_flock_free(deploy_harness.lock_path)
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
     assert "v0-old-prod" in (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
-    assert not any(call and call[0] == "startOrReload" for call in deploy_harness.read_pm2_calls())
 
-    # Immediate re-run acquires lock cleanly, purges any stale SIGKILL stage dirs, and succeeds!
-    rerun = deploy_harness.run_deploy(pm2_names="tg_autobusbusbot_new")
+    rerun = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
     assert rerun.returncode == 0, f"stdout={rerun.stdout}\nstderr={rerun.stderr}"
-    assert "Deploy complete." in rerun.stdout
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == deploy_harness.head_short()
-    assert list(deploy_harness.vps_base.glob("tgpsychobot-deploy-stage-*")) == []
 
 
 # =============================================================================
-# 5. Preflight failures leave REMOTE_DIR, REVISION, and PM2 completely untouched
+# 6. Preflight failures & corrupted/incomplete artifacts leave production untouched
 # =============================================================================
 
 
 def test_preflight_steady_state_failure_does_not_mutate_production(deploy_harness):
-    # Put target bot in legacy state so --steady-state fails in normal mode.
     deploy_harness.start_managed_listener("tg_autobusbusbot_new", as_legacy=True)
     before_main = (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
 
-    result = deploy_harness.run_deploy(pm2_names="tg_autobusbusbot_new")
+    result = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
 
     assert result.returncode != 0
     assert "Refusing normal deploy: finish the rolling migration" in result.stderr
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
     assert (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8") == before_main
     assert not any(call and call[0] == "startOrReload" for call in deploy_harness.read_pm2_calls())
-    assert list(deploy_harness.vps_base.glob("tgpsychobot-deploy-stage-*")) == []
+    assert not deploy_harness.deploy_state_path.exists()
+    assert list(deploy_harness.vps_base.glob(f"{deploy_harness.stage_prefix}*")) == []
 
 
 def test_preflight_py_compile_syntax_error_does_not_mutate_production(deploy_harness):
     deploy_harness.commit_and_push_change("broken_syntax.py", "def broken(:\n    pass\n", "add syntax error")
     before_main = (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
 
-    result = deploy_harness.run_deploy(pm2_names="tg_autobusbusbot_new")
+    result = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
 
     assert result.returncode != 0
     assert "SyntaxError" in result.stderr
@@ -1149,7 +1791,6 @@ def test_preflight_py_compile_syntax_error_does_not_mutate_production(deploy_har
 
 
 def test_preflight_missing_runtime_secret_does_not_mutate_production(deploy_harness):
-    # Remove target bot token from runtime.env.
     filtered = [
         line
         for line in deploy_harness.runtime_env_path.read_text(encoding="utf-8").splitlines()
@@ -1158,7 +1799,10 @@ def test_preflight_missing_runtime_secret_does_not_mutate_production(deploy_harn
     deploy_harness.runtime_env_path.write_text("\n".join(filtered) + "\n", encoding="utf-8")
     before_main = (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8")
 
-    result = deploy_harness.run_deploy(pm2_names="tg_autobusbusbot_new")
+    result = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
 
     assert result.returncode != 0
     assert "missing_runtime_secret:TELEGRAM_AUTOBUSBUSBOT_TOKEN" in result.stdout
@@ -1168,7 +1812,6 @@ def test_preflight_missing_runtime_secret_does_not_mutate_production(deploy_harn
 
 
 def test_preflight_cutover_failure_in_rename_mode_does_not_mutate_production(deploy_harness):
-    # Put BOTH canonical and legacy processes online -> cutover preflight must reject BEFORE apply!
     state = deploy_harness.load_pm2_state()
     legacy = json.loads(json.dumps(state["tg_autobusbusbot_new"]))
     legacy["name"] = "psy5d_new"
@@ -1183,11 +1826,6 @@ def test_preflight_cutover_failure_in_rename_mode_does_not_mutate_production(dep
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
     assert (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8") == before_main
     assert not any(call and call[0] in ("stop", "startOrReload", "delete") for call in deploy_harness.read_pm2_calls())
-
-
-# =============================================================================
-# 6. Corrupted or incomplete release artifacts fail-closed without mutation
-# =============================================================================
 
 
 @pytest.mark.parametrize(
@@ -1206,6 +1844,7 @@ def test_corrupted_or_truncated_stream_rejected_before_mutating_remote_dir(
 
     result = deploy_harness.run_deploy(
         pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
         extra_env={"TEST_SSH_CORRUPT_MODE": corrupt_mode},
     )
 
@@ -1215,44 +1854,38 @@ def test_corrupted_or_truncated_stream_rejected_before_mutating_remote_dir(
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
     assert (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8") == before_main
     assert deploy_harness.read_pm2_calls() == []
-    assert list(deploy_harness.vps_base.glob("tgpsychobot-deploy-stage-*")) == []
+    assert not _is_flock_busy(deploy_harness.lock_path)
+    assert list(deploy_harness.vps_base.glob(f"{deploy_harness.stage_prefix}*")) == []
 
 
-def test_incomplete_or_traversal_tar_archives_fail_closed(tmp_path):
-    # Incomplete archive missing required files.
+def test_incomplete_traversal_and_wrong_commit_archives_fail_closed(tmp_path):
     incomplete_tar = tmp_path / "incomplete.tar.gz"
     with tarfile.open(incomplete_tar, "w:gz") as archive:
         data = b"print('ok')\n"
         info = tarfile.TarInfo("main.py")
         info.size = len(data)
         archive.addfile(info, io.BytesIO(data))
-
     with pytest.raises(deploy_safety.DeploySafetyError, match="missing_required_archive_files"):
         deploy_safety.inspect_archive(incomplete_tar)
 
-    # Path traversal archive.
     traversal_tar = tmp_path / "traversal.tar.gz"
     with tarfile.open(traversal_tar, "w:gz") as archive:
         data = b"evil\n"
         info = tarfile.TarInfo("../escape.py")
         info.size = len(data)
         archive.addfile(info, io.BytesIO(data))
-
     with pytest.raises(deploy_safety.DeploySafetyError, match="path_traversal_tar_member"):
         deploy_safety.inspect_archive(traversal_tar)
 
-    # Symlink escaping target directory.
     symlink_tar = tmp_path / "symlink.tar.gz"
     with tarfile.open(symlink_tar, "w:gz") as archive:
         info = tarfile.TarInfo("evil_link")
         info.type = tarfile.SYMTYPE
         info.linkname = "/etc/passwd"
         archive.addfile(info)
-
     with pytest.raises(deploy_safety.DeploySafetyError, match="unsafe_tar_symlink"):
         deploy_safety.inspect_archive(symlink_tar)
 
-    # Archive missing or mismatching git commit PAX header fails closed when full SHA is verified.
     non_git_tar = tmp_path / "non_git.tar.gz"
     with tarfile.open(non_git_tar, "w:gz") as archive:
         for req in deploy_safety.required_archive_files("ecosystem.config.js"):
@@ -1260,16 +1893,12 @@ def test_incomplete_or_traversal_tar_archives_fail_closed(tmp_path):
             info = tarfile.TarInfo(req)
             info.size = len(payload)
             archive.addfile(info, io.BytesIO(payload))
-
     with pytest.raises(deploy_safety.DeploySafetyError, match="archive_commit_mismatch"):
-        deploy_safety.inspect_archive(
-            non_git_tar,
-            expected_full_sha="a" * 40,
-        )
+        deploy_safety.inspect_archive(non_git_tar, expected_full_sha="a" * 40)
 
 
 # =============================================================================
-# 7. Port conflicts (foreign process, unmanaged bot, other managed bot, inspection fail)
+# 7. Fail-closed port conflicts & strict owner verification (Remark #6)
 # =============================================================================
 
 
@@ -1282,7 +1911,6 @@ def test_foreign_process_port_conflict_fails_closed_without_killing_process(
         e for e in deploy_harness.registry["instances"] if e["pm2_name"] == "tg_autobusbusbot_new"
     )
     if allow_rename:
-        # Prepare legacy PM2 entry so cutover preflight passes and reaches port check.
         state = deploy_harness.load_pm2_state()
         legacy = state.pop("tg_autobusbusbot_new")
         legacy["name"] = "psy5d_new"
@@ -1295,17 +1923,14 @@ def test_foreign_process_port_conflict_fails_closed_without_killing_process(
     result = deploy_harness.run_deploy(
         pm2_names="tg_autobusbusbot_new",
         allow_rename=allow_rename,
+        allow_partial_shared_reload=(not allow_rename),
     )
 
     assert result.returncode != 0
     assert "port_preflight=failed" in result.stdout
     assert "port_conflict_foreign_process:tg_autobusbusbot_new" in result.stdout
-
-    # Foreign process MUST remain alive and accepting connections!
     assert foreign_proc.poll() is None
     _wait_for_port_accepting(target_entry["port"], timeout=1.0)
-
-    # Production directory, REVISION, and PM2 lifecycle untouched!
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
     assert (deploy_harness.remote_dir / "main.py").read_text(encoding="utf-8") == before_main
     assert not any(call and call[0] in ("stop", "startOrReload", "delete") for call in deploy_harness.read_pm2_calls())
@@ -1330,7 +1955,10 @@ def test_unmanaged_pm2_bot_on_target_port_fails_closed_without_killing(deploy_ha
     }
     deploy_harness.save_pm2_state(state)
 
-    result = deploy_harness.run_deploy(pm2_names="tg_autobusbusbot_new")
+    result = deploy_harness.run_deploy(
+        pm2_names="tg_autobusbusbot_new",
+        allow_partial_shared_reload=True,
+    )
 
     assert result.returncode != 0
     assert "port_conflict_unmanaged_pm2:tg_autobusbusbot_new" in result.stdout
@@ -1339,50 +1967,176 @@ def test_unmanaged_pm2_bot_on_target_port_fails_closed_without_killing(deploy_ha
     assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
 
 
-def test_port_safety_unit_fail_closed_cases(deploy_harness):
+def test_port_safety_strict_fail_closed_matrix(deploy_harness, tmp_path):
     registry = deploy_harness.registry
     apps = deploy_safety.load_ecosystem_apps(deploy_harness.repo_dir / "ecosystem.config.js")
-    target_port = next(
-        e["port"] for e in registry["instances"] if e["pm2_name"] == "tg_autobusbusbot_new"
+    tg_port = next(e["port"] for e in registry["instances"] if e["pm2_name"] == "tg_autobusbusbot_new")
+    max_port = next(
+        e["port"] for e in registry["instances"] if e["pm2_name"] == "max_se13639182_bot_legacy"
     )
     snapshot = deploy_harness.load_pm2_state()
 
     # 1. Both lsof and ss unavailable -> fail-closed.
     with pytest.raises(deploy_safety.DeploySafetyError, match="port_inspector_unavailable"):
-        deploy_safety.discover_tcp_listeners(target_port, which_fn=lambda _name: None)
+        deploy_safety.discover_tcp_listeners(tg_port, which_fn=lambda _name: None)
 
-    # 2. ss returns LISTEN socket without pid= (e.g. non-root permission gap) -> fail-closed.
-    def fake_ss_no_pid(cmd, **_kwargs):
-        return subprocess.CompletedProcess(
-            cmd,
-            0,
-            stdout=f"LISTEN 0 128 0.0.0.0:{target_port} 0.0.0.0:*\n",
-            stderr="",
-        )
-
+    # 2. ss returns LISTEN socket without pid= -> fail-closed.
     with pytest.raises(deploy_safety.DeploySafetyError, match="ss_listener_pid_inaccessible"):
         deploy_safety.discover_tcp_listeners(
-            target_port,
+            tg_port,
             which_fn=lambda name: "/usr/bin/ss" if name == "ss" else None,
-            run_fn=fake_ss_no_pid,
+            run_fn=lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd, 0, stdout=f"LISTEN 0 128 0.0.0.0:{tg_port} 0.0.0.0:*\n", stderr=""
+            ),
             loopback_probe_fn=lambda _p: False,
         )
 
-    # 3. lsof hides socket owned by another UID, but loopback TCP probe connects -> fail-closed!
-    def fake_lsof_empty(cmd, **_kwargs):
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
-
+    # 3. lsof hides socket owned by another UID, but loopback TCP probe connects -> fail-closed.
     with pytest.raises(deploy_safety.DeploySafetyError, match="unattributed_active_tcp_listener"):
         deploy_safety.discover_tcp_listeners(
-            target_port,
+            tg_port,
             which_fn=lambda name: "/usr/sbin/lsof" if name == "lsof" else None,
-            run_fn=fake_lsof_empty,
+            run_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
             loopback_probe_fn=lambda _p: True,
         )
 
-    # 4. Another managed PM2 instance owns the port -> fail-closed!
+    # 4. Unreadable /proc/<pid>/environ fails closed (no silent pass!).
+    fake_proc = tmp_path / "fake_proc"
+    pid_dir = fake_proc / "4242"
+    pid_dir.mkdir(parents=True)
+    (pid_dir / "status").write_text("Uid:\t1000\t1000\nPPid:\t1\n", encoding="utf-8")
+    (pid_dir / "cmdline").write_bytes(b"python\x00main.py\x00")
+    # Missing environ simulates unreadable /proc/<pid>/environ.
+    with pytest.raises(deploy_safety.DeploySafetyError, match="process_environ_unverifiable"):
+        deploy_safety.inspect_process(4242, proc_root=fake_proc)
+
+    # 5. Relative main.py or `-m max_messenger_bot.app` with missing cwd MUST fail closed!
+    own_tg_pid = snapshot["tg_autobusbusbot_new"]["pid"]
+    _, rel_cwd_errors = deploy_safety.verify_ports_safety(
+        registry,
+        apps,
+        ["tg_autobusbusbot_new"],
+        mode="normal",
+        remote_dir=deploy_harness.remote_dir,
+        snapshot_loader=lambda: snapshot,
+        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_tg_pid, source="lsof")],
+        process_inspector=lambda pid: deploy_safety.ProcessInfo(
+            pid=pid,
+            ppid=1,
+            uid=os.geteuid(),
+            user="tester",
+            argv=(sys.executable, "main.py"),
+            cmdline=f"{sys.executable} main.py",
+            cwd=None,
+            environ_routing={"APP_PORT": str(tg_port), "BOT_INSTANCE_ID": "tg_autobusbusbot_new"},
+            environ_available=True,
+        ),
+    )
+    assert any("port_owner_command_mismatch:tg_autobusbusbot_new" in err for err in rel_cwd_errors)
+
+    own_max_pid = snapshot["max_se13639182_bot_legacy"]["pid"]
+    _, max_cwd_errors = deploy_safety.verify_ports_safety(
+        registry,
+        apps,
+        ["max_se13639182_bot_legacy"],
+        mode="normal",
+        remote_dir=deploy_harness.remote_dir,
+        snapshot_loader=lambda: snapshot,
+        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_max_pid, source="lsof")],
+        process_inspector=lambda pid: deploy_safety.ProcessInfo(
+            pid=pid,
+            ppid=1,
+            uid=os.geteuid(),
+            user="tester",
+            argv=(sys.executable, "-m", "max_messenger_bot.app"),
+            cmdline=f"{sys.executable} -m max_messenger_bot.app",
+            cwd=None,
+            environ_routing={
+                "MAX_APP_PORT": str(max_port),
+                "BOT_INSTANCE_ID": "max_se13639182_bot_legacy",
+            },
+            environ_available=True,
+        ),
+    )
+    assert any("port_owner_command_mismatch:max_se13639182_bot_legacy" in err for err in max_cwd_errors)
+
+    # 6. Missing BOT_INSTANCE_ID in normal mode on Linux /proc fails closed,
+    #    while missing BOT_INSTANCE_ID on a real legacy process in rename mode (with matching APP_PORT) passes!
+    _, missing_id_errors = deploy_safety.verify_ports_safety(
+        registry,
+        apps,
+        ["tg_autobusbusbot_new"],
+        mode="normal",
+        remote_dir=deploy_harness.remote_dir,
+        snapshot_loader=lambda: snapshot,
+        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_tg_pid, source="ss")],
+        process_inspector=lambda pid: deploy_safety.ProcessInfo(
+            pid=pid,
+            ppid=1,
+            uid=os.geteuid(),
+            user="tester",
+            argv=(sys.executable, str(deploy_harness.remote_dir / "main.py")),
+            cmdline=f"{sys.executable} {deploy_harness.remote_dir / 'main.py'}",
+            cwd=str(deploy_harness.remote_dir),
+            environ_routing={"APP_PORT": str(tg_port)},
+            environ_available=True,
+        ),
+    )
+    assert any("port_owner_missing_instance_id:tg_autobusbusbot_new" in err for err in missing_id_errors)
+
+    legacy_snapshot = json.loads(json.dumps(snapshot))
+    legacy_proc = legacy_snapshot.pop("tg_autobusbusbot_new")
+    legacy_proc["name"] = "psy5d_new"
+    legacy_proc["pm2_env"]["env"].pop("BOT_INSTANCE_ID", None)
+    legacy_snapshot["psy5d_new"] = legacy_proc
+    _, legacy_ok_errors = deploy_safety.verify_ports_safety(
+        registry,
+        apps,
+        ["tg_autobusbusbot_new"],
+        mode="rename",
+        remote_dir=deploy_harness.remote_dir,
+        snapshot_loader=lambda: legacy_snapshot,
+        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_tg_pid, source="ss")],
+        process_inspector=lambda pid: deploy_safety.ProcessInfo(
+            pid=pid,
+            ppid=1,
+            uid=os.geteuid(),
+            user="tester",
+            argv=(sys.executable, str(deploy_harness.remote_dir / "main.py")),
+            cmdline=f"{sys.executable} {deploy_harness.remote_dir / 'main.py'}",
+            cwd=str(deploy_harness.remote_dir),
+            environ_routing={"APP_PORT": str(tg_port)},
+            environ_available=True,
+        ),
+    )
+    assert legacy_ok_errors == []
+
+    # 7. Missing APP_PORT in Linux /proc fails closed in both modes.
+    _, missing_port_env_errors = deploy_safety.verify_ports_safety(
+        registry,
+        apps,
+        ["tg_autobusbusbot_new"],
+        mode="normal",
+        remote_dir=deploy_harness.remote_dir,
+        snapshot_loader=lambda: snapshot,
+        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_tg_pid, source="ss")],
+        process_inspector=lambda pid: deploy_safety.ProcessInfo(
+            pid=pid,
+            ppid=1,
+            uid=os.geteuid(),
+            user="tester",
+            argv=(sys.executable, str(deploy_harness.remote_dir / "main.py")),
+            cmdline=f"{sys.executable} {deploy_harness.remote_dir / 'main.py'}",
+            cwd=str(deploy_harness.remote_dir),
+            environ_routing={"BOT_INSTANCE_ID": "tg_autobusbusbot_new"},
+            environ_available=True,
+        ),
+    )
+    assert any("port_owner_missing_port_env:tg_autobusbusbot_new" in err for err in missing_port_env_errors)
+
+    # 8. Another managed PM2 instance owns the port -> fail-closed.
     other_pid = snapshot["tg_someonewithyou01_bot_new"]["pid"]
-    _, errors = deploy_safety.verify_ports_safety(
+    _, other_mgr_errors = deploy_safety.verify_ports_safety(
         registry,
         apps,
         ["tg_autobusbusbot_new"],
@@ -1398,13 +2152,13 @@ def test_port_safety_unit_fail_closed_cases(deploy_harness):
             argv=(sys.executable, str(deploy_harness.remote_dir / "main.py")),
             cmdline=f"{sys.executable} {deploy_harness.remote_dir / 'main.py'}",
             cwd=str(deploy_harness.remote_dir),
-            environ_routing={},
+            environ_routing={"APP_PORT": str(tg_port), "BOT_INSTANCE_ID": "tg_autobusbusbot_new"},
+            environ_available=True,
         ),
     )
-    assert any("port_conflict_other_managed_pm2:tg_autobusbusbot_new" in err for err in errors)
+    assert any("port_conflict_other_managed_pm2:tg_autobusbusbot_new" in err for err in other_mgr_errors)
 
-    # 5. Listener matches PM2 PID, but OS command line is NOT main.py (e.g. recycled PID) -> fail-closed!
-    own_pid = snapshot["tg_autobusbusbot_new"]["pid"]
+    # 9. Listener matches PM2 PID, but OS command line is nginx (recycled PID) -> fail-closed.
     _, cmd_errors = deploy_safety.verify_ports_safety(
         registry,
         apps,
@@ -1412,7 +2166,7 @@ def test_port_safety_unit_fail_closed_cases(deploy_harness):
         mode="normal",
         remote_dir=deploy_harness.remote_dir,
         snapshot_loader=lambda: snapshot,
-        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_pid, source="lsof")],
+        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_tg_pid, source="lsof")],
         process_inspector=lambda pid: deploy_safety.ProcessInfo(
             pid=pid,
             ppid=1,
@@ -1421,40 +2175,8 @@ def test_port_safety_unit_fail_closed_cases(deploy_harness):
             argv=("/usr/sbin/nginx", "-g", "daemon off;"),
             cmdline="/usr/sbin/nginx -g daemon off;",
             cwd="/",
-            environ_routing={},
+            environ_routing={"APP_PORT": str(tg_port), "BOT_INSTANCE_ID": "tg_autobusbusbot_new"},
+            environ_available=True,
         ),
     )
     assert any("port_owner_command_mismatch:tg_autobusbusbot_new" in err for err in cmd_errors)
-
-    # 6. Process owner cannot be inspected -> fail-closed!
-    _, unreadable_errors = deploy_safety.verify_ports_safety(
-        registry,
-        apps,
-        ["tg_autobusbusbot_new"],
-        mode="normal",
-        remote_dir=deploy_harness.remote_dir,
-        snapshot_loader=lambda: snapshot,
-        listener_discoverer=lambda _p: [deploy_safety.ListenerRecord(pid=own_pid, source="lsof")],
-        process_inspector=lambda pid: (_ for _ in ()).throw(
-            deploy_safety.DeploySafetyError(f"process_owner_unverifiable:pid={pid}")
-        ),
-    )
-    assert any("port_owner_unverifiable:tg_autobusbusbot_new" in err for err in unreadable_errors)
-
-
-def test_ecosystem_registry_port_mismatch_rejected_before_ssh(deploy_harness):
-    # Break ecosystem.config.js port parity with config/bot_instances.json and commit.
-    eco_path = deploy_harness.repo_dir / "ecosystem.config.js"
-    broken = eco_path.read_text(encoding="utf-8")
-    target_port = next(
-        e["port"] for e in deploy_harness.registry["instances"] if e["pm2_name"] == "tg_autobusbusbot_new"
-    )
-    broken = broken.replace(f'"APP_PORT": {target_port}', '"APP_PORT": 9999', 1)
-    deploy_harness.commit_and_push_change("ecosystem.config.js", broken, "mismatch port")
-
-    result = deploy_harness.run_deploy(pm2_names="tg_autobusbusbot_new")
-
-    assert result.returncode != 0
-    assert "port_config_mismatch:tg_autobusbusbot_new" in result.stderr
-    assert (deploy_harness.remote_dir / "REVISION").read_text(encoding="utf-8").strip() == "0000000"
-    assert deploy_harness.read_pm2_calls() == []
