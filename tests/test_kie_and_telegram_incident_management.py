@@ -45,6 +45,23 @@ from database import (
 )
 from ai_integration import AIServiceError, InsufficientBalanceError
 from provider_failures import ProviderFailure
+from tests.async_drain_helpers import (
+    assert_global_runtime_idle,
+    await_max_user_task,
+    await_telegram_drain,
+    reset_telegram_runtime_for_test_isolation,
+)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _isolate_telegram_drain_runtime():
+    """Detect leaked drain_runner state/leases before forced cross-test isolation reset."""
+    await reset_telegram_runtime_for_test_isolation()
+    try:
+        yield
+        assert_global_runtime_idle()
+    finally:
+        await reset_telegram_runtime_for_test_isolation()
 
 
 @pytest_asyncio.fixture
@@ -3307,8 +3324,7 @@ async def test_e2e_full_chat_journey_telegram_and_max_and_admin_fsm_network_doub
         ),
     )
     await dp.feed_update(bot, user_msg_update)
-    # Wait for the debouncing buffer to drain (initial_delay=0.8s)
-    await asyncio.sleep(1.2)
+    await await_telegram_drain(999)
 
     # Verify: message delivered to user via bot.send_message
     user_deliveries = [c for c in telegram_session.calls if isinstance(c, SendMessage) and c.chat_id == 999]
@@ -3350,8 +3366,7 @@ async def test_e2e_full_chat_journey_telegram_and_max_and_admin_fsm_network_doub
         text="Привет, как справиться со стрессом?",
     )
     await max_app.handle_message(max_user_msg)
-    if 55555 in max_app.user_tasks:
-        await max_app.user_tasks[55555]
+    await await_max_user_task(max_app, 55555)
 
     # Verify: response delivered to MAX user via client.send_message
     assert mock_max_client.send_message.called
@@ -3554,6 +3569,9 @@ async def test_e2e_full_chat_journey_telegram_and_max_and_admin_fsm_network_doub
         return "Ответ с новым API ключом!"
 
     monkeypatch.setattr(ai_integration, "_call_kie_chat", mock_kie_runtime)
+    user_sends_before_runtime = len(
+        [c for c in telegram_session.calls if isinstance(c, SendMessage) and c.chat_id == 999]
+    )
     user_msg_update_runtime = Update(
         update_id=202,
         message=Message(
@@ -3565,10 +3583,17 @@ async def test_e2e_full_chat_journey_telegram_and_max_and_admin_fsm_network_doub
         ),
     )
     await dp.feed_update(bot, user_msg_update_runtime)
-    await asyncio.sleep(1.2)
+    await await_telegram_drain(999)
 
     assert len(captured_keys) >= 1, "Runtime call to KIE must have occurred"
     assert captured_keys[-1] == "new_valid_admin_key_fsm_e2e_2026", "AI request must use the newly saved API key"
+    user_sends_after_runtime = [
+        c for c in telegram_session.calls if isinstance(c, SendMessage) and c.chat_id == 999
+    ]
+    assert len(user_sends_after_runtime) > user_sends_before_runtime, (
+        "AI response using newly saved key must be sent to the end user"
+    )
+    assert "Ответ с новым API ключом!" in user_sends_after_runtime[-1].text
 
     # Step I: Admin clicks '⬅️ Назад' on KIE settings screen -> returns to logical parent (admin_ai_keys)
     update_back_to_keys = Update(
@@ -4830,7 +4855,7 @@ async def test_admin_key_rotation_atomic_transaction_rollback_preserves_old_conf
             text="Здравствуйте",
         ),
     ))
-    await asyncio.sleep(1.2)
+    await await_telegram_drain(999)
     assert len(captured_runtime_keys) >= 1, "Runtime AI request must be triggered"
     assert captured_runtime_keys[-1] == key_retry, "AI request must use newly saved retry key"
 

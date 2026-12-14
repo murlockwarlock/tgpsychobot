@@ -2,7 +2,7 @@
 Comprehensive Test Suite for Notification Routing Isolation Contract.
 
 Verifies:
-1. Matrix across ALL 18 active Telegram and MAX instances in registry.
+1. Matrix across all Telegram and MAX instances in the canonical registry.
 2. Real administrative notification paths:
    - promo code activation;
    - successful payment;

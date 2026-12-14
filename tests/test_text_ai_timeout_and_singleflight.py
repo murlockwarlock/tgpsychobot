@@ -27,13 +27,21 @@ import max_messenger_bot.storage as max_storage
 import max_messenger_bot.app as max_app_module
 import max_messenger_bot.services.common as max_common
 from max_messenger_bot.models import IncomingMessage, Sender
+from tests.async_drain_helpers import (
+    assert_global_runtime_idle,
+    await_max_user_task,
+    reset_telegram_runtime_for_test_isolation,
+)
 
 
 @pytest.fixture(autouse=True)
 def clean_single_flight():
     single_flight.clear()
-    yield
-    single_flight.clear()
+    try:
+        yield
+        assert_global_runtime_idle()
+    finally:
+        single_flight.clear()
 
 
 @pytest_asyncio.fixture
@@ -80,20 +88,13 @@ async def db_session(tmp_path, monkeypatch):
     monkeypatch.setattr(max_app_module, "async_session_maker", sessions)
     monkeypatch.setattr(max_common, "async_session_maker", sessions)
 
-    handlers.user_message_buffers.clear()
-    handlers.user_message_buffer_leases.clear()
-    handlers.user_isolated_turn_queues.clear()
-    handlers.user_processing_tasks.clear()
-    handlers.user_scheduling_locks.clear()
+    await reset_telegram_runtime_for_test_isolation()
 
     try:
         yield sessions
+        assert_global_runtime_idle()
     finally:
-        handlers.user_message_buffers.clear()
-        handlers.user_message_buffer_leases.clear()
-        handlers.user_isolated_turn_queues.clear()
-        handlers.user_processing_tasks.clear()
-        handlers.user_scheduling_locks.clear()
+        await reset_telegram_runtime_for_test_isolation()
         await engine.dispose()
 
 
@@ -525,7 +526,7 @@ async def test_max_real_first_request_ingress_single_flight(db_session):
 
         # 4. Release Request 1
         req1_proceed.set()
-        await asyncio.sleep(0.05)
+        await await_max_user_task(app, user_id)
 
         # 5. After Request 1 completes:
         assert single_flight.is_busy("max", user_id) is False
@@ -580,7 +581,7 @@ async def test_max_single_flight_bypasses_user_locks_queue(db_session):
 
     # Release request 1
     first_task_proceed.set()
-    await asyncio.sleep(0.02)
+    await await_max_user_task(app, user_id)
 
     # Slot must now be free
     assert not single_flight.is_busy("max", user_id)
@@ -602,7 +603,8 @@ async def test_max_spawn_ai_user_task_releases_lease_on_exception():
         raise RuntimeError("Fatal crash in AI task")
 
     app.spawn_ai_user_task(user_id, crashing_coro(), lease)
-    await asyncio.sleep(0.02)
+    with pytest.raises(RuntimeError, match="Fatal crash in AI task"):
+        await await_max_user_task(app, user_id)
 
     assert not single_flight.is_busy("max", user_id)
 

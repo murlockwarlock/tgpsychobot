@@ -27,7 +27,7 @@ as an independent configuration source.
 | telegram | kontentzavod322bot | tg_kontentzavod322bot_fulltest | psy5d_fulltest | PSY5D_FULLTEST_BOT_TOKEN | fulltest |
 
 The inactive entries (`alena322bot`, `kontentzavod322bot`) are stopped/inactive and are not part of the
-17-process production deploy. `vitaliy_bot` and `darimiru_bot` are PM2 entries
+active deploy-managed production set defined in `config/bot_instances.json`. `vitaliy_bot` and `darimiru_bot` are PM2 entries
 outside this repository; their credentials and identities were not exposed by
 this application's runtime and they are not renamed here.
 
@@ -62,8 +62,8 @@ Use `scripts/migrate_bot_secrets.py --plan` before `--apply` to copy canonical
 secret keys from a verified running legacy environment. The utility prints only
 token fingerprints and database names.
 
-Normal deploys may omit `PROD_PM2_NAMES` to verify and reload all 18 canonical
-instances, or specify a canonical subset. Set `PROD_ALLOW_PM2_RENAME=1` only for
+Normal deploys may omit `PROD_PM2_NAMES` to verify and reload all active
+deploy-managed canonical instances from `config/bot_instances.json`, or specify a canonical subset. Set `PROD_ALLOW_PM2_RENAME=1` only for
 a one-instance cutover; that mode requires exactly one canonical PM2 name and
 uses the rollback-safe cutover helper.
 
@@ -76,11 +76,11 @@ For verifying notification routing, process isolation, and environment integrity
   python3 scripts/verify_post_deploy.py --production
   ```
   Strictly verifies:
-  1. Live PM2 runtime: all 18 managed processes online with validated in-memory environments.
+  1. Live PM2 runtime: all active deploy-managed processes defined in `config/bot_instances.json` online with validated in-memory environments.
   2. Database identity and connection pool isolation for MAX and Telegram bots.
   3. Real token prefixes and companion Telegram bot identity matching registry entries.
   4. Dynamic admin resolution (registry owners + DB admins; filtering out non-Telegram and MAX user IDs).
-  5. 54 negative routing isolation constraints (zero user, payment, or AI error leaks to Autobus).
+  5. Negative routing isolation constraints across all non-Autobus registry entries (3 event categories per instance: zero user, payment, or AI error leaks to Autobus).
   
   **Safety Guarantee:** In standard `--production` mode, **NO test messages are sent to real administrators**. Delivery is simulated fail-closed without dispatching messages.
 

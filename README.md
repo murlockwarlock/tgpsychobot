@@ -248,9 +248,10 @@ python -m max_messenger_bot.app
 python3 scripts/verify_bot_instances.py --validate
 ```
 
-Обычный деплой использует все 18 канонических процессов, если
-`PROD_PM2_NAMES` не задан; для выборочного обновления можно указать
-канонический список через запятую:
+Обычный деплой использует все активные управляемые канонические процессы из
+[config/bot_instances.json](config/bot_instances.json), если `PROD_PM2_NAMES`
+не задан; для выборочного обновления можно указать канонический список через
+запятую:
 
 ```bash
 bash deploy_prod.sh

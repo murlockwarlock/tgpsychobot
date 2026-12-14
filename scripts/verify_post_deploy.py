@@ -2,14 +2,16 @@
 """
 Post-Deploy Verification Script (PR #86).
 
-Validates process isolation, routing, and identity for all 18 managed instances.
+Validates process isolation, routing, and identity for all deploy-managed instances
+defined in `config/bot_instances.json`.
 Architecture:
   - Each instance check is executed in an isolated Python subprocess to prevent
     any shared SQLAlchemy engines, connection pools, or environment variable leaks.
   - Per-recipient delivery tracking: records chat_id, success, message_id, or error.
   - Strict delivery criterion: 100% of tested recipients must succeed;
     partial success is rejected as a failure.
-  - Production mode (--production): strictly requires live PM2, all 18 managed processes online,
+  - Production mode (--production): strictly requires live PM2, all active deploy-managed
+    processes from the canonical registry online,
     and forbids any mock/placeholder tokens. In standard production verification, NO live
     messages are sent to real administrators.
   - Live send (--live-send): permitted ONLY for specially coordinated real delivery testing,
@@ -357,7 +359,7 @@ async def verify_post_deploy(
     runtime_env_path: Path | None = None,
 ) -> dict[str, Any]:
     """
-    Main orchestrator for post-deploy verification across all 18 instances.
+    Main orchestrator for post-deploy verification across all canonical registry instances.
     Spawns isolated child processes for each instance check.
     """
     is_production = production or (os.environ.get("PRODUCTION") == "1")
@@ -620,7 +622,7 @@ def main():
         "--production",
         action="store_true",
         default=False,
-        help="Strict production mode: requires live PM2, all 18 processes online, and real tokens (fails closed).",
+        help="Strict production mode: requires live PM2, all deploy-managed processes from the canonical registry online, and real tokens (fails closed).",
     )
     parser.add_argument(
         "--recipient-chat-ids",
