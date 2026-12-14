@@ -61,6 +61,8 @@ def discover_ui_journey_nodes(tests_dir: Path | str = "tests") -> list[str]:
             continue
         try:
             content = test_file.read_text(encoding="utf-8")
+            if "ui_journey" not in content:
+                continue
             tree = ast.parse(content, filename=str(test_file))
         except Exception:
             continue
