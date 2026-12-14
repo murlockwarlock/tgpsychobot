@@ -517,12 +517,13 @@ async def test_await_max_user_task_lifecycle_timeout_cancel_exception_and_hung_c
 
 @pytest.mark.asyncio
 async def test_max_early_failure_before_await_max_user_task():
-    """Verify early test failure before await_max_user_task:
+    """Verify early test failure before await_max_user_task cleans up without leaks:
 
     - When runner has already entered coro, emergency cleanup_max_user_task settles
       user_tasks, background_tasks, single_flight, and closes coro cleanly.
-    - When cancelled before runner's first step, cleanup_max_user_task does NOT mask
-      the leaked single_flight lease and explicitly raises DrainCleanupError.
+    - When cancelled before runner's first step, spawn_ai_user_task's done-callback
+      releases single_flight and closes coro cleanly so cleanup_max_user_task succeeds
+      with zero leaks.
     """
     app = MaxBotApplication(client=AsyncMock())
 
@@ -550,7 +551,7 @@ async def test_max_early_failure_before_await_max_user_task():
     assert coro_started.cr_frame is None
     assert_max_runtime_idle(app, uid_started, observed_tasks=(task_started,))
 
-    # Part B: Early failure BEFORE runner's first step -> cleanup exposes production lease leak
+    # Part B: Early failure BEFORE runner's first step -> clean zero-leak teardown
     uid_unstarted = 92021
     lease_unstarted = single_flight.try_claim("max", uid_unstarted)
     assert lease_unstarted is not None
@@ -562,34 +563,16 @@ async def test_max_early_failure_before_await_max_user_task():
     app.spawn_ai_user_task(uid_unstarted, coro_unstarted, lease_unstarted)
     task_unstarted = app.user_tasks[uid_unstarted]
 
-    try:
-        # Cancel immediately (without yielding) via emergency cleanup -> must diagnose leaked lease!
-        with pytest.raises(DrainCleanupError, match="max single_flight lease still active"):
-            await cleanup_max_user_task(app, uid_unstarted, extra_tasks=(task_unstarted,))
-        assert uid_unstarted not in app.user_tasks
-        assert task_unstarted not in app.background_tasks
-        assert coro_unstarted.cr_frame is not None
-    finally:
-        # Release leaked lease and close unawaited coroutine so test teardown stays clean.
-        single_flight.release(lease_unstarted)
-        coro_unstarted.close()
-
+    # Cancel immediately (without yielding) via emergency cleanup -> zero leaks, zero errors.
+    await cleanup_max_user_task(app, uid_unstarted, extra_tasks=(task_unstarted,))
+    assert coro_unstarted.cr_frame is None
     assert_max_runtime_idle(app, uid_unstarted, observed_tasks=(task_unstarted,))
     assert _pending_other_tasks() == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Confirmed production bug in MaxBotApplication.spawn_ai_user_task "
-        "(max_messenger_bot/app.py:263-282): cancelling the task before runner() starts its "
-        "first step bypasses runner()'s try/finally, leaking the single_flight lease permanently "
-        "and leaving coro unclosed."
-    ),
-)
 async def test_max_spawn_ai_user_task_cancel_before_first_step_production_bug():
-    """Reproducing test for production bug: cancelling MAX AI task before runner's first step."""
+    """Regression test: cancelling MAX AI task before runner's first step releases lease and closes coro."""
     app = MaxBotApplication(client=AsyncMock())
     user_id = 93001
     lease = single_flight.try_claim("max", user_id)
@@ -607,33 +590,17 @@ async def test_max_spawn_ai_user_task_cancel_before_first_step_production_bug():
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0)
 
-    try:
-        # Done callbacks clean up user_tasks and background_tasks...
-        assert user_id not in app.user_tasks
-        assert task not in app.background_tasks
-        # ...but production bug leaks single_flight lease AND leaves coro unclosed:
-        assert not single_flight.is_busy("max", user_id)
-        assert coro.cr_frame is None
-    finally:
-        single_flight.release(lease)
-        if coro.cr_frame is not None:
-            coro.close()
+    assert user_id not in app.user_tasks
+    assert task not in app.background_tasks
+    assert not single_flight.is_busy("max", user_id)
+    assert coro.cr_frame is None
+    assert _pending_other_tasks() == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Confirmed production bug in MaxBotApplication.spawn_ai_user_task "
-        "(max_messenger_bot/app.py:266-271): unlike spawn_user_task (lines 245-248), "
-        "cancelling runner() while waiting on per-user lock releases single_flight but "
-        "leaves coro unclosed (RuntimeWarning: coroutine was never awaited)."
-    ),
-)
 async def test_max_spawn_ai_user_task_cancel_while_waiting_on_lock_production_bug():
-    """Reproducing test for production bug: cancelling MAX AI task while waiting on per-user lock."""
+    """Regression test: cancelling MAX AI task while waiting on per-user lock releases lease and closes coro."""
     app = MaxBotApplication(client=AsyncMock())
     user_id = 93002
     lock = app._user_locks.setdefault(user_id, asyncio.Lock())
@@ -655,16 +622,11 @@ async def test_max_spawn_ai_user_task_cancel_while_waiting_on_lock_production_bu
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await asyncio.sleep(0)
 
-        # user_tasks, background_tasks, and single_flight ARE cleaned up here...
         assert user_id not in app.user_tasks
         assert task not in app.background_tasks
         assert not single_flight.is_busy("max", user_id)
-        # ...but production bug leaves coro unclosed because spawn_ai_user_task lacks coro.close():
         assert coro.cr_frame is None
+        assert _pending_other_tasks() == []
     finally:
         lock.release()
-        single_flight.release(lease)
-        if coro.cr_frame is not None:
-            coro.close()
