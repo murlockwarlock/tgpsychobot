@@ -510,7 +510,8 @@ def main() -> int:
                     pass
 
     def _handle_signal(signum: int, _frame: object) -> None:
-        _terminate_child()
+        # Unwind active_child.wait() first so Popen._waitpid_lock is released
+        # before _terminate_child() runs in the finally block.
         raise SystemExit(128 + signum)
 
     try:
@@ -635,6 +636,11 @@ def main() -> int:
         )
         return int(active_child.wait())
     finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, signal.SIG_IGN)
+            except OSError:
+                pass
         _terminate_child()
         if stage_dir is not None and stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)

@@ -605,7 +605,22 @@ if __name__ == "__main__":
     def start_managed_listener(self, pm2_name: str, *, as_legacy: bool = False) -> subprocess.Popen[bytes]:
         entry = next(e for e in self.registry["instances"] if e["pm2_name"] == pm2_name)
         port = entry["port"]
+        state = self.load_pm2_state()
+        proc_env = dict(state[pm2_name]["pm2_env"]["env"])
+
         env = os.environ.copy()
+        for key in (
+            "BOT_TOKEN",
+            "MAX_BOT_TOKEN",
+            "COMPANION_TELEGRAM_BOT_TOKEN",
+            "DATABASE_URL",
+            "BOT_INSTANCE_ID",
+            "APP_PORT",
+            "MAX_APP_PORT",
+        ):
+            env.pop(key, None)
+        env.update(proc_env)
+
         if entry["platform"] == "max":
             env["MAX_APP_PORT"] = str(port)
             cmd = [sys.executable, "-m", "max_messenger_bot.app"]
@@ -623,7 +638,6 @@ if __name__ == "__main__":
         self.spawned_processes.append(proc)
         _wait_for_port_accepting(port)
 
-        state = self.load_pm2_state()
         runtime_name = entry["legacy_pm2_name"] if as_legacy else pm2_name
         if as_legacy:
             record = state.pop(pm2_name)
@@ -648,9 +662,21 @@ if __name__ == "__main__":
             "    except OSError:\n"
             "        break\n"
         )
+        env = os.environ.copy()
+        for key in (
+            "BOT_TOKEN",
+            "MAX_BOT_TOKEN",
+            "COMPANION_TELEGRAM_BOT_TOKEN",
+            "DATABASE_URL",
+            "BOT_INSTANCE_ID",
+            "APP_PORT",
+            "MAX_APP_PORT",
+        ):
+            env.pop(key, None)
         proc = subprocess.Popen(
             [sys.executable, "-c", script],
             cwd=str(self.root),
+            env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -660,11 +686,25 @@ if __name__ == "__main__":
 
     def build_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = os.environ.copy()
-        env.pop("PROD_PM2_NAMES", None)
-        env.pop("PROD_ALLOW_PM2_RENAME", None)
-        env.pop("PROD_BLOCKED_HOSTS", None)
-        env.pop("PROD_ALLOW_BLOCKED_HOST", None)
-        env.pop("PROD_PASSWORD", None)
+        for key in list(env):
+            if (
+                key in {
+                    "PROD_PM2_NAMES",
+                    "PROD_ALLOW_PM2_RENAME",
+                    "PROD_BLOCKED_HOSTS",
+                    "PROD_ALLOW_BLOCKED_HOST",
+                    "PROD_PASSWORD",
+                    "BOT_TOKEN",
+                    "MAX_BOT_TOKEN",
+                    "COMPANION_TELEGRAM_BOT_TOKEN",
+                    "DATABASE_URL",
+                    "BOT_INSTANCE_ID",
+                    "APP_PORT",
+                    "MAX_APP_PORT",
+                }
+                or (key.startswith(("TELEGRAM_", "MAX_")) and key.endswith(("_TOKEN", "_DATABASE_URL")))
+            ):
+                env.pop(key, None)
         env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
         env["PROD_HOST"] = "isolated-test.invalid"
         env["PROD_USER"] = "tester"
