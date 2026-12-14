@@ -1,23 +1,25 @@
 from __future__ import annotations
 
-import glob
-import os
-import sys
+import json
 from pathlib import Path
 
 import pytest
 
 from scripts.ci_gate import evaluate_ci_gate
 from scripts.ci_test_shards import (
+    DEFAULT_TOTAL_SHARDS,
+    SQLITE_MARKER_EXPR,
     audit_postgres_tests,
+    build_shard_pytest_cmd,
     discover_test_files,
+    estimate_test_file_duration,
     get_shards,
+    load_duration_weights,
     verify_collection_coverage,
+    verify_sqlite_postgres_partition,
 )
 from scripts.run_fast_ci import (
-    check_syntax,
     discover_ui_journey_nodes,
-    get_changed_files,
     resolve_targeted_tests,
 )
 from tests.test_event_admin_max import _max_event_callback_contract
@@ -28,20 +30,91 @@ def test_ci_shards_invariants_and_coverage():
     all_files = discover_test_files("tests")
     assert len(all_files) >= 135
 
-    shards = get_shards(total_shards=3, tests_dir="tests")
-    assert len(shards) == 3
+    durations, fallback_spb, fallback_min = load_duration_weights()
+    assert len(durations) >= 135
 
-    flattened = [f for shard in shards for f in shard]
-    # Invariant: exactly the same set of files, no duplicates, no missing
-    assert len(flattened) == len(all_files)
-    assert set(flattened) == set(all_files)
+    for total_shards in (DEFAULT_TOTAL_SHARDS, 3):
+        shards = get_shards(total_shards=total_shards, tests_dir="tests")
+        assert len(shards) == total_shards
 
-    # Invariant: reasonably balanced weights (within 5% of average)
-    weights = [sum(os.path.getsize(f) for f in shard) for shard in shards]
-    avg_weight = sum(weights) / 3
-    for w in weights:
-        diff_pct = abs(w - avg_weight) / avg_weight
-        assert diff_pct < 0.05, f"Shard weight {w} deviates by {diff_pct:.2%} from avg {avg_weight}"
+        flattened = [f for shard in shards for f in shard]
+        # Invariant: exactly the same set of files, no duplicates, no missing
+        assert len(flattened) == len(all_files)
+        assert set(flattened) == set(all_files)
+
+        # Invariant: balanced estimated durations (within 5% of average across shards)
+        weights = [
+            sum(
+                estimate_test_file_duration(
+                    f,
+                    durations,
+                    fallback_seconds_per_byte=fallback_spb,
+                    fallback_min_seconds=fallback_min,
+                )
+                for f in shard
+            )
+            for shard in shards
+        ]
+        avg_weight = sum(weights) / total_shards
+        for w in weights:
+            diff_pct = abs(w - avg_weight) / avg_weight
+            assert diff_pct < 0.05, f"Shard weight {w:.2f}s deviates by {diff_pct:.2%} from avg {avg_weight:.2f}s"
+
+
+def test_ci_shards_duration_weights_and_seconds_fallback(tmp_path: Path):
+    suite_dir = tmp_path / "suite"
+    suite_dir.mkdir()
+
+    # Small files on disk with large measured durations vs large file with tiny measured duration
+    slow_a = suite_dir / "test_slow_a.py"
+    slow_b = suite_dir / "test_slow_b.py"
+    fast_big = suite_dir / "test_fast_big.py"
+    new_small = suite_dir / "test_new_small.py"
+    new_large = suite_dir / "test_new_large.py"
+
+    slow_a.write_text("def test_a(): pass\n", encoding="utf-8")
+    slow_b.write_text("def test_b(): pass\n", encoding="utf-8")
+    fast_big.write_text("def test_big(): pass\n" + "# padding\n" * 1000, encoding="utf-8")
+    new_small.write_text("def test_ns(): pass\n", encoding="utf-8")
+    new_large.write_text("def test_nl(): pass\n" + "# padding\n" * 2000, encoding="utf-8")
+
+    manifest_path = tmp_path / "durations.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "unit": "seconds",
+                "fallback_seconds_per_byte": 0.0001,
+                "fallback_min_seconds": 0.05,
+                "durations": {
+                    slow_a.as_posix(): 40.0,
+                    slow_b.as_posix(): 38.0,
+                    fast_big.as_posix(): 0.1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    durations, spb, fmin = load_duration_weights(manifest_path)
+    assert estimate_test_file_duration(slow_a.as_posix(), durations, fallback_seconds_per_byte=spb, fallback_min_seconds=fmin) == 40.0
+    assert estimate_test_file_duration(fast_big.as_posix(), durations, fallback_seconds_per_byte=spb, fallback_min_seconds=fmin) == 0.1
+
+    # Unmeasured files use proportional seconds fallback in the same unit
+    w_small = estimate_test_file_duration(new_small.as_posix(), durations, fallback_seconds_per_byte=spb, fallback_min_seconds=fmin)
+    w_large = estimate_test_file_duration(new_large.as_posix(), durations, fallback_seconds_per_byte=spb, fallback_min_seconds=fmin)
+    assert w_small == 0.05
+    assert w_large > w_small
+
+    # With 2 shards, slow_a (40s) and slow_b (38s) must be separated despite tiny byte size
+    shards = get_shards(total_shards=2, tests_dir=str(suite_dir), durations_path=manifest_path)
+    assert (slow_a.as_posix() in shards[0]) != (slow_b.as_posix() in shards[0])
+    assert set(f for s in shards for f in s) == {
+        slow_a.as_posix(),
+        slow_b.as_posix(),
+        fast_big.as_posix(),
+        new_small.as_posix(),
+        new_large.as_posix(),
+    }
 
 
 def test_ci_shards_custom_count():
@@ -98,19 +171,102 @@ def test_ci_shards_edge_cases_and_nested_directories(tmp_path: Path):
     assert set(flat_nested) == {f_root.as_posix(), f_sub1.as_posix(), f_sub2.as_posix()}
 
 
-def test_verify_collection_coverage_discrepancy_protection():
-    shards = get_shards(total_shards=3, tests_dir="tests")
-    ok, msg = verify_collection_coverage(shards, tests_dir="tests")
-    assert ok is True
-    total_files = sum(len(s) for s in shards)
-    assert f"All {total_files} test files from pytest collection are partitioned" in msg
+def test_verify_collection_coverage_discrepancy_protection(tmp_path: Path):
+    """Verify real pytest --collect-only coverage and discrepancy detection without duplicating full-repo collection."""
+    suite_dir = tmp_path / "collection_suite"
+    nested = suite_dir / "nested"
+    nested.mkdir(parents=True)
+
+    f1 = suite_dir / "test_alpha.py"
+    f2 = suite_dir / "test_beta.py"
+    f3 = nested / "test_gamma.py"
+    f1.write_text("def test_a(): assert True\n", encoding="utf-8")
+    f2.write_text("def test_b(): assert True\n", encoding="utf-8")
+    f3.write_text("def test_c(): assert True\n", encoding="utf-8")
+
+    shards = get_shards(total_shards=3, tests_dir=str(suite_dir))
+    ok, msg = verify_collection_coverage(shards, tests_dir=str(suite_dir))
+    assert ok is True, msg
+    assert "All 3 test files from pytest collection are partitioned" in msg
 
     # Simulate discrepancy: omit one shard
     incomplete_shards = [shards[0], shards[1], []]
-    ok_bad, msg_bad = verify_collection_coverage(incomplete_shards, tests_dir="tests")
+    ok_bad, msg_bad = verify_collection_coverage(incomplete_shards, tests_dir=str(suite_dir))
     assert ok_bad is False
     assert "Pytest collection discrepancy!" in msg_bad
     assert "missing in shards" in msg_bad
+
+
+def test_sqlite_shard_command_excludes_postgres_and_partition_verification(tmp_path: Path):
+    cmd_default = build_shard_pytest_cmd(["tests/test_a.py"], python_exe="/usr/bin/python3")
+    assert cmd_default == [
+        "/usr/bin/python3",
+        "-m",
+        "pytest",
+        "-q",
+        "-rs",
+        "-m",
+        SQLITE_MARKER_EXPR,
+        "tests/test_a.py",
+    ]
+
+    cmd_include = build_shard_pytest_cmd(["tests/test_a.py"], exclude_postgres=False, python_exe="/usr/bin/python3")
+    assert cmd_include == ["/usr/bin/python3", "-m", "pytest", "-q", "-rs", "tests/test_a.py"]
+    assert SQLITE_MARKER_EXPR not in cmd_include
+
+    cmd_custom_marker = build_shard_pytest_cmd(
+        ["tests/test_a.py"],
+        pytest_args=["-m", "ui_journey"],
+        exclude_postgres=True,
+        python_exe="/usr/bin/python3",
+    )
+    assert cmd_custom_marker[3:].count("-m") == 1
+    assert "ui_journey" in cmd_custom_marker
+    assert SQLITE_MARKER_EXPR not in cmd_custom_marker
+
+    # Verify fail-closed partition proof against a synthetic suite with 9 PG tests + SQLite tests
+    suite_dir = tmp_path / "partition_suite"
+    suite_dir.mkdir()
+    sqlite_file = suite_dir / "test_sqlite_only.py"
+    pg_file = suite_dir / "test_pg_only.py"
+    sqlite_file.write_text("def test_sq_1(): assert True\ndef test_sq_2(): assert True\n", encoding="utf-8")
+    pg_funcs = "\n\n".join(
+        f"@pytest.mark.postgres_integration\ndef test_real_postgresql_case_{i}():\n    assert True\n"
+        for i in range(9)
+    )
+    pg_file.write_text("import pytest\n\n" + pg_funcs, encoding="utf-8")
+
+    # Shard 1 has both files (has runnable SQLite tests), Shard 2 is empty -> valid partition
+    ok, msg = verify_sqlite_postgres_partition(
+        [[sqlite_file.as_posix(), pg_file.as_posix()], []],
+        tests_dir=str(suite_dir),
+    )
+    assert ok is True, msg
+    assert "2 SQLite + 9 PostgreSQL = 11 total collected tests" in msg
+
+    # Putting pg_file alone in its own non-empty shard must fail closed (would hit pytest exit code 5)
+    ok_empty_shard, msg_empty_shard = verify_sqlite_postgres_partition(
+        [[sqlite_file.as_posix()], [pg_file.as_posix()]],
+        tests_dir=str(suite_dir),
+    )
+    assert ok_empty_shard is False
+    assert "no non-PostgreSQL tests" in msg_empty_shard
+
+    # Simulated inventory mismatch between collected PG markers and AST audit must fail closed
+    ok_mismatch, msg_mismatch = verify_sqlite_postgres_partition(
+        [[sqlite_file.as_posix(), pg_file.as_posix()]],
+        tests_dir=str(suite_dir),
+        inventory={
+            "collected_files": [sqlite_file.as_posix(), pg_file.as_posix()],
+            "sqlite_files": [sqlite_file.as_posix()],
+            "postgres_test_refs": [f"{pg_file.as_posix()}::test_real_postgresql_case_0"],
+            "total_items": 3,
+            "sqlite_items": 2,
+            "postgres_items": 1,
+        },
+    )
+    assert ok_mismatch is False
+    assert "PostgreSQL marker inventory mismatch!" in msg_mismatch
 
 
 def test_dynamic_ui_journey_discovery():
@@ -234,61 +390,82 @@ def test_resolve_targeted_tests_ui_journeys_and_boundaries():
 
 
 def test_evaluate_ci_gate_matrix_including_skipped_postgres():
-    # Full CI: valid success
-    ok, msg = evaluate_ci_gate("skipped", "success", "success")
+    # Full CI: valid success (verify-shards, sqlite, postgres all success)
+    ok, msg = evaluate_ci_gate("skipped", "success", "success", "success")
     assert ok is True
     assert "Full CI completed successfully" in msg
 
+    # Full CI: skipped verify-shards (MUST FAIL)
+    ok, msg = evaluate_ci_gate("skipped", "success", "success", "skipped")
+    assert ok is False
+    assert "verify-shards=success" in msg
+    assert "skipped is not allowed" in msg
+
+    # Full CI: failed or cancelled verify-shards (MUST FAIL)
+    ok, msg = evaluate_ci_gate("skipped", "success", "success", "failure")
+    assert ok is False
+    assert "verify-shards=success" in msg
+
+    ok, msg = evaluate_ci_gate("skipped", "success", "success", "cancelled")
+    assert ok is False
+    assert "verify-shards=success" in msg
+
     # Full CI: skipped postgres (MUST FAIL)
-    ok, msg = evaluate_ci_gate("skipped", "success", "skipped")
+    ok, msg = evaluate_ci_gate("skipped", "success", "skipped", "success")
     assert ok is False
     assert "postgres-event-chains=success" in msg
     assert "skipped is not allowed" in msg
 
     # Full CI: failed postgres
-    ok, msg = evaluate_ci_gate("skipped", "success", "failure")
+    ok, msg = evaluate_ci_gate("skipped", "success", "failure", "success")
     assert ok is False
     assert "postgres-event-chains=success" in msg
 
     # Full CI: skipped sqlite
-    ok, msg = evaluate_ci_gate("skipped", "skipped", "success")
+    ok, msg = evaluate_ci_gate("skipped", "skipped", "success", "success")
     assert ok is False
     assert "sqlite=success" in msg
 
     # Full CI: failed sqlite
-    ok, msg = evaluate_ci_gate("skipped", "failure", "success")
+    ok, msg = evaluate_ci_gate("skipped", "failure", "success", "success")
     assert ok is False
     assert "sqlite=success" in msg
 
     # Full CI: cancelled sqlite
-    ok, msg = evaluate_ci_gate("skipped", "cancelled", "success")
+    ok, msg = evaluate_ci_gate("skipped", "cancelled", "success", "success")
     assert ok is False
 
     # Fast CI: valid success
-    ok, msg = evaluate_ci_gate("success", "skipped", "skipped")
+    ok, msg = evaluate_ci_gate("success", "skipped", "skipped", "skipped")
     assert ok is True
     assert "Fast CI completed successfully" in msg
 
     # Fast CI: failure
-    ok, msg = evaluate_ci_gate("failure", "skipped", "skipped")
+    ok, msg = evaluate_ci_gate("failure", "skipped", "skipped", "skipped")
     assert ok is False
     assert "Fast CI failed" in msg
 
     # Fast CI: cancelled
-    ok, msg = evaluate_ci_gate("cancelled", "skipped", "skipped")
+    ok, msg = evaluate_ci_gate("cancelled", "skipped", "skipped", "skipped")
     assert ok is False
 
-    # Fast CI: unexpected postgres or sqlite state
-    ok, msg = evaluate_ci_gate("success", "failure", "skipped")
+    # Fast CI: unexpected verify-shards, postgres, or sqlite state
+    ok, msg = evaluate_ci_gate("success", "failure", "skipped", "skipped")
     assert ok is False
 
-    ok, msg = evaluate_ci_gate("success", "skipped", "failure")
+    ok, msg = evaluate_ci_gate("success", "skipped", "failure", "skipped")
+    assert ok is False
+
+    ok, msg = evaluate_ci_gate("success", "skipped", "skipped", "failure")
+    assert ok is False
+
+    ok, msg = evaluate_ci_gate("success", "skipped", "skipped", "success")
     assert ok is False
 
     # All skipped (fail-closed)
-    ok, msg = evaluate_ci_gate("skipped", "skipped", "skipped")
+    ok, msg = evaluate_ci_gate("skipped", "skipped", "skipped", "skipped")
     assert ok is False
 
     # Inconsistent / all success (fail-closed)
-    ok, msg = evaluate_ci_gate("success", "success", "success")
+    ok, msg = evaluate_ci_gate("success", "success", "success", "success")
     assert ok is False

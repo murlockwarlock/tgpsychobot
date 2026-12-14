@@ -10,6 +10,9 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from database import Base
+# Preload ai_incident_manager before any test monkeypatches database.async_session_maker
+# so shard ordering cannot leave its module-level binding pointing at a disposed test engine.
+import ai_incident_manager  # noqa: F401
 
 
 @pytest_asyncio.fixture
