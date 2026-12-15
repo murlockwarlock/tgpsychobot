@@ -17,7 +17,12 @@ from ..keyboards import admin_ai_log_detail_keyboard, admin_ai_logs_keyboard
 from ..legacy import AILog, User, async_session_maker
 from ..logging_utils import get_bot_logger
 from ..time_utils import format_msk
-from ai_log_context import ai_log_context_label, build_ai_attempt_txt_file
+from ai_log_context import (
+    ai_log_context_label,
+    ai_log_usage_manifest_fields,
+    build_ai_attempt_txt_file,
+    format_ai_log_usage_html_lines,
+)
 
 log = get_bot_logger("admin_ai_logs")
 
@@ -190,7 +195,8 @@ def _format_bounded_detail_text(log_entry: AILog, user: User | None) -> str:
         if user and user.name:
             identity_lines.append(f"💬 <b>Имя для общения:</b> {_esc_meta(user.name, 60, '')}")
 
-    lat_text = f"{log_entry.latency_ms / 1000:.2f} сек" if log_entry.latency_ms else "не измерялось"
+    lat_text = f"{log_entry.latency_ms / 1000:.2f} сек" if log_entry.latency_ms is not None else "не измерялось"
+    usage_lines = format_ai_log_usage_html_lines(log_entry, max_usage_preview=300)
     dt_str = format_msk(log_entry.created_at, "%d-%m-%Y %H:%M:%S МСК")
     log_type = getattr(log_entry, "request_type", "chat") or "chat"
 
@@ -221,6 +227,7 @@ def _format_bounded_detail_text(log_entry: AILog, user: User | None) -> str:
             f"🤖 <b>Провайдер:</b> <b>{provider_str}</b> (Попытка {attempt_no} / {attempt_role_label})\n"
             f"🧠 <b>Модель:</b> <code>{model_str}</code>\n"
             f"⏱ <b>Время до ошибки:</b> <code>{lat_text}</code>\n"
+            f"{usage_lines}"
             f"📅 <b>Дата вызова:</b> {dt_str}\n\n"
             f"🚨 <b>Ошибка приложения:</b>\n"
             f"<code>{err_type}</code>: <code>{err_msg}</code>\n\n"
@@ -301,6 +308,7 @@ def _format_bounded_detail_text(log_entry: AILog, user: User | None) -> str:
         f"🤖 <b>Провайдер:</b> <b>{provider_str}</b> (Попытка {attempt_no} / {attempt_role_label})\n"
         f"🧠 <b>Модель:</b> <code>{model_str}</code>\n"
         f"⏱ <b>Время ответа:</b> <code>{lat_text}</code>\n"
+        f"{usage_lines}"
         f"📅 <b>Дата вызова:</b> {dt_str}\n\n"
     )
 
@@ -582,6 +590,7 @@ async def export_ai_logs_package(
                     "error_classification": getattr(log_entry, "error_classification", None),
                     "http_status": getattr(log_entry, "http_status", None),
                     "latency_ms": log_entry.latency_ms,
+                    **ai_log_usage_manifest_fields(log_entry),
                     "file": filename,
                 }
                 try:

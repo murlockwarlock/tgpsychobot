@@ -128,7 +128,12 @@ from knowledge_base_admin import (
     kb_text_export_filename,
 )
 from bot_restart import get_current_pm2_identity, schedule_pm2_restart, write_restart_marker
-from ai_log_context import ai_log_context_label, apply_ai_log_context
+from ai_log_context import (
+    ai_log_context_label,
+    ai_log_usage_manifest_fields,
+    apply_ai_log_context,
+    format_ai_log_usage_html_lines,
+)
 from max_messenger_bot.identity import (
     max_client_list_label,
     is_max_user_id,
@@ -9093,7 +9098,8 @@ async def show_ai_log_detail(
             if u and u.name:
                 identity_lines.append(f"💬 <b>Имя для общения:</b> {html.escape(u.name)}")
 
-    lat_text = f"{log_entry.latency_ms / 1000:.2f} сек" if log_entry.latency_ms else "не измерялось"
+    lat_text = f"{log_entry.latency_ms / 1000:.2f} сек" if log_entry.latency_ms is not None else "не измерялось"
+    usage_lines = format_ai_log_usage_html_lines(log_entry, max_usage_preview=300)
     dt_str = format_msk(log_entry.created_at, "%d-%m-%Y %H:%M:%S МСК")
     log_type = getattr(log_entry, "request_type", "chat") or "chat"
     request_preview = log_entry.request_payload or "не зафиксирован"
@@ -9107,21 +9113,16 @@ async def show_ai_log_detail(
     group_line = f"🔗 <b>Группа запроса:</b> <code>{group_id}</code>\n" if group_id else ""
 
     if log_status == "error":
-        err_type = log_entry.error_type or "UnknownError"
+        err_type = _safe_truncate_escaped(log_entry.error_type or "UnknownError", 80, "…")
         err_msg = _safe_truncate_escaped(log_entry.error_message or "не указано", 350, "...")
-        err_cls = log_entry.error_classification or "не классифицировано"
+        err_cls = _safe_truncate_escaped(log_entry.error_classification or "не классифицировано", 80, "…")
         raw_resp_preview = log_entry.provider_response_payload or log_entry.raw_response or "не зафиксирован"
-        raw_preview = _safe_truncate_escaped(
-            raw_resp_preview,
-            1200,
-            "\n\n[...] (Полный файл скачайте по кнопке ниже)",
-        )
 
         diag_info = ""
         if log_entry.diagnostics_json:
             diag_info = f"🔬 <b>Диагностика:</b>\n<code>{_safe_truncate_escaped(log_entry.diagnostics_json, 350, '...')}</code>\n\n"
 
-        text = (
+        header_text = (
             f"❌ <b>Ошибка вызова ИИ #{log_entry.id}</b>\n\n"
             + "\n".join(identity_lines)
             + "\n"
@@ -9131,16 +9132,24 @@ async def show_ai_log_detail(
             f"🤖 <b>Провайдер:</b> <b>{html.escape(log_entry.provider)}</b> (Попытка {attempt_no} / {attempt_role_label})\n"
             f"🧠 <b>Модель:</b> <code>{html.escape(log_entry.model)}</code>\n"
             f"⏱ <b>Время до ошибки:</b> <code>{lat_text}</code>\n"
+            f"{usage_lines}"
             f"📅 <b>Дата вызова:</b> {dt_str}\n\n"
             f"🚨 <b>Ошибка приложения:</b>\n"
-            f"<code>{html.escape(err_type)}</code>: <code>{err_msg}</code>\n\n"
+            f"<code>{err_type}</code>: <code>{err_msg}</code>\n\n"
             f"🏷 <b>Классификация ошибки:</b>\n"
-            f"<code>{html.escape(err_cls)}</code>\n\n"
+            f"<code>{err_cls}</code>\n\n"
             f"{diag_info}"
             f"📤 <b>Полный payload запроса (превью):</b>\n<code>{prompt_str}</code>\n\n"
-            f"📥 <b>Сырой ответ провайдера (Raw Response / Payload):</b>\n"
-            f"<code>{raw_preview}</code>"
+            f"📥 <b>Сырой ответ провайдера (Raw Response / Payload):</b>\n<code>"
         )
+        suffix_text = "</code>"
+        max_allowed_raw = max(200, 3800 - len(header_text) - len(suffix_text))
+        raw_preview = _safe_truncate_escaped(
+            raw_resp_preview,
+            min(1200, max_allowed_raw),
+            "\n\n[...] (Полный файл скачайте по кнопке ниже)",
+        )
+        text = f"{header_text}{raw_preview}{suffix_text}"
     else:
         raw_resp = log_entry.raw_response or ""
         header_text = (
@@ -9153,6 +9162,7 @@ async def show_ai_log_detail(
             f"🤖 <b>Провайдер:</b> <b>{html.escape(log_entry.provider)}</b> (Попытка {attempt_no} / {attempt_role_label})\n"
             f"🧠 <b>Модель:</b> <code>{html.escape(log_entry.model)}</code>\n"
             f"⏱ <b>Время ответа:</b> <code>{lat_text}</code>\n"
+            f"{usage_lines}"
             f"📅 <b>Дата вызова:</b> {dt_str}\n\n"
             f"📤 <b>Полный payload запроса (превью):</b>\n<code>{prompt_str}</code>\n\n"
             f"📥 <b>Сырой ответ модели (Raw LLM Output):</b>\n<code>"
@@ -9210,7 +9220,9 @@ async def send_ai_log_file(callback: CallbackQuery, log_id: int):
 
     content = _build_ai_log_file_content(log_entry)
     file_bytes = content.encode("utf-8")
-    filename = f"ai_log_{log_id}_{log_entry.provider}_{log_entry.model}.txt"
+    safe_provider = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.provider or "provider")[:32]
+    safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.model or "model")[:64]
+    filename = f"ai_log_{log_id}_{safe_provider}_{safe_model}.txt"
     input_file = BufferedInputFile(file_bytes, filename=filename)
     await callback.message.answer_document(document=input_file, caption=f"📄 Полный сырой лог ИИ #{log_id}")
     await callback.answer()
@@ -9257,6 +9269,7 @@ async def export_ai_logs_package(callback: CallbackQuery):
                 "provider": log_entry.provider,
                 "model": log_entry.model,
                 "latency_ms": log_entry.latency_ms,
+                **ai_log_usage_manifest_fields(log_entry),
                 "error_type": getattr(log_entry, "error_type", None),
                 "error_classification": getattr(log_entry, "error_classification", None),
                 "http_status": getattr(log_entry, "http_status", None),
