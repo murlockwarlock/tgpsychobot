@@ -1259,7 +1259,11 @@ class MaxBotApplication:
             return
         if not await common.ensure_access_before_chat(self.client, message.chat_id, user):
             return
-        await common.run_ai_dialogue_with_voice(self.client, message.chat_id, message.sender.user_id, audio_bytes)
+        mid_token = common.current_source_message_id.set(getattr(message, "message_id", None))
+        try:
+            await common.run_ai_dialogue_with_voice(self.client, message.chat_id, message.sender.user_id, audio_bytes)
+        finally:
+            common.current_source_message_id.reset(mid_token)
 
     async def _handle_image(self, message: IncomingMessage, caption: str) -> None:
         """Download and analyze an image message."""

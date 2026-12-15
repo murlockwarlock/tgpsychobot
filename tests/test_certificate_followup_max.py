@@ -740,6 +740,26 @@ async def test_max_duplicate_issuance_new_turn_vs_same_event_and_retry(session_f
     sent6 = [(kw.get("json_data") or {}).get("text", "") for m, p, kw in client.wire[w6:] if m == "POST" and p == "/messages"]
     assert any(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE in t for t in sent6), sent6
 
+    # 6. MAX _handle_voice propagates body.mid via ContextVar and resets afterward
+    seen_voice_mid = []
+    async def fake_voice(_client, _chat_id, _uid, _audio):
+        seen_voice_mid.append(common.current_source_message_id.get())
+    monkeypatch.setattr(common, "run_ai_dialogue_with_voice", fake_voice)
+    monkeypatch.setattr(client, "download_attachment", AsyncMock(return_value=b"ogg"))
+    from max_messenger_bot.models import parse_message
+    v_msg = parse_message({
+        "update_type": "message_created",
+        "message": {
+            "sender": {"user_id": MAX_RAW_UID, "name": "U"},
+            "recipient": {"chat_id": 100},
+            "body": {"mid": "mid-voice-9", "attachments": [{"type": "audio", "payload": {"token": "t-aud"}}]},
+        },
+    })
+    assert v_msg is not None and v_msg.message_id == "mid-voice-9"
+    await app2._handle_voice(v_msg)
+    assert seen_voice_mid == ["mid-voice-9"]
+    assert common.current_source_message_id.get() is None
+
 
 @pytest.mark.asyncio
 async def test_max_general_dialogue_entry_points_continuation_shapes_and_fallback(session_factory, media_setup, monkeypatch):
