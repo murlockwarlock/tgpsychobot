@@ -26,7 +26,15 @@ import kie_image_inputs
 from prompt_blocks import MAX_CAPABILITIES, format_media_edit_sources
 from media_scope import load_available_media
 from ai_integration import _build_ai_attempt
-from ai_log_context import apply_ai_log_context, record_ai_attempt_log
+from ai_log_context import (
+    apply_ai_log_context,
+    extract_attempt_response_metadata,
+    extract_provider_usage,
+    merge_http_attempt_diagnostics,
+    record_ai_attempt_log,
+    record_retry_attempt_logs,
+    resolve_final_attempt_latency_ms,
+)
 from ai_request_builder import (
     ActivityTracker,
     build_conversational_request_layout,
@@ -167,6 +175,8 @@ def _wrap_provider_adapter_error(exc: ProviderAdapterError) -> AIServiceError:
         error.proxy_source = exc.proxy_source
     if getattr(exc, "finish_reason", None) is not None:
         error.finish_reason = exc.finish_reason
+    if getattr(exc, "usage", None) is not None:
+        error.usage = exc.usage
     return error
 
 
@@ -455,6 +465,12 @@ async def _call_deepseek(
         model=normalized_model,
         platform="max",
     )
+    usage = extract_provider_usage(response)
+    if request_capture is not None:
+        request_capture["http_status"] = 200
+        request_capture["finish_reason"] = diagnostics.finish_reason
+        if usage is not None:
+            request_capture["usage"] = usage
     if diagnostics.output_budget_exhausted:
         log.warning(
             "DeepSeek output budget exhausted: provider=%s model=%s platform=%s finish_reason=%s "
@@ -483,6 +499,8 @@ async def _call_deepseek(
         err.diagnostics = diagnostics
         err.provider_response_payload = raw_payload_str
         err.classification = "output_budget_exhausted"
+        if usage is not None:
+            err.usage = usage
         raise err
 
     err = AIResponseError("Deepseek returned an empty or invalid text response")
@@ -491,6 +509,8 @@ async def _call_deepseek(
     err.diagnostics = diagnostics
     err.provider_response_payload = raw_payload_str
     err.classification = "empty_response"
+    if usage is not None:
+        err.usage = usage
     raise err
 
 
@@ -1639,7 +1659,10 @@ async def get_ai_response(
         primary_started_at = datetime.utcnow()
         primary_succeeded = False
         primary_log_id = None
+        primary_log_ids: list[int] = []
         fb_log_id = None
+        next_attempt_no = 1
+        retry_extra_diag = {"user_message_id": exclude_message_id} if exclude_message_id is not None else None
 
         try:
             result = await _dispatch_provider(
@@ -1648,7 +1671,8 @@ async def get_ai_response(
                 request_capture=primary_capture,
                 activity_tracker=activity_tracker,
             )
-            primary_latency = int((time.monotonic() - primary_start) * 1000)
+            primary_end = time.monotonic()
+            primary_latency = int((primary_end - primary_start) * 1000)
             actual_provider, actual_model = _extract_effective_provider_and_model(
                 primary_capture,
                 default_provider=actual_provider,
@@ -1661,6 +1685,34 @@ async def get_ai_response(
             if invalid_data_blocks:
                 log.warning("AI returned %s invalid DATA block(s) for user %s", invalid_data_blocks, user_id)
 
+            _, next_attempt_no = await record_retry_attempt_logs(
+                session,
+                request_capture=primary_capture,
+                attempt_no_start=next_attempt_no,
+                attempt_role="primary",
+                user_id=user_id,
+                platform="max",
+                dialogue_id=active_dialogue_id,
+                topic_id=active_topic_id,
+                topic_name=active_topic.name if active_topic else None,
+                request_type=request_type or "chat",
+                provider=actual_provider,
+                model=actual_model,
+                prompt_summary=user_prompt if user_prompt else None,
+                request_group_id=request_group_id,
+                extra_diagnostics=retry_extra_diag,
+            )
+            primary_retry_count = len(primary_capture.get("_retry_attempts") or ())
+            primary_latency = resolve_final_attempt_latency_ms(
+                primary_capture,
+                primary_latency,
+                finished_at_monotonic=primary_end,
+            )
+            primary_meta = extract_attempt_response_metadata(primary_capture)
+            primary_diag_ok = merge_http_attempt_diagnostics(
+                service_data_diagnostics(extraction),
+                http_attempt=(primary_retry_count + 1) if primary_retry_count else None,
+            )
             primary_log_id = await record_ai_attempt_log(
                 session,
                 user_id=user_id,
@@ -1678,10 +1730,14 @@ async def get_ai_response(
                 latency_ms=primary_latency,
                 status="success",
                 request_group_id=request_group_id,
-                attempt_no=1,
+                attempt_no=next_attempt_no,
                 attempt_role="primary",
-                diagnostics=service_data_diagnostics(extraction),
+                http_status=primary_meta["http_status"],
+                finish_reason=primary_meta["finish_reason"],
+                usage=primary_meta["usage"],
+                diagnostics=primary_diag_ok,
             )
+            next_attempt_no += 1
             primary_succeeded = True
             log.info("AI response generated user_id=%s provider=%s topic_id=%s", user_id, actual_provider, active_topic_id)
             try:
@@ -1698,7 +1754,8 @@ async def get_ai_response(
             except Exception as rec_err:
                 log.warning("Failed to record MAX AI operation success: %s", rec_err)
         except (AIServiceError, Exception) as primary_err:
-            primary_latency = int((time.monotonic() - primary_start) * 1000)
+            primary_end = time.monotonic()
+            primary_latency = int((primary_end - primary_start) * 1000)
             primary_prov, primary_mod = _extract_effective_provider_and_model(
                 primary_capture,
                 default_provider=actual_provider,
@@ -1714,6 +1771,36 @@ async def get_ai_response(
                 primary_diag = {}
             if exclude_message_id is not None:
                 primary_diag["user_message_id"] = exclude_message_id
+            prior_primary_ids, next_attempt_no = await record_retry_attempt_logs(
+                session,
+                request_capture=primary_capture,
+                attempt_no_start=next_attempt_no,
+                attempt_role="primary",
+                user_id=user_id,
+                platform="max",
+                dialogue_id=active_dialogue_id,
+                topic_id=active_topic_id,
+                topic_name=active_topic.name if active_topic else None,
+                request_type=request_type or "chat",
+                provider=primary_prov,
+                model=primary_mod,
+                prompt_summary=user_prompt if user_prompt else None,
+                request_group_id=request_group_id,
+                extra_diagnostics=retry_extra_diag,
+            )
+            primary_retry_count = len(primary_capture.get("_retry_attempts") or ())
+            primary_latency = resolve_final_attempt_latency_ms(
+                primary_capture,
+                primary_latency,
+                finished_at_monotonic=primary_end,
+            )
+            primary_meta = extract_attempt_response_metadata(
+                primary_capture,
+                error=primary_err,
+                error_meta=err_meta,
+            )
+            if primary_retry_count:
+                primary_diag["http_attempt"] = primary_retry_count + 1
             primary_log_id = await record_ai_attempt_log(
                 session,
                 user_id=user_id,
@@ -1730,16 +1817,19 @@ async def get_ai_response(
                 latency_ms=primary_latency,
                 status="error",
                 request_group_id=request_group_id,
-                attempt_no=1,
+                attempt_no=next_attempt_no,
                 attempt_role="primary",
                 error_type=err_meta["error_type"],
                 error_message=err_meta["error_message"],
                 error_classification=err_meta["error_classification"],
-                http_status=err_meta["http_status"],
-                finish_reason=err_meta["finish_reason"],
+                http_status=primary_meta["http_status"],
+                finish_reason=primary_meta["finish_reason"],
+                usage=primary_meta["usage"],
                 diagnostics=primary_diag if primary_diag else None,
                 provider_response_payload=err_meta["provider_response_payload"],
             )
+            next_attempt_no += 1
+            primary_log_ids = [i for i in (*prior_primary_ids, primary_log_id) if i is not None]
 
             from ai_incident_manager import get_provider_account_fingerprint, get_provider_api_key
             prim_api_k = get_provider_api_key(ai_config, primary_prov)
@@ -1858,7 +1948,7 @@ async def get_ai_response(
                     latency_ms=0,
                     status="error",
                     request_group_id=request_group_id,
-                    attempt_no=2,
+                    attempt_no=next_attempt_no,
                     attempt_role="fallback",
                     error_type="AIServiceError",
                     error_message=real_reason,
@@ -1868,6 +1958,7 @@ async def get_ai_response(
                     diagnostics=fb_diag if fb_diag else None,
                     provider_response_payload=None,
                 )
+                next_attempt_no += 1
                 fallback_config_error = AIServiceError(real_reason)
                 fallback_config_error.classification = "configuration"
                 fallback_config_error.detail_code = "fallback_configuration_incomplete"
@@ -1882,7 +1973,7 @@ async def get_ai_response(
                         attempt_role="fallback",
                     ),
                 )
-                ai_log_ids = [i for i in (primary_log_id, fb_log_id) if i is not None]
+                ai_log_ids = [i for i in (*primary_log_ids, fb_log_id) if i is not None]
                 await send_terminal_ai_failure_alert(
                     bot=None,
                     platform="max",
@@ -1980,7 +2071,7 @@ async def get_ai_response(
                         latency_ms=0,
                         status="error",
                         request_group_id=request_group_id,
-                        attempt_no=2,
+                        attempt_no=next_attempt_no,
                         attempt_role="fallback",
                         error_type="AIServiceError",
                         error_message=real_reason,
@@ -1990,6 +2081,7 @@ async def get_ai_response(
                         diagnostics=fb_diag if fb_diag else None,
                         provider_response_payload=None,
                     )
+                    next_attempt_no += 1
                     fallback_config_error = AIServiceError(real_reason)
                     fallback_config_error.classification = "configuration"
                     fallback_config_error.detail_code = "fallback_api_key_missing"
@@ -2004,7 +2096,7 @@ async def get_ai_response(
                             attempt_role="fallback",
                         ),
                     )
-                    ai_log_ids = [i for i in (primary_log_id, fb_log_id) if i is not None]
+                    ai_log_ids = [i for i in (*primary_log_ids, fb_log_id) if i is not None]
                     await send_terminal_ai_failure_alert(
                         bot=None,
                         platform="max",
@@ -2156,7 +2248,8 @@ async def get_ai_response(
                         raise err from timeout_exc
 
                     result = _validate_text_response(result, provider=fb_key)
-                    fb_latency = int((time.monotonic() - fb_start) * 1000)
+                    fb_end = time.monotonic()
+                    fb_latency = int((fb_end - fb_start) * 1000)
                     actual_provider, actual_model = _extract_effective_provider_and_model(
                         fallback_capture,
                         default_provider=str(fb_provider),
@@ -2169,6 +2262,34 @@ async def get_ai_response(
                     if invalid_data_blocks:
                         log.warning("AI returned %s invalid DATA block(s) for user %s", invalid_data_blocks, user_id)
 
+                    prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
+                        session,
+                        request_capture=fallback_capture,
+                        attempt_no_start=next_attempt_no,
+                        attempt_role="fallback",
+                        user_id=user_id,
+                        platform="max",
+                        dialogue_id=active_dialogue_id,
+                        topic_id=active_topic_id,
+                        topic_name=active_topic.name if active_topic else None,
+                        request_type=request_type or "chat",
+                        provider=actual_provider,
+                        model=actual_model,
+                        prompt_summary=user_prompt if user_prompt else None,
+                        request_group_id=request_group_id,
+                        extra_diagnostics=retry_extra_diag,
+                    )
+                    fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
+                    fb_latency = resolve_final_attempt_latency_ms(
+                        fallback_capture,
+                        fb_latency,
+                        finished_at_monotonic=fb_end,
+                    )
+                    fb_meta = extract_attempt_response_metadata(fallback_capture)
+                    fb_diag_ok = merge_http_attempt_diagnostics(
+                        service_data_diagnostics(extraction),
+                        http_attempt=(fb_retry_count + 1) if fb_retry_count else None,
+                    )
                     fb_log_id = await record_ai_attempt_log(
                         session,
                         user_id=user_id,
@@ -2186,10 +2307,14 @@ async def get_ai_response(
                         latency_ms=fb_latency,
                         status="success",
                         request_group_id=request_group_id,
-                        attempt_no=2,
+                        attempt_no=next_attempt_no,
                         attempt_role="fallback",
-                        diagnostics=service_data_diagnostics(extraction),
+                        http_status=fb_meta["http_status"],
+                        finish_reason=fb_meta["finish_reason"],
+                        usage=fb_meta["usage"],
+                        diagnostics=fb_diag_ok,
                     )
+                    next_attempt_no += 1
                     fallback_succeeded = True
                     log.info("Fallback response generated user_id=%s provider=%s", user_id, actual_provider)
                     rec_incident = None
@@ -2233,13 +2358,14 @@ async def get_ai_response(
                             incident_id=rec_incident.id if rec_incident else None,
                             credential_scope=prim_cred_scope,
                             attempt_started_at=primary_started_at,
-                            ai_log_ids=[i for i in (primary_log_id, fb_log_id) if i is not None] or None,
+                            ai_log_ids=[i for i in (*primary_log_ids, *prior_fb_ids, fb_log_id) if i is not None] or None,
                             session_maker=async_session_maker,
                         )
                     except Exception as alert_err:
                         log.error("[AI Incident Manager] Failed to send MAX AI fallback alert: %s", alert_err, exc_info=True)
                 except Exception as fb_err:
-                    fb_latency = int((time.monotonic() - fb_start) * 1000)
+                    fb_end = time.monotonic()
+                    fb_latency = int((fb_end - fb_start) * 1000)
                     fb_prov, fb_mod = _extract_effective_provider_and_model(
                         fallback_capture,
                         default_provider=str(fb_provider),
@@ -2255,6 +2381,36 @@ async def get_ai_response(
                         fb_diag = {}
                     if exclude_message_id is not None:
                         fb_diag["user_message_id"] = exclude_message_id
+                    prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
+                        session,
+                        request_capture=fallback_capture,
+                        attempt_no_start=next_attempt_no,
+                        attempt_role="fallback",
+                        user_id=user_id,
+                        platform="max",
+                        dialogue_id=active_dialogue_id,
+                        topic_id=active_topic_id,
+                        topic_name=active_topic.name if active_topic else None,
+                        request_type=request_type or "chat",
+                        provider=fb_prov,
+                        model=fb_mod,
+                        prompt_summary=user_prompt if user_prompt else None,
+                        request_group_id=request_group_id,
+                        extra_diagnostics=retry_extra_diag,
+                    )
+                    fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
+                    fb_latency = resolve_final_attempt_latency_ms(
+                        fallback_capture,
+                        fb_latency,
+                        finished_at_monotonic=fb_end,
+                    )
+                    fb_meta = extract_attempt_response_metadata(
+                        fallback_capture,
+                        error=fb_err,
+                        error_meta=fb_err_meta,
+                    )
+                    if fb_retry_count:
+                        fb_diag["http_attempt"] = fb_retry_count + 1
                     fb_log_id = await record_ai_attempt_log(
                         session,
                         user_id=user_id,
@@ -2271,16 +2427,18 @@ async def get_ai_response(
                         latency_ms=fb_latency,
                         status="error",
                         request_group_id=request_group_id,
-                        attempt_no=2,
+                        attempt_no=next_attempt_no,
                         attempt_role="fallback",
                         error_type=fb_err_meta["error_type"],
                         error_message=fb_err_meta["error_message"],
                         error_classification=fb_err_meta["error_classification"],
-                        http_status=fb_err_meta["http_status"],
-                        finish_reason=fb_err_meta["finish_reason"],
+                        http_status=fb_meta["http_status"],
+                        finish_reason=fb_meta["finish_reason"],
+                        usage=fb_meta["usage"],
                         diagnostics=fb_diag if fb_diag else None,
                         provider_response_payload=fb_err_meta["provider_response_payload"],
                     )
+                    next_attempt_no += 1
                     inc_primary = None
                     inc_fb = None
                     try:
@@ -2314,7 +2472,7 @@ async def get_ai_response(
                     except Exception as rec_err:
                         log.warning("Failed to record MAX AI fallback failure: %s", rec_err)
                     log.error("Fallback provider '%s' also failed: %s", fb_provider, fb_err)
-                    ai_log_ids = [i for i in (primary_log_id, fb_log_id) if i is not None]
+                    ai_log_ids = [i for i in (*primary_log_ids, *prior_fb_ids, fb_log_id) if i is not None]
                     terminal_attempts = (
                         _build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),
                         _build_ai_attempt(
@@ -2355,7 +2513,7 @@ async def get_ai_response(
                     raise service_err from fb_err
 
             if not fallback_succeeded:
-                ai_log_ids = [i for i in (primary_log_id, fb_log_id) if i is not None]
+                ai_log_ids = [i for i in (*primary_log_ids, fb_log_id) if i is not None]
                 await send_terminal_ai_failure_alert(
                     bot=None,
                     platform="max",
@@ -2778,13 +2936,26 @@ async def _analyze_deepseek(
     message = getattr(choice, "message", None) if choice else None
     content = getattr(message, "content", None) if message else None
     finish_reason = getattr(choice, "finish_reason", None) if choice else None
+    usage = extract_provider_usage(response)
     if request_capture is not None:
         request_capture["http_status"] = 200
         request_capture["finish_reason"] = finish_reason
+        if usage is not None:
+            request_capture["usage"] = usage
     if finish_reason == "length":
-        raise AIResponseError("DeepSeek Vision output budget exhausted")
+        err = AIResponseError("DeepSeek Vision output budget exhausted")
+        err.http_status = 200
+        err.finish_reason = finish_reason
+        if usage is not None:
+            err.usage = usage
+        raise err
     if not isinstance(content, str) or not content.strip():
-        raise AIResponseError("DeepSeek Vision returned empty content")
+        err = AIResponseError("DeepSeek Vision returned empty content")
+        err.http_status = 200
+        err.finish_reason = finish_reason
+        if usage is not None:
+            err.usage = usage
+        raise err
     return content.strip()
 
 
@@ -3471,6 +3642,36 @@ async def analyze_image(
         if finish_reason is None and isinstance(diagnostics, dict):
             finish_reason = diagnostics.get("finish_reason")
 
+        retry_count = len(request_payload.get("_retry_attempts") or ()) if isinstance(request_payload, dict) else 0
+        final_duration_ms = duration_ms
+        if retry_count:
+            async with async_session_maker() as audit_session:
+                _, next_no = await record_retry_attempt_logs(
+                    audit_session,
+                    request_capture=request_payload,
+                    attempt_no_start=attempt_counter,
+                    attempt_role=role,
+                    user_id=execution_context.user_id,
+                    platform=execution_context.platform,
+                    dialogue_id=execution_context.dialogue_id,
+                    topic_id=execution_context.topic_id,
+                    topic_name=execution_context.topic_name,
+                    request_type="vision",
+                    provider=provider,
+                    model=model,
+                    prompt_summary=prompt[:100] if prompt else None,
+                    request_group_id=request_group_id,
+                    sanitize_capture_fn=sanitize_vision_request_payload,
+                )
+            attempt_counter = next_no
+            final_duration_ms = resolve_final_attempt_latency_ms(
+                request_payload,
+                duration_ms,
+                finished_at_monotonic=time.monotonic(),
+            )
+            sanitized_diag = merge_http_attempt_diagnostics(sanitized_diag, http_attempt=retry_count + 1)
+
+        eff_usage = extract_attempt_response_metadata(request_payload)["usage"]
         async with async_session_maker() as audit_session:
             await record_ai_attempt_log(
                 audit_session,
@@ -3486,7 +3687,7 @@ async def analyze_image(
                 request_capture=sanitized_payload,
                 raw_response=sanitized_response,
                 clean_text=clean_text,
-                latency_ms=duration_ms,
+                latency_ms=final_duration_ms,
                 status=status,
                 request_group_id=request_group_id,
                 attempt_no=attempt_counter,
@@ -3495,6 +3696,7 @@ async def analyze_image(
                 error_classification=eff_cls,
                 http_status=http_status,
                 finish_reason=finish_reason,
+                usage=eff_usage,
                 diagnostics=sanitized_diag,
                 provider_response_payload=sanitized_resp_payload,
             )

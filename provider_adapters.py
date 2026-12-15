@@ -122,6 +122,7 @@ class ProviderAdapterError(RuntimeError):
         failure=None,
         finish_reason: str | None = None,
         provider_response_payload: str | None = None,
+        usage: dict[str, Any] | None = None,
     ):
         super().__init__(message)
         self.http_status = status
@@ -133,6 +134,7 @@ class ProviderAdapterError(RuntimeError):
         self.proxy_source = proxy_source
         self.finish_reason = finish_reason
         self.provider_response_payload = provider_response_payload
+        self.usage = usage
         if failure is not None:
             from provider_failures import attach_failure
             attach_failure(self, failure)
@@ -217,24 +219,8 @@ def _extract_message_text(content: Any) -> str:
 def _openrouter_usage_summary(usage: Any) -> dict[str, Any] | None:
     if not isinstance(usage, dict):
         return None
-    summary: dict[str, Any] = {}
-    for key, value in usage.items():
-        normalized_key = str(key).casefold()
-        if normalized_key in {
-            "reasoning",
-            "reasoning_content",
-            "reasoning_details",
-            "thinking",
-            "thinking_content",
-        }:
-            continue
-        if isinstance(value, (int, float, str, bool)) or value is None:
-            summary[str(key)] = value
-        elif isinstance(value, dict):
-            nested = _openrouter_usage_summary(value)
-            if nested:
-                summary[str(key)] = nested
-    return summary or None
+    from ai_log_context import sanitize_provider_usage
+    return sanitize_provider_usage(usage)
 
 
 def build_openrouter_payload(
@@ -996,17 +982,41 @@ async def _post_json(
         if route.is_proxied and route.proxy_url:
             request_capture["proxy_url"] = redact_proxy_url(route.proxy_url)
 
+    base_capture: dict[str, Any] | None = dict(request_capture) if request_capture is not None else None
+    retry_attempts: list[dict[str, Any]] = []
+
+    def _finish_attempt_timing(latency_ms: int) -> None:
+        if request_capture is not None:
+            request_capture.pop("_current_attempt_started_at", None)
+            request_capture["_final_attempt_latency_ms"] = latency_ms
+
+    def _snapshot_public_capture() -> dict[str, Any] | None:
+        if request_capture is None:
+            return None
+        return {k: v for k, v in request_capture.items() if not str(k).startswith("_")}
+
     last_error: Exception | None = None
     deadline = time.monotonic() + max(float(timeout), 0.1)
     for attempt in range(retries + 1):
+        if request_capture is not None and base_capture is not None:
+            request_capture.clear()
+            request_capture.update(base_capture)
+            if retry_attempts:
+                request_capture["_retry_attempts"] = list(retry_attempts)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            if request_capture is not None:
+                request_capture["classification"] = "timeout"
+            _finish_attempt_timing(0)
             raise ProviderAdapterError(
                 f"Таймаут обращения к {provider}",
                 category="timeout",
                 proxy_used=route.is_proxied,
                 proxy_source=route.proxy_source,
             ) from last_error
+        attempt_start = time.monotonic()
+        if request_capture is not None:
+            request_capture["_current_attempt_started_at"] = attempt_start
         try:
             client, _ = build_provider_http_client(
                 provider,
@@ -1016,6 +1026,7 @@ async def _post_json(
             )
             async with client:
                 response = await client.post(url, headers=headers, json=payload)
+            attempt_latency_ms = max(0, int((time.monotonic() - attempt_start) * 1000))
 
             raw_text = response.text if hasattr(response, "text") else ""
             try:
@@ -1031,6 +1042,18 @@ async def _post_json(
             from provider_failures import parse_provider_failure
             failure = parse_provider_failure(provider, operation, response.status_code, data, resp_headers)
             if failure is not None:
+                resp_usage = _openrouter_usage_summary(data.get("usage")) if isinstance(data, dict) else None
+                resp_choices = data.get("choices") if isinstance(data, dict) else None
+                resp_finish_reason = (
+                    resp_choices[0].get("finish_reason")
+                    if isinstance(resp_choices, list) and resp_choices and isinstance(resp_choices[0], dict)
+                    else None
+                )
+                safe_resp_payload = (
+                    json.dumps({"finish_reason": resp_finish_reason, "usage": resp_usage}, ensure_ascii=False)
+                    if (resp_finish_reason is not None or resp_usage is not None)
+                    else None
+                )
                 error_msg = failure.provider_error_message
                 if error_msg:
                     err_text = f"{provider} API вернул HTTP {response.status_code}: {error_msg}"
@@ -1045,6 +1068,9 @@ async def _post_json(
                     proxy_used=route.is_proxied,
                     proxy_source=route.proxy_source,
                     failure=failure,
+                    finish_reason=resp_finish_reason,
+                    provider_response_payload=safe_resp_payload,
+                    usage=resp_usage,
                 )
                 if request_capture is not None:
                     request_capture.update(failure.diagnostics())
@@ -1054,13 +1080,36 @@ async def _post_json(
                         request_capture["provider_error_message"] = error_msg
                     if req_id:
                         request_capture["request_id"] = req_id
+                    if resp_finish_reason is not None:
+                        request_capture["finish_reason"] = resp_finish_reason
+                    if resp_usage is not None:
+                        request_capture["usage"] = resp_usage
+                    if safe_resp_payload is not None:
+                        request_capture["provider_response_payload"] = safe_resp_payload
                 delay = failure.retry_after_seconds if failure.retry_after_seconds is not None else 0.5 * (2 ** attempt)
                 if failure.retryable and attempt < retries and delay <= 5.0 and time.monotonic() + delay < deadline:
+                    retry_attempts.append({
+                        "latency_ms": attempt_latency_ms,
+                        "http_status": response.status_code,
+                        "error_type": type(error).__name__,
+                        "error_message": str(error),
+                        "error_classification": failure.classification,
+                        "finish_reason": resp_finish_reason,
+                        "usage": resp_usage,
+                        "diagnostics": {**failure.diagnostics(), "http_attempt": attempt + 1, "will_retry": True},
+                        "provider_response_payload": safe_resp_payload,
+                        "request_capture": _snapshot_public_capture(),
+                    })
+                    if request_capture is not None:
+                        request_capture["_retry_attempts"] = list(retry_attempts)
+                        request_capture.pop("_current_attempt_started_at", None)
                     await asyncio.sleep(delay)
                     continue
+                _finish_attempt_timing(attempt_latency_ms)
                 raise error
 
             if not isinstance(data, dict):
+                _finish_attempt_timing(attempt_latency_ms)
                 raise ProviderAdapterError(
                     f"{provider} вернул некорректный JSON",
                     status=response.status_code,
@@ -1073,10 +1122,12 @@ async def _post_json(
                 request_capture["classification"] = "success"
                 if req_id:
                     request_capture["request_id"] = req_id
+            _finish_attempt_timing(attempt_latency_ms)
             return data
         except ProviderAdapterError:
             raise
         except (httpx.TimeoutException, httpx.TransportError) as exc:
+            attempt_latency_ms = max(0, int((time.monotonic() - attempt_start) * 1000))
             last_error = exc
             is_proxy_err = isinstance(exc, getattr(httpx, "ProxyError", ()))
             # If explicit proxy was configured and proxy failed, fail closed immediately
@@ -1085,6 +1136,7 @@ async def _post_json(
                 if request_capture is not None:
                     request_capture["classification"] = normalize_provider_error_classification(cat)
                     request_capture["provider_error_message"] = str(exc)
+                _finish_attempt_timing(attempt_latency_ms)
                 raise ProviderAdapterError(
                     f"Ошибка прокси {provider}: {exc}",
                     category=cat,
@@ -1094,6 +1146,33 @@ async def _post_json(
                 ) from exc
 
             if attempt < retries:
+                cat = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
+                norm_cls = normalize_provider_error_classification(cat)
+                msg = f"Таймаут обращения к {provider}" if isinstance(exc, httpx.TimeoutException) else f"Ошибка сети {provider}"
+                if request_capture is not None:
+                    request_capture["classification"] = norm_cls
+                    request_capture["provider_error_message"] = str(exc)
+                retry_attempts.append({
+                    "latency_ms": attempt_latency_ms,
+                    "http_status": None,
+                    "error_type": type(exc).__name__,
+                    "error_message": f"{msg}: {exc}" if str(exc) else msg,
+                    "error_classification": norm_cls,
+                    "finish_reason": None,
+                    "usage": None,
+                    "diagnostics": {
+                        "classification": norm_cls,
+                        "http_attempt": attempt + 1,
+                        "will_retry": True,
+                        "retryable": True,
+                        "network_attempted": True,
+                    },
+                    "provider_response_payload": None,
+                    "request_capture": _snapshot_public_capture(),
+                })
+                if request_capture is not None:
+                    request_capture["_retry_attempts"] = list(retry_attempts)
+                    request_capture.pop("_current_attempt_started_at", None)
                 await asyncio.sleep(0)
                 continue
             cat = "timeout" if isinstance(exc, httpx.TimeoutException) else "network"
@@ -1101,6 +1180,7 @@ async def _post_json(
             if request_capture is not None:
                 request_capture["classification"] = normalize_provider_error_classification(cat)
                 request_capture["provider_error_message"] = str(exc)
+            _finish_attempt_timing(attempt_latency_ms)
             raise ProviderAdapterError(
                 msg,
                 category=cat,
@@ -1109,9 +1189,11 @@ async def _post_json(
                 proxy_source=route.proxy_source,
             ) from exc
         except (OSError, TypeError, ValueError) as exc:
+            attempt_latency_ms = max(0, int((time.monotonic() - attempt_start) * 1000))
             if request_capture is not None:
                 request_capture["classification"] = "provider"
                 request_capture["provider_error_message"] = str(exc)
+            _finish_attempt_timing(attempt_latency_ms)
             raise ProviderAdapterError(
                 f"Ошибка ответа {provider}",
                 category="provider",
@@ -1161,34 +1243,58 @@ async def call_openrouter(
         activity_tracker=activity_tracker,
         transport=transport,
     )
+    usage = _openrouter_usage_summary(data.get("usage"))
+    if request_capture is not None and usage is not None:
+        request_capture["usage"] = usage
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
-        raise ProviderAdapterError("OpenRouter вернул пустой ответ", category="empty_response")
+        safe_response = json.dumps({"finish_reason": None, "usage": usage}, ensure_ascii=False)
+        if request_capture is not None:
+            request_capture["finish_reason"] = None
+            request_capture["classification"] = "empty_response"
+            request_capture["provider_response_payload"] = safe_response
+        raise ProviderAdapterError(
+            "OpenRouter вернул пустой ответ",
+            status=200,
+            category="empty_response",
+            finish_reason=None,
+            provider_response_payload=safe_response,
+            usage=usage,
+        )
     message = choices[0].get("message") if isinstance(choices[0], dict) else None
     content = message.get("content") if isinstance(message, dict) else None
     finish_reason = choices[0].get("finish_reason") if isinstance(choices[0], dict) else None
-    usage = _openrouter_usage_summary(data.get("usage"))
     if request_capture is not None:
         request_capture["finish_reason"] = finish_reason
-        if usage is not None:
-            request_capture["usage"] = usage
     text = _extract_message_text(content)
     if not text:
+        safe_response = json.dumps(
+            {"finish_reason": finish_reason, "usage": usage},
+            ensure_ascii=False,
+        )
         if finish_reason == "length":
-            safe_response = json.dumps(
-                {"finish_reason": finish_reason, "usage": usage},
-                ensure_ascii=False,
-            )
             if request_capture is not None:
                 request_capture["classification"] = "output_budget_exhausted"
                 request_capture["provider_response_payload"] = safe_response
             raise ProviderAdapterError(
                 "OpenRouter исчерпал бюджет output tokens",
+                status=200,
                 category="output_budget_exhausted",
                 finish_reason=finish_reason,
                 provider_response_payload=safe_response,
+                usage=usage,
             )
-        raise ProviderAdapterError("OpenRouter вернул пустой текст", category="empty_response")
+        if request_capture is not None:
+            request_capture["classification"] = "empty_response"
+            request_capture["provider_response_payload"] = safe_response
+        raise ProviderAdapterError(
+            "OpenRouter вернул пустой текст",
+            status=200,
+            category="empty_response",
+            finish_reason=finish_reason,
+            provider_response_payload=safe_response,
+            usage=usage,
+        )
     return text
 
 

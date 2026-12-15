@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+import html
+import json
+import logging
+import math
+import os
+import re
+import sys
+from collections.abc import Callable, Mapping, Set as AbstractSet
 from typing import Any
 
 
@@ -8,6 +16,14 @@ AI_PLATFORM_MAX = "max"
 AI_CONTEXT_LEGACY = "legacy"
 AI_CONTEXT_MAIN = "main"
 AI_CONTEXT_TOPIC = "topic"
+
+_FORBIDDEN_USAGE_TRACE_KEYS = frozenset({
+    "reasoning",
+    "reasoning_content",
+    "reasoning_details",
+    "thinking",
+    "thinking_content",
+})
 
 
 def apply_ai_log_context(
@@ -38,6 +54,392 @@ def ai_log_context_label(log: Any) -> str:
     return "не зафиксирован"
 
 
+def _unwrap_usage_object(value: Any, _depth: int = 0) -> Any:
+    """Convert provider SDK usage objects/dicts into plain JSON-compatible primitives."""
+    if _depth > 16 or value is None:
+        return None
+    if isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _unwrap_usage_object(v, _depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_unwrap_usage_object(item, _depth + 1) for item in value]
+
+    if hasattr(value, "model_dump") and callable(value.model_dump):
+        dumped: Any = None
+        try:
+            dumped = value.model_dump(exclude_unset=True)
+            if isinstance(dumped, Mapping) and not dumped:
+                dumped_non_none = value.model_dump(exclude_none=True)
+                if isinstance(dumped_non_none, Mapping) and dumped_non_none:
+                    dumped = dumped_non_none
+        except TypeError:
+            try:
+                dumped = value.model_dump()
+            except Exception:
+                dumped = None
+        except Exception:
+            dumped = None
+        if isinstance(dumped, Mapping):
+            return {str(k): _unwrap_usage_object(v, _depth + 1) for k, v in dumped.items()}
+
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        try:
+            dumped = value.to_dict()
+        except Exception:
+            dumped = None
+        if isinstance(dumped, Mapping):
+            return {str(k): _unwrap_usage_object(v, _depth + 1) for k, v in dumped.items()}
+
+    if type(value).__module__ == "unittest.mock":
+        return None
+
+    if hasattr(value, "__dict__"):
+        combined: dict[str, Any] = {}
+        for k, v in vars(value).items():
+            key = str(k)
+            if key.startswith("_") or key in {"model_extra", "__pydantic_extra__"}:
+                continue
+            if callable(v) or type(v).__module__ == "unittest.mock":
+                continue
+            combined[key] = _unwrap_usage_object(v, _depth + 1)
+        for extra_attr in ("model_extra", "__pydantic_extra__"):
+            extra = getattr(value, extra_attr, None)
+            if isinstance(extra, Mapping):
+                for k, v in extra.items():
+                    key = str(k)
+                    if key not in combined:
+                        combined[key] = _unwrap_usage_object(v, _depth + 1)
+        return combined
+
+    return None
+
+
+def _clean_usage_node(
+    value: Any,
+    *,
+    sanitize_secrets: Callable[[str], str],
+    sensitive_keys: AbstractSet[str],
+) -> Any:
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            key = str(raw_key)
+            if key.casefold() in _FORBIDDEN_USAGE_TRACE_KEYS:
+                continue
+            if key.lower().replace("-", "_") in sensitive_keys:
+                cleaned[key] = "[REDACTED]"
+                continue
+            if isinstance(raw_val, dict):
+                nested = _clean_usage_node(
+                    raw_val,
+                    sanitize_secrets=sanitize_secrets,
+                    sensitive_keys=sensitive_keys,
+                )
+                if nested:
+                    cleaned[key] = nested
+            elif isinstance(raw_val, list):
+                cleaned[key] = _clean_usage_node(
+                    raw_val,
+                    sanitize_secrets=sanitize_secrets,
+                    sensitive_keys=sensitive_keys,
+                )
+            elif isinstance(raw_val, str):
+                cleaned[key] = sanitize_secrets(raw_val)
+            elif isinstance(raw_val, (int, float, bool)) or raw_val is None:
+                cleaned[key] = raw_val
+        return cleaned or None
+    if isinstance(value, list):
+        items: list[Any] = []
+        for item in value:
+            if isinstance(item, dict):
+                nested = _clean_usage_node(
+                    item,
+                    sanitize_secrets=sanitize_secrets,
+                    sensitive_keys=sensitive_keys,
+                )
+                if nested is not None:
+                    items.append(nested)
+            elif isinstance(item, list):
+                items.append(
+                    _clean_usage_node(
+                        item,
+                        sanitize_secrets=sanitize_secrets,
+                        sensitive_keys=sensitive_keys,
+                    )
+                )
+            elif isinstance(item, str):
+                items.append(sanitize_secrets(item))
+            elif isinstance(item, (int, float, bool)) or item is None:
+                items.append(item)
+        return items
+    return value
+
+
+def _sanitize_secret_text(text: str) -> str:
+    if not text:
+        return ""
+    if "error_reporting" in sys.modules:
+        return sys.modules["error_reporting"].sanitize_secret_values(text)
+    if os.environ.get("DATABASE_URL"):
+        try:
+            from error_reporting import sanitize_secret_values
+            return sanitize_secret_values(text)
+        except Exception:
+            pass
+    result = str(text)
+    result = re.sub(r"([?&]key=)[^&\s'\"]+", r"\1[REDACTED]", result, flags=re.IGNORECASE)
+    result = re.sub(r"(Bearer\s+)[A-Za-z0-9_\-\.]{8,}", r"\1[REDACTED]", result, flags=re.IGNORECASE)
+    result = re.sub(r"(sk-[A-Za-z0-9_\-]{8,})", "sk-[REDACTED]", result, flags=re.IGNORECASE)
+    result = re.sub(r"(AIza[0-9A-Za-z-_]{20,})", "AIza[REDACTED]", result, flags=re.IGNORECASE)
+    result = re.sub(r"(api[_-]?key[\"'\s:=]+)[A-Za-z0-9_\-]{8,}", r"\1[REDACTED]", result, flags=re.IGNORECASE)
+    result = re.sub(
+        r"((?:password|passwd|secret|signature(?:value)?|token|access_token|client_secret|"
+        r"merchant_password|merchant_pass[12]|pass[12]|authorization|shop_id)\s*[:=]\s*[\"']?)[^\"'\s,}&]+",
+        r"\1[REDACTED]",
+        result,
+        flags=re.IGNORECASE,
+    )
+    return result
+
+
+def sanitize_provider_usage(usage: Any) -> dict[str, Any] | None:
+    """Preserve provider usage payload while stripping hidden reasoning traces and secrets."""
+    if usage is None:
+        return None
+    unwrapped = _unwrap_usage_object(usage)
+    if not isinstance(unwrapped, dict) or not unwrapped:
+        return None
+    from ai_request_context import _SENSITIVE_KEY_NAMES
+
+    cleaned = _clean_usage_node(
+        unwrapped,
+        sanitize_secrets=_sanitize_secret_text,
+        sensitive_keys=_SENSITIVE_KEY_NAMES,
+    )
+    return cleaned if isinstance(cleaned, dict) and cleaned else None
+
+
+def extract_provider_usage(response: Any) -> dict[str, Any] | None:
+    """Extract and sanitize ``usage`` from a provider response object or mapping."""
+    if response is None:
+        return None
+    raw_usage = response.get("usage") if isinstance(response, Mapping) else getattr(response, "usage", None)
+    if raw_usage is None and not isinstance(response, Mapping):
+        for extra_attr in ("model_extra", "__pydantic_extra__"):
+            extra = getattr(response, extra_attr, None)
+            if isinstance(extra, Mapping) and "usage" in extra:
+                raw_usage = extra.get("usage")
+                break
+    return sanitize_provider_usage(raw_usage)
+
+
+def _as_exact_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def extract_usage_token_counts(usage: Mapping[str, Any] | None) -> dict[str, int | None]:
+    """Extract canonical token counters from a provider usage dict without fabricating zeros."""
+    if not isinstance(usage, Mapping):
+        return {
+            "prompt_tokens": None,
+            "cached_tokens": None,
+            "completion_tokens": None,
+            "reasoning_tokens": None,
+        }
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens = (
+        _as_exact_int(prompt_details.get("cached_tokens"))
+        if isinstance(prompt_details, Mapping)
+        else None
+    )
+    if cached_tokens is None:
+        cached_tokens = _as_exact_int(usage.get("prompt_cache_hit_tokens"))
+
+    completion_details = usage.get("completion_tokens_details")
+    reasoning_tokens = (
+        _as_exact_int(completion_details.get("reasoning_tokens"))
+        if isinstance(completion_details, Mapping)
+        else None
+    )
+    return {
+        "prompt_tokens": _as_exact_int(usage.get("prompt_tokens")),
+        "cached_tokens": cached_tokens,
+        "completion_tokens": _as_exact_int(usage.get("completion_tokens")),
+        "reasoning_tokens": reasoning_tokens,
+    }
+
+
+def extract_attempt_response_metadata(
+    request_capture: Mapping[str, Any] | None,
+    *,
+    error: Exception | None = None,
+    error_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve finish_reason, http_status, and usage from error metadata and request_capture."""
+    finish_reason = error_meta.get("finish_reason") if isinstance(error_meta, Mapping) else None
+    if finish_reason is None and error is not None:
+        finish_reason = getattr(error, "finish_reason", None)
+    if finish_reason is None and isinstance(request_capture, Mapping):
+        finish_reason = request_capture.get("finish_reason")
+
+    http_status = error_meta.get("http_status") if isinstance(error_meta, Mapping) else None
+    if http_status is None and error is not None:
+        http_status = getattr(error, "http_status", None)
+    if http_status is None and isinstance(request_capture, Mapping):
+        http_status = request_capture.get("http_status")
+
+    usage = getattr(error, "usage", None) if error is not None else None
+    if usage is None and isinstance(request_capture, Mapping):
+        usage = request_capture.get("usage")
+    if usage is None and isinstance(error_meta, Mapping):
+        diag = error_meta.get("diagnostics")
+        if isinstance(diag, Mapping):
+            usage = diag.get("usage")
+
+    return {
+        "finish_reason": finish_reason,
+        "http_status": http_status,
+        "usage": sanitize_provider_usage(usage),
+    }
+
+
+def resolve_final_attempt_latency_ms(
+    request_capture: Mapping[str, Any] | None,
+    total_latency_ms: int | None,
+    *,
+    finished_at_monotonic: float | None = None,
+) -> int | None:
+    """Return the duration of the final attempt alone when internal retries occurred."""
+    if not isinstance(request_capture, Mapping):
+        return total_latency_ms
+    retry_records = request_capture.get("_retry_attempts")
+    if not isinstance(retry_records, list) or not retry_records:
+        return total_latency_ms
+
+    final_ms = request_capture.get("_final_attempt_latency_ms")
+    if isinstance(final_ms, (int, float)) and not isinstance(final_ms, bool) and math.isfinite(final_ms):
+        return max(0, int(final_ms))
+
+    started_at = request_capture.get("_current_attempt_started_at")
+    if (
+        isinstance(started_at, (int, float))
+        and not isinstance(started_at, bool)
+        and finished_at_monotonic is not None
+    ):
+        return max(0, int((finished_at_monotonic - started_at) * 1000))
+
+    if total_latency_ms is None:
+        return None
+    prior_sum = sum(
+        int(rec["latency_ms"])
+        for rec in retry_records
+        if isinstance(rec, Mapping)
+        and isinstance(rec.get("latency_ms"), (int, float))
+        and not isinstance(rec.get("latency_ms"), bool)
+    )
+    return max(0, int(total_latency_ms) - prior_sum)
+
+
+def merge_http_attempt_diagnostics(diagnostics: Any, *, http_attempt: int | None) -> Any:
+    """Annotate diagnostics with the 1-based HTTP attempt index when retries occurred."""
+    if http_attempt is None or http_attempt <= 1:
+        return diagnostics
+    if diagnostics is None:
+        return {"http_attempt": http_attempt}
+    if isinstance(diagnostics, Mapping):
+        merged = dict(diagnostics)
+        merged["http_attempt"] = http_attempt
+        return merged
+    if hasattr(diagnostics, "__dict__"):
+        merged = {k: v for k, v in vars(diagnostics).items() if not str(k).startswith("_")}
+        merged["http_attempt"] = http_attempt
+        return merged
+    return {"repr": str(diagnostics), "http_attempt": http_attempt}
+
+
+async def record_retry_attempt_logs(
+    session: Any,
+    *,
+    request_capture: Mapping[str, Any] | None,
+    attempt_no_start: int,
+    attempt_role: str,
+    user_id: int | None,
+    platform: str,
+    dialogue_id: int | None = None,
+    topic_id: int | None = None,
+    topic_name: str | None = None,
+    request_type: str = "chat",
+    provider: str,
+    model: str,
+    prompt_summary: str | None = None,
+    request_group_id: str | None = None,
+    sanitize_capture_fn: Callable[[Any], Any] | None = None,
+    extra_diagnostics: Mapping[str, Any] | None = None,
+) -> tuple[list[int], int]:
+    """Persist intermediate failed HTTP retry attempts captured by a provider adapter."""
+    if not isinstance(request_capture, Mapping):
+        return [], attempt_no_start
+    retry_records = request_capture.get("_retry_attempts")
+    if not isinstance(retry_records, list) or not retry_records:
+        return [], attempt_no_start
+
+    recorded_ids: list[int] = []
+    attempt_no = attempt_no_start
+    for rec in retry_records:
+        if not isinstance(rec, Mapping):
+            continue
+        rec_capture = rec.get("request_capture")
+        if sanitize_capture_fn is not None and rec_capture is not None:
+            rec_capture = sanitize_capture_fn(rec_capture)
+        rec_diag = rec.get("diagnostics")
+        if isinstance(rec_diag, Mapping):
+            rec_diag = dict(rec_diag)
+        elif rec_diag is None and extra_diagnostics:
+            rec_diag = {}
+        if isinstance(rec_diag, dict) and extra_diagnostics:
+            for k, v in extra_diagnostics.items():
+                rec_diag.setdefault(k, v)
+        log_id = await record_ai_attempt_log(
+            session,
+            user_id=user_id,
+            platform=platform,
+            dialogue_id=dialogue_id,
+            topic_id=topic_id,
+            topic_name=topic_name,
+            request_type=request_type,
+            provider=provider,
+            model=model,
+            prompt_summary=prompt_summary,
+            request_capture=rec_capture,
+            raw_response="",
+            clean_text=None,
+            latency_ms=rec.get("latency_ms"),
+            status="error",
+            request_group_id=request_group_id,
+            attempt_no=attempt_no,
+            attempt_role=attempt_role,
+            error_type=rec.get("error_type"),
+            error_message=rec.get("error_message"),
+            error_classification=rec.get("error_classification"),
+            http_status=rec.get("http_status"),
+            finish_reason=rec.get("finish_reason"),
+            usage=rec.get("usage"),
+            diagnostics=rec_diag,
+            provider_response_payload=rec.get("provider_response_payload"),
+        )
+        if log_id is not None:
+            recorded_ids.append(log_id)
+        attempt_no += 1
+    return recorded_ids, attempt_no
+
+
 async def record_ai_attempt_log(
     session: Any,
     *,
@@ -63,6 +465,7 @@ async def record_ai_attempt_log(
     error_classification: str | None = None,
     http_status: int | None = None,
     finish_reason: str | None = None,
+    usage: Any = None,
     diagnostics: Any = None,
     provider_response_payload: str | None = None,
 ) -> int | None:
@@ -71,8 +474,6 @@ async def record_ai_attempt_log(
     This function is strictly best-effort: failure to persist will log an error
     and rollback without raising or breaking the conversational flow.
     """
-    import json
-    import logging
     from database import AILog
     from error_reporting import sanitize_secret_values
 
@@ -80,11 +481,17 @@ async def record_ai_attempt_log(
 
     payload_str: str | None = None
     if request_capture:
-        try:
-            raw_capture_json = json.dumps(request_capture, ensure_ascii=False, indent=2, default=str)
-            payload_str = sanitize_secret_values(raw_capture_json)
-        except Exception:
-            payload_str = sanitize_secret_values(str(request_capture))
+        public_capture = (
+            {k: v for k, v in request_capture.items() if not str(k).startswith("_")}
+            if isinstance(request_capture, Mapping)
+            else request_capture
+        )
+        if public_capture:
+            try:
+                raw_capture_json = json.dumps(public_capture, ensure_ascii=False, indent=2, default=str)
+                payload_str = sanitize_secret_values(raw_capture_json)
+            except Exception:
+                payload_str = sanitize_secret_values(str(public_capture))
 
     resp_str: str | None = None
     if provider_response_payload is not None:
@@ -105,15 +512,30 @@ async def record_ai_attempt_log(
                 diag_data = {"repr": str(diagnostics)}
             diag_str = sanitize_secret_values(json.dumps(diag_data, ensure_ascii=False, default=str))
         except Exception:
-            diag_str = str(diagnostics)
+            diag_str = sanitize_secret_values(str(diagnostics))
 
     if isinstance(error_classification, (tuple, list)):
         error_classification = str(error_classification[0]) if error_classification else None
     elif error_classification is not None and not isinstance(error_classification, str):
         error_classification = str(error_classification)
 
-    if finish_reason is not None and not isinstance(finish_reason, str):
-        finish_reason = str(finish_reason)
+    if finish_reason is not None:
+        if not isinstance(finish_reason, str):
+            finish_reason = str(finish_reason)
+        finish_reason = sanitize_secret_values(finish_reason)
+
+    raw_usage = usage
+    if raw_usage is None and isinstance(request_capture, Mapping):
+        raw_usage = request_capture.get("usage")
+    if raw_usage is None and isinstance(diagnostics, Mapping):
+        raw_usage = diagnostics.get("usage")
+    elif raw_usage is None and hasattr(diagnostics, "__dict__"):
+        raw_usage = getattr(diagnostics, "usage", None)
+    clean_usage = sanitize_provider_usage(raw_usage)
+    token_counts = extract_usage_token_counts(clean_usage)
+    usage_str: str | None = None
+    if clean_usage is not None:
+        usage_str = sanitize_secret_values(json.dumps(clean_usage, ensure_ascii=False, default=str))
 
     req_type_norm = (request_type or "chat").strip().lower()
     if req_type_norm == "vision":
@@ -126,6 +548,8 @@ async def record_ai_attempt_log(
             err_msg_str = sanitize_vision_text(err_msg_str)
         if diag_str:
             diag_str = sanitize_vision_text(diag_str)
+        if usage_str:
+            usage_str = sanitize_vision_text(usage_str)
         if raw_response:
             raw_response = sanitize_vision_text(raw_response)
         if clean_text:
@@ -151,6 +575,11 @@ async def record_ai_attempt_log(
         error_classification=error_classification,
         http_status=http_status,
         finish_reason=finish_reason,
+        prompt_tokens=token_counts["prompt_tokens"],
+        cached_tokens=token_counts["cached_tokens"],
+        completion_tokens=token_counts["completion_tokens"],
+        reasoning_tokens=token_counts["reasoning_tokens"],
+        usage_json=usage_str,
         diagnostics_json=diag_str,
         provider_response_payload=resp_str,
     )
@@ -173,6 +602,92 @@ async def record_ai_attempt_log(
             pass
         log.error("Failed to persist AI attempt log (best-effort): %s", exc, exc_info=True)
         return None
+
+
+def parse_ai_log_usage(log_entry: Any) -> dict[str, Any] | None:
+    """Safely parse and sanitize ``AILog.usage_json`` for display and export."""
+    raw = getattr(log_entry, "usage_json", None)
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    return sanitize_provider_usage(parsed)
+
+
+def ai_log_usage_manifest_fields(log_entry: Any) -> dict[str, Any]:
+    """Return canonical finish_reason and usage fields for ZIP export manifest entries."""
+    raw_finish = getattr(log_entry, "finish_reason", None)
+    finish_reason = _sanitize_secret_text(str(raw_finish)) if raw_finish is not None else None
+    return {
+        "finish_reason": finish_reason,
+        "prompt_tokens": getattr(log_entry, "prompt_tokens", None),
+        "cached_tokens": getattr(log_entry, "cached_tokens", None),
+        "completion_tokens": getattr(log_entry, "completion_tokens", None),
+        "reasoning_tokens": getattr(log_entry, "reasoning_tokens", None),
+        "usage": parse_ai_log_usage(log_entry),
+    }
+
+
+def _safe_truncate_escaped(raw_text: str, max_escaped_len: int, truncation_suffix: str = "...") -> str:
+    escaped_full = html.escape(raw_text)
+    if len(escaped_full) <= max_escaped_len:
+        return escaped_full
+    budget = max(0, max_escaped_len - len(truncation_suffix))
+    if budget == 0:
+        return truncation_suffix[:max_escaped_len]
+    low = 0
+    high = min(len(raw_text), budget)
+    best_k = 0
+    while low <= high:
+        mid = (low + high) // 2
+        if len(html.escape(raw_text[:mid])) <= budget:
+            best_k = mid
+            low = mid + 1
+        else:
+            high = mid - 1
+    return html.escape(raw_text[:best_k]) + truncation_suffix
+
+
+def format_ai_log_usage_html_lines(log_entry: Any, *, max_usage_preview: int = 300) -> str:
+    """Render bounded, HTML-escaped finish_reason and usage lines for admin detail views."""
+    fields = ai_log_usage_manifest_fields(log_entry)
+    raw_finish = fields["finish_reason"]
+    finish_str = (
+        _safe_truncate_escaped(raw_finish, 60, "…")
+        if raw_finish is not None and raw_finish.strip()
+        else "не зафиксирован"
+    )
+    p_tok = fields["prompt_tokens"]
+    c_tok = fields["cached_tokens"]
+    comp_tok = fields["completion_tokens"]
+    r_tok = fields["reasoning_tokens"]
+    usage_dict = fields["usage"]
+
+    if all(v is None for v in (p_tok, c_tok, comp_tok, r_tok)) and usage_dict is None:
+        tokens_line = "📊 <b>Токены:</b> <code>не зафиксировано</code>"
+    else:
+        def _fmt(val: Any) -> str:
+            return str(val) if val is not None else "—"
+
+        tokens_line = (
+            "📊 <b>Токены:</b> "
+            f"<code>prompt: {_fmt(p_tok)} | cached: {_fmt(c_tok)} | "
+            f"completion: {_fmt(comp_tok)} | reasoning: {_fmt(r_tok)}</code>"
+        )
+
+    lines = [
+        f"🏁 <b>Finish reason:</b> <code>{finish_str}</code>",
+        tokens_line,
+    ]
+    if usage_dict is not None:
+        usage_compact = json.dumps(usage_dict, ensure_ascii=False)
+        usage_preview = _safe_truncate_escaped(usage_compact, max_usage_preview, "...")
+        lines.append(f"📦 <b>Usage:</b> <code>{usage_preview}</code>")
+    return "\n".join(lines) + "\n"
 
 
 def build_ai_attempt_txt_file(log_entry: Any) -> str:
@@ -212,7 +727,34 @@ def build_ai_attempt_txt_file(log_entry: Any) -> str:
     error_cls = getattr(log_entry, "error_classification", None) or "не зафиксировано"
     error_msg = getattr(log_entry, "error_message", None) or "не зафиксировано"
     diagnostics = getattr(log_entry, "diagnostics_json", None) or "не зафиксировано"
-    finish_reason = getattr(log_entry, "finish_reason", None) or "не зафиксирован"
+    usage_fields = ai_log_usage_manifest_fields(log_entry)
+    finish_reason = usage_fields["finish_reason"] or "не зафиксирован"
+
+    def _fmt_tok(val: Any) -> str:
+        return str(val) if val is not None else "не зафиксировано"
+
+    prompt_tokens_str = _fmt_tok(usage_fields["prompt_tokens"])
+    cached_tokens_str = _fmt_tok(usage_fields["cached_tokens"])
+    completion_tokens_str = _fmt_tok(usage_fields["completion_tokens"])
+    reasoning_tokens_str = _fmt_tok(usage_fields["reasoning_tokens"])
+    usage_dict = usage_fields["usage"]
+    if (
+        usage_dict is None
+        and usage_fields["prompt_tokens"] is None
+        and usage_fields["cached_tokens"] is None
+        and usage_fields["completion_tokens"] is None
+        and usage_fields["reasoning_tokens"] is None
+    ):
+        usage_block = "Usage: не зафиксировано\n"
+    else:
+        usage_str = json.dumps(usage_dict, ensure_ascii=False) if usage_dict is not None else "не зафиксировано"
+        usage_block = (
+            f"Prompt Tokens: {prompt_tokens_str}\n"
+            f"Cached Tokens: {cached_tokens_str}\n"
+            f"Completion Tokens: {completion_tokens_str}\n"
+            f"Reasoning Tokens: {reasoning_tokens_str}\n"
+            f"Usage JSON: {usage_str}\n"
+        )
 
     request_payload = getattr(log_entry, "request_payload", None) or "<none>"
     raw_provider_resp = (
@@ -254,7 +796,8 @@ def build_ai_attempt_txt_file(log_entry: Any) -> str:
         f"Error Classification: {error_cls}\n"
         f"Error Message: {error_msg}\n"
         f"Diagnostics: {diagnostics}\n"
-        f"Finish Reason: {finish_reason}\n\n"
+        f"Finish Reason: {finish_reason}\n"
+        f"{usage_block}\n"
         f"========================================\n"
         f"📤 [1] FULL REQUEST PAYLOAD:\n"
         f"----------------------------------------\n"

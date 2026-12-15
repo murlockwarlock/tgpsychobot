@@ -184,6 +184,11 @@ class AILog(Base):
     error_classification = Column(String, nullable=True)
     http_status = Column(Integer, nullable=True)
     finish_reason = Column(String, nullable=True)
+    prompt_tokens = Column(Integer, nullable=True)
+    cached_tokens = Column(Integer, nullable=True)
+    completion_tokens = Column(Integer, nullable=True)
+    reasoning_tokens = Column(Integer, nullable=True)
+    usage_json = Column(Text, nullable=True)
     diagnostics_json = Column(Text, nullable=True)
     provider_response_payload = Column(Text, nullable=True)
 
@@ -1927,6 +1932,16 @@ async def init_db():
                 sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN http_status INTEGER"))
             if 'finish_reason' not in ai_log_columns:
                 sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN finish_reason VARCHAR"))
+            if 'prompt_tokens' not in ai_log_columns:
+                sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN prompt_tokens INTEGER"))
+            if 'cached_tokens' not in ai_log_columns:
+                sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN cached_tokens INTEGER"))
+            if 'completion_tokens' not in ai_log_columns:
+                sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN completion_tokens INTEGER"))
+            if 'reasoning_tokens' not in ai_log_columns:
+                sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN reasoning_tokens INTEGER"))
+            if 'usage_json' not in ai_log_columns:
+                sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN usage_json TEXT"))
             if 'diagnostics_json' not in ai_log_columns:
                 sync_conn.execute(text("ALTER TABLE ai_logs ADD COLUMN diagnostics_json TEXT"))
             if 'provider_response_payload' not in ai_log_columns:
