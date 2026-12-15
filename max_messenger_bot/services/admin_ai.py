@@ -39,6 +39,7 @@ from provider_models import (
     validate_model_selection,
 )
 from ai_model_settings import (
+    MIN_AI_TIMEOUT_SECONDS,
     format_timeout_seconds,
     get_generation_capabilities,
     get_or_create_model_settings,
@@ -294,6 +295,7 @@ async def show_main_chat(client: MaxApiClient, chat_id: int) -> None:
         [callback_button("🏢 Выбрать провайдера", "admin_ai_main_chat_provider")],
         [callback_button("🤖 Выбрать модель", "admin_ai_main_chat_model")],
         [callback_button("⚙️ Параметры модели", f"admin_ai_models_{provider}")],
+        [callback_button("⏱️ Таймаут", "admin_ai_set_primary_timeout")],
         [callback_button("◀️ Назад", "admin_ai_keys")],
     ]
     primary_timeout = format_timeout_seconds(resolve_primary_timeout(config))
@@ -983,20 +985,36 @@ async def set_vision_model(
     await show_vision(client, chat_id)
 
 
-async def start_set_int(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, state_name: str, field: str, prompt: str) -> None:
-    await states.set(user_id, chat_id, state_name, {"field": field})
-    await client.send_message(chat_id=chat_id, text=prompt)
+async def start_set_int(
+    client: MaxApiClient,
+    states: StateStore,
+    chat_id: int,
+    user_id: int,
+    state_name: str,
+    field: str,
+    prompt: str,
+    *,
+    cancel_callback: str | None = None,
+) -> None:
+    data: dict[str, str] = {"field": field}
+    if cancel_callback:
+        data["cancel_callback"] = cancel_callback
+    await states.set(user_id, chat_id, state_name, data)
+    attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
+    await client.send_message(chat_id=chat_id, text=prompt, attachments=attachments)
 
 
 async def save_int(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, text: str, *, minimum: int = 0) -> None:
+    snapshot = await states.get(user_id)
+    cancel_callback = snapshot.data.get("cancel_callback") if snapshot and isinstance(snapshot.data, dict) else None
     try:
         value = int(text.strip())
         if value < minimum:
             raise ValueError
     except ValueError:
-        await client.send_message(chat_id=chat_id, text=f"Введите целое число не меньше {minimum}.")
+        attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
+        await client.send_message(chat_id=chat_id, text=f"Введите целое число не меньше {minimum}.", attachments=attachments)
         return
-    snapshot = await states.get(user_id)
     field = snapshot.data.get("field") if snapshot else None
     if not field:
         await client.send_message(chat_id=chat_id, text="Состояние настройки потеряно.")
@@ -1006,7 +1024,14 @@ async def save_int(client: MaxApiClient, states: StateStore, chat_id: int, user_
         setattr(config, field, value)
         await session.commit()
     await states.clear(user_id)
-    await show_common(client, chat_id) if field in {"context_limit_first", "context_limit_recent", "primary_timeout", "fallback_timeout"} else await show_keys(client, chat_id)
+    if field == "primary_timeout":
+        await show_main_chat(client, chat_id)
+    elif field == "fallback_timeout":
+        await show_fallback_screen(client, chat_id)
+    elif field in {"context_limit_first", "context_limit_recent"}:
+        await show_common(client, chat_id)
+    else:
+        await show_keys(client, chat_id)
 
 
 async def start_set_temperature(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int) -> None:
@@ -1197,6 +1222,7 @@ async def show_fallback_screen(client: MaxApiClient, chat_id: int) -> None:
         [callback_button("❌ Выключить" if config.allow_fallback else "✅ Включить", "admin_ai_fallback_toggle")],
         [callback_button("🏢 Выбрать провайдера", "admin_ai_fallback_provider")],
         [callback_button("🤖 Выбрать модель", "admin_ai_fallback_model")],
+        [callback_button("⏱️ Таймаут", "admin_ai_set_fallback_timeout")],
         [callback_button("⬅️ Назад", "admin_ai_keys")],
     ]
     fb_timeout = format_timeout_seconds(resolve_fallback_timeout(config))

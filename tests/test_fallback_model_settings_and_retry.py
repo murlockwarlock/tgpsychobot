@@ -1223,3 +1223,218 @@ async def test_max_admin_common_main_and_fallback_show_split_timeouts(runtime_db
 
     await max_admin_ai.show_fallback_screen(client, 101)
     assert "Таймаут: <b>540 сек.</b>" in sent[-1]["body"]["text"]
+
+
+@pytest.mark.ui_journey
+@pytest.mark.asyncio
+async def test_max_admin_primary_and_fallback_timeout_edit_full_journey(runtime_db, monkeypatch):
+    from max_messenger_bot import app as max_app_module
+    from max_messenger_bot.app import MaxBotApplication
+
+    async def _true_async(*args, **kwargs):
+        return True
+
+    async with runtime_db() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.provider = PROVIDER_DEEPSEEK
+        cfg.deepseek_model = "deepseek-v4-pro"
+        cfg.allow_fallback = True
+        cfg.fallback_provider = PROVIDER_OPENROUTER
+        cfg.fallback_model = "deepseek/deepseek-v4-pro"
+        cfg.primary_timeout = 60
+        cfg.fallback_timeout = 60
+        await s.commit()
+
+    monkeypatch.setattr(max_app_module.common, "is_admin", _true_async)
+    monkeypatch.setattr(max_app_module.common, "ensure_user", _true_async)
+
+    sent: list[dict] = []
+
+    async def fake_request(method, path, *, params=None, json_data=None, expected_status=200):
+        sent.append({"method": method, "path": path, "params": params or {}, "body": json_data or {}})
+        if path == "/messages":
+            return {"message": {"body": {"mid": f"m{len(sent)}"}}}
+        return {}
+
+    client = MaxApiClient(token="t", base_url="https://max.test")
+    client._request = fake_request
+    app = MaxBotApplication(client=client)
+    update_id = 0
+    admin_id = 1001
+    chat_id = 1001
+
+    def _buttons(body: dict) -> list[dict]:
+        return [
+            btn
+            for att in (body.get("attachments") or [])
+            if att.get("type") == "inline_keyboard"
+            for row in att.get("payload", {}).get("buttons", [])
+            for btn in row
+        ]
+
+    def _last_message() -> dict:
+        msgs = [c["body"] for c in sent if c["path"] == "/messages"]
+        assert msgs, sent
+        return msgs[-1]
+
+    async def press(payload: str, current_body: dict | None = None) -> dict:
+        nonlocal update_id
+        if current_body is not None:
+            visible = {b["payload"] for b in _buttons(current_body)}
+            assert payload in visible, (payload, sorted(visible))
+        sent.clear()
+        update_id += 1
+        await app.handle_update({
+            "update_type": "message_callback",
+            "update_id": update_id,
+            "callback": {
+                "callback_id": f"cb_{update_id}",
+                "payload": payload,
+                "user": {"user_id": admin_id, "name": "Admin"},
+                "sender": {"user_id": admin_id, "name": "Admin"},
+            },
+            "message": {
+                "recipient": {"chat_id": chat_id},
+                "body": {"mid": f"msg_{update_id}", "text": ""},
+            },
+        })
+        return _last_message()
+
+    async def send_text(value: str) -> dict:
+        nonlocal update_id
+        sent.clear()
+        update_id += 1
+        await app.handle_update({
+            "update_type": "message_created",
+            "update_id": update_id,
+            "message": {
+                "body": {"text": value},
+                "recipient": {"chat_id": chat_id},
+                "sender": {"user_id": admin_id, "name": "Admin"},
+            },
+        })
+        return _last_message()
+
+    # 1. Open Основной чат -> start timeout edit -> invalid inputs -> cancel -> verify cleared state
+    keys = await press("admin_ai_keys")
+    main_chat = await press("admin_ai_main_chat", keys)
+    assert "Таймаут: <b>60 сек.</b>" in main_chat["text"]
+    prompt = await press("admin_ai_set_primary_timeout", main_chat)
+    assert "основной модели" in prompt["text"]
+    assert "Telegram" not in prompt["text"]
+
+    err_msg = await send_text("abc")
+    assert "не меньше 5" in err_msg["text"]
+    err_msg = await send_text("4")
+    assert "не меньше 5" in err_msg["text"]
+    main_chat = await press("admin_ai_cancel_primary_timeout", err_msg)
+    assert "Основной чат" in main_chat["text"]
+    assert "Таймаут: <b>60 сек.</b>" in main_chat["text"]
+    assert await app.states.get(admin_id) is None
+
+    # 2. Save primary_timeout=180 -> returns to Основной чат -> Back -> reopen confirms persistence
+    prompt = await press("admin_ai_set_primary_timeout", main_chat)
+    main_chat = await send_text("180")
+    assert "Основной чат" in main_chat["text"]
+    assert "Таймаут: <b>180 сек.</b>" in main_chat["text"]
+    assert await app.states.get(admin_id) is None
+    keys = await press("admin_ai_keys", main_chat)
+    main_chat = await press("admin_ai_main_chat", keys)
+    assert "Таймаут: <b>180 сек.</b>" in main_chat["text"]
+
+    # 3. Open Резерв текста -> invalid -> cancel -> save 540 -> returns to Резерв текста -> Back -> reopen
+    keys = await press("admin_ai_keys", main_chat)
+    fb_screen = await press("admin_ai_text_fallback", keys)
+    assert "Таймаут: <b>60 сек.</b>" in fb_screen["text"]
+    fb_prompt = await press("admin_ai_set_fallback_timeout", fb_screen)
+    assert "резервной модели" in fb_prompt["text"]
+    fb_err = await send_text("2")
+    assert "не меньше 5" in fb_err["text"]
+    fb_screen = await press("admin_ai_cancel_fallback_timeout", fb_err)
+    assert "Резерв текста" in fb_screen["text"]
+    assert "Таймаут: <b>60 сек.</b>" in fb_screen["text"]
+    assert await app.states.get(admin_id) is None
+
+    await press("admin_ai_set_fallback_timeout", fb_screen)
+    fb_screen = await send_text("540")
+    assert "Резерв текста" in fb_screen["text"]
+    assert "Таймаут: <b>540 сек.</b>" in fb_screen["text"]
+    keys = await press("admin_ai_keys", fb_screen)
+    fb_screen = await press("admin_ai_text_fallback", keys)
+    assert "Таймаут: <b>540 сек.</b>" in fb_screen["text"]
+
+    # 4. Общие настройки shows both, has no ambiguous button; legacy callback does NOT point to Telegram
+    keys = await press("admin_ai_keys", fb_screen)
+    common_screen = await press("admin_ai_common", keys)
+    assert "Таймаут (основной): <b>180 сек.</b>" in common_screen["text"]
+    assert "Таймаут (резерв): <b>540 сек.</b>" in common_screen["text"]
+    assert "admin_ai_set_timeout" not in {b["payload"] for b in _buttons(common_screen)}
+
+    common_after_legacy = await press("admin_ai_set_timeout")
+    all_texts = " ".join(c["body"].get("text", "") for c in sent if c["path"] == "/messages")
+    assert "Telegram" not in all_texts and "телеграм" not in all_texts.lower()
+    assert "Общие настройки" in common_after_legacy["text"]
+
+    # 5. Non-admin cannot mutate timeouts
+    async def _false_async(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(max_app_module.common, "is_admin", _false_async)
+    update_id += 1
+    await app.handle_update({
+        "update_type": "message_callback",
+        "update_id": update_id,
+        "callback": {
+            "callback_id": f"cb_{update_id}",
+            "payload": "admin_ai_set_primary_timeout",
+            "user": {"user_id": 9999, "name": "User"},
+            "sender": {"user_id": 9999, "name": "User"},
+        },
+        "message": {"recipient": {"chat_id": 9999}, "body": {"mid": "m_na", "text": ""}},
+    })
+    assert await app.states.get(9999) is None
+
+    async with runtime_db() as s:
+        cfg = await s.get(AIConfig, 1)
+        assert cfg.primary_timeout == 180
+        assert cfg.fallback_timeout == 540
+
+    # 6. Runtime verification in MAX uses the UI-saved 180.0s / 540.0s timeouts on wait_for and clients
+    wait_for_timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(coro, timeout=None, *args, **kwargs):
+        wait_for_timeouts.append(float(timeout))
+        return await real_wait_for(coro, timeout=timeout, *args, **kwargs)
+
+    real_async_openai = max_ai.AsyncOpenAI
+    real_async_client = httpx.AsyncClient
+    openai_timeouts: list[float] = []
+    httpx_timeouts: list[float] = []
+
+    class SpyOpenAI(real_async_openai):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            openai_timeouts.append(self.timeout.read if hasattr(self.timeout, "read") else float(self.timeout))
+
+    class SpyHttpx(real_async_client):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            httpx_timeouts.append(self.timeout.read if hasattr(self.timeout, "read") else float(self.timeout))
+
+    async def ds_fail(self, **kwargs):
+        raise max_ai.AIServiceError("primary down")
+
+    async def or_ok(self, url, *args, **kwargs):
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "MAX OK"}}]})
+
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+    monkeypatch.setattr(max_ai, "AsyncOpenAI", SpyOpenAI)
+    monkeypatch.setattr(httpx, "AsyncClient", SpyHttpx)
+    with patch("openai.resources.chat.completions.AsyncCompletions.create", ds_fail), \
+         patch.object(real_async_client, "post", or_ok):
+        assert await max_ai.get_ai_response(101, "check max timeouts") == "MAX OK"
+
+    assert wait_for_timeouts[:2] == [180.0, 540.0]
+    assert openai_timeouts[0] == 180.0
+    assert 535.0 <= httpx_timeouts[-1] <= 540.0

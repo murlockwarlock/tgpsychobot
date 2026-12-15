@@ -829,6 +829,16 @@ class MaxBotApplication:
             if state.state == "admin_ai_set_audio_limit":
                 await admin_ai_service.save_int(self.client, self.states, message.chat_id, message.sender.user_id, text, minimum=0)
                 return
+            if state.state in {"admin_ai_set_primary_timeout", "admin_ai_set_fallback_timeout"}:
+                await admin_ai_service.save_int(
+                    self.client,
+                    self.states,
+                    message.chat_id,
+                    message.sender.user_id,
+                    text,
+                    minimum=admin_ai_service.MIN_AI_TIMEOUT_SECONDS,
+                )
+                return
             if state.state == "admin_ai_set_temperature":
                 await admin_ai_service.save_model_temperature(self.client, self.states, message.chat_id, message.sender.user_id, text)
                 return
@@ -2802,8 +2812,32 @@ class MaxBotApplication:
             if data == "admin_ai_set_audio_limit":
                 await admin_ai_service.start_set_int(self.client, self.states, chat_id, user_id, "admin_ai_set_audio_limit", "max_voice_duration_sec", "Введите лимит аудио в секундах.")
                 return
+            if data == "admin_ai_set_primary_timeout":
+                await admin_ai_service.start_set_int(
+                    self.client,
+                    self.states,
+                    chat_id,
+                    user_id,
+                    "admin_ai_set_primary_timeout",
+                    "primary_timeout",
+                    f"Введите таймаут основной модели в секундах (целое число, не меньше {admin_ai_service.MIN_AI_TIMEOUT_SECONDS}).",
+                    cancel_callback="admin_ai_cancel_primary_timeout",
+                )
+                return
+            if data == "admin_ai_set_fallback_timeout":
+                await admin_ai_service.start_set_int(
+                    self.client,
+                    self.states,
+                    chat_id,
+                    user_id,
+                    "admin_ai_set_fallback_timeout",
+                    "fallback_timeout",
+                    f"Введите таймаут резервной модели в секундах (целое число, не меньше {admin_ai_service.MIN_AI_TIMEOUT_SECONDS}).",
+                    cancel_callback="admin_ai_cancel_fallback_timeout",
+                )
+                return
             if data == "admin_ai_set_timeout":
-                await self.client.send_message(chat_id=chat_id, text="Таймауты разделены на основной и резервный. Настройте их в разделах «Основной чат» и «Резерв текста» в Telegram-админке.")
+                await self.client.send_message(chat_id=chat_id, text="Таймауты разделены на основной и резервный. Настройте их в разделах «Основной чат» и «Резерв текста».")
                 await admin_ai_service.show_common(self.client, chat_id)
                 return
             if data == "admin_ai_set_temperature":
@@ -2826,6 +2860,14 @@ class MaxBotApplication:
                 return
             if data in {"admin_ai_cancel_system_prompt", "admin_ai_cancel_global_prompt_appendix"}:
                 await admin_ai_service.cancel_prompt_input(self.client, self.states, chat_id, user_id)
+                return
+            if data == "admin_ai_cancel_primary_timeout":
+                await self.states.clear(user_id)
+                await admin_ai_service.show_main_chat(self.client, chat_id)
+                return
+            if data == "admin_ai_cancel_fallback_timeout":
+                await self.states.clear(user_id)
+                await admin_ai_service.show_fallback_screen(self.client, chat_id)
                 return
             if data.startswith("admin_ai_log_file_"):
                 await self.client.answer_callback(callback.callback_id)
