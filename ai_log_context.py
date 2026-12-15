@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping, Set as AbstractSet
+from enum import Enum
 from typing import Any
 
 
@@ -222,18 +223,149 @@ def sanitize_provider_usage(usage: Any) -> dict[str, Any] | None:
     return cleaned if isinstance(cleaned, dict) and cleaned else None
 
 
+_USAGE_CONTAINER_KEYS = ("usage", "usageMetadata", "usage_metadata")
+_RESPONSES_TERMINAL_STATUSES = frozenset({
+    "completed",
+    "incomplete",
+    "failed",
+    "cancelled",
+    "queued",
+    "in_progress",
+})
+
+
+def _get_field(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _as_nonempty_str(value: Any) -> str | None:
+    if isinstance(value, Enum):
+        value = value.value
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _first_exact_int(*values: Any) -> int | None:
+    for value in values:
+        parsed = _as_exact_int(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _finite_nonneg_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
 def extract_provider_usage(response: Any) -> dict[str, Any] | None:
-    """Extract and sanitize ``usage`` from a provider response object or mapping."""
+    """Extract and sanitize usage/usageMetadata from a provider response object or mapping."""
     if response is None:
         return None
-    raw_usage = response.get("usage") if isinstance(response, Mapping) else getattr(response, "usage", None)
-    if raw_usage is None and not isinstance(response, Mapping):
+    for key in _USAGE_CONTAINER_KEYS:
+        raw_usage = _get_field(response, key)
+        if raw_usage is not None:
+            cleaned = sanitize_provider_usage(raw_usage)
+            if cleaned is not None:
+                return cleaned
+    if not isinstance(response, Mapping):
         for extra_attr in ("model_extra", "__pydantic_extra__"):
             extra = getattr(response, extra_attr, None)
-            if isinstance(extra, Mapping) and "usage" in extra:
-                raw_usage = extra.get("usage")
-                break
-    return sanitize_provider_usage(raw_usage)
+            if isinstance(extra, Mapping):
+                for key in _USAGE_CONTAINER_KEYS:
+                    if key in extra and extra.get(key) is not None:
+                        cleaned = sanitize_provider_usage(extra.get(key))
+                        if cleaned is not None:
+                            return cleaned
+    return None
+
+
+def extract_provider_finish_reason(response: Any) -> str | None:
+    """Extract a provider's finish_reason or native equivalent without fabricating values."""
+    if response is None:
+        return None
+
+    choices = _get_field(response, "choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        reason = _as_nonempty_str(_get_field(choices[0], "finish_reason"))
+        if reason is not None:
+            return reason
+
+    stop_reason = _as_nonempty_str(_get_field(response, "stop_reason"))
+    if stop_reason is not None:
+        return stop_reason
+
+    candidates = _get_field(response, "candidates")
+    if isinstance(candidates, (list, tuple)) and candidates:
+        cand = candidates[0]
+        reason = _as_nonempty_str(_get_field(cand, "finishReason")) or _as_nonempty_str(
+            _get_field(cand, "finish_reason")
+        )
+        if reason is not None:
+            return reason
+
+    prompt_feedback = _get_field(response, "promptFeedback")
+    if prompt_feedback is None:
+        prompt_feedback = _get_field(response, "prompt_feedback")
+    if prompt_feedback is not None:
+        block_reason = _as_nonempty_str(_get_field(prompt_feedback, "blockReason")) or _as_nonempty_str(
+            _get_field(prompt_feedback, "block_reason")
+        )
+        if block_reason is not None:
+            return block_reason
+
+    status = _as_nonempty_str(_get_field(response, "status"))
+    if status is not None:
+        normalized_status = status.lower()
+        if normalized_status == "incomplete":
+            incomplete_details = _get_field(response, "incomplete_details")
+            inc_reason = _as_nonempty_str(_get_field(incomplete_details, "reason"))
+            if inc_reason is not None:
+                return inc_reason
+            return "incomplete"
+        if normalized_status in _RESPONSES_TERMINAL_STATUSES:
+            return normalized_status
+
+    return None
+
+
+def capture_provider_response_metadata(
+    request_capture: dict[str, Any] | None,
+    response: Any = None,
+    *,
+    http_status: int | None = None,
+    finish_reason: Any = None,
+    usage: Any = None,
+) -> dict[str, Any]:
+    """Normalize and record http_status, finish_reason, and usage onto request_capture."""
+    resolved_finish = _as_nonempty_str(finish_reason)
+    if resolved_finish is None and response is not None:
+        resolved_finish = extract_provider_finish_reason(response)
+
+    resolved_usage = sanitize_provider_usage(usage) if usage is not None else None
+    if resolved_usage is None and response is not None:
+        resolved_usage = extract_provider_usage(response)
+
+    if isinstance(request_capture, dict):
+        if http_status is not None:
+            request_capture["http_status"] = http_status
+        if resolved_finish is not None:
+            request_capture["finish_reason"] = resolved_finish
+        if resolved_usage is not None:
+            request_capture["usage"] = resolved_usage
+
+    return {
+        "http_status": http_status,
+        "finish_reason": resolved_finish,
+        "usage": resolved_usage,
+    }
 
 
 def _as_exact_int(value: Any) -> int | None:
@@ -254,26 +386,122 @@ def extract_usage_token_counts(usage: Mapping[str, Any] | None) -> dict[str, int
             "reasoning_tokens": None,
         }
     prompt_details = usage.get("prompt_tokens_details")
-    cached_tokens = (
-        _as_exact_int(prompt_details.get("cached_tokens"))
-        if isinstance(prompt_details, Mapping)
-        else None
-    )
-    if cached_tokens is None:
-        cached_tokens = _as_exact_int(usage.get("prompt_cache_hit_tokens"))
-
+    input_details = usage.get("input_tokens_details")
     completion_details = usage.get("completion_tokens_details")
-    reasoning_tokens = (
-        _as_exact_int(completion_details.get("reasoning_tokens"))
-        if isinstance(completion_details, Mapping)
-        else None
+    output_details = usage.get("output_tokens_details")
+
+    prompt_tokens = _first_exact_int(
+        usage.get("prompt_tokens"),
+        usage.get("input_tokens"),
+        usage.get("promptTokenCount"),
+        usage.get("prompt_token_count"),
+    )
+    cached_tokens = _first_exact_int(
+        prompt_details.get("cached_tokens") if isinstance(prompt_details, Mapping) else None,
+        input_details.get("cached_tokens") if isinstance(input_details, Mapping) else None,
+        usage.get("prompt_cache_hit_tokens"),
+        usage.get("cache_read_input_tokens"),
+        usage.get("cachedContentTokenCount"),
+        usage.get("cached_content_token_count"),
+        usage.get("cached_tokens"),
+    )
+    completion_tokens = _first_exact_int(
+        usage.get("completion_tokens"),
+        usage.get("output_tokens"),
+        usage.get("candidatesTokenCount"),
+        usage.get("candidates_token_count"),
+    )
+    reasoning_tokens = _first_exact_int(
+        completion_details.get("reasoning_tokens") if isinstance(completion_details, Mapping) else None,
+        output_details.get("reasoning_tokens") if isinstance(output_details, Mapping) else None,
+        usage.get("reasoning_tokens"),
+        usage.get("thoughtsTokenCount"),
+        usage.get("thoughts_token_count"),
     )
     return {
-        "prompt_tokens": _as_exact_int(usage.get("prompt_tokens")),
+        "prompt_tokens": prompt_tokens,
         "cached_tokens": cached_tokens,
-        "completion_tokens": _as_exact_int(usage.get("completion_tokens")),
+        "completion_tokens": completion_tokens,
         "reasoning_tokens": reasoning_tokens,
     }
+
+
+def is_waiting_for_retry_backoff(request_capture: Mapping[str, Any] | None) -> bool:
+    """Return True when paused between a recorded retry attempt and the next HTTP attempt."""
+    if not isinstance(request_capture, Mapping):
+        return False
+    if not request_capture.get("_retry_wait_pending"):
+        return False
+    retry_records = request_capture.get("_retry_attempts")
+    if not isinstance(retry_records, list) or not retry_records:
+        return False
+    if request_capture.get("_current_attempt_started_at") is not None:
+        return False
+    if request_capture.get("_final_attempt_latency_ms") is not None:
+        return False
+    return True
+
+
+def _sum_retry_latencies_ms(retry_records: list[Any]) -> int:
+    return sum(
+        int(rec["latency_ms"])
+        for rec in retry_records
+        if isinstance(rec, Mapping)
+        and isinstance(rec.get("latency_ms"), (int, float))
+        and not isinstance(rec.get("latency_ms"), bool)
+    )
+
+
+def build_retry_backoff_abort_diagnostics(
+    request_capture: Mapping[str, Any] | None,
+    *,
+    total_latency_ms: int | None = None,
+    finished_at_monotonic: float | None = None,
+    error_meta: Mapping[str, Any] | None = None,
+    error_type: str | None = None,
+    error_classification: str | None = None,
+    error_message: str | None = None,
+) -> dict[str, Any] | None:
+    """Build diagnostics explaining that a scheduled retry never started due to abort/timeout."""
+    if not is_waiting_for_retry_backoff(request_capture):
+        return None
+    assert isinstance(request_capture, Mapping)
+    retry_records = request_capture.get("_retry_attempts") or []
+
+    backoff_wait_ms: int | None = None
+    wait_started_at = _finite_nonneg_number(request_capture.get("_retry_wait_started_at"))
+    finished_at = _finite_nonneg_number(finished_at_monotonic)
+    if wait_started_at is not None and finished_at is not None:
+        backoff_wait_ms = max(0, int((finished_at - wait_started_at) * 1000))
+    elif total_latency_ms is not None:
+        backoff_wait_ms = max(0, int(total_latency_ms) - _sum_retry_latencies_ms(retry_records))
+
+    planned_delay_ms = _as_exact_int(request_capture.get("_retry_wait_delay_ms"))
+    eff_type = error_type or (error_meta.get("error_type") if isinstance(error_meta, Mapping) else None)
+    eff_cls = error_classification or (
+        error_meta.get("error_classification") if isinstance(error_meta, Mapping) else None
+    )
+    eff_msg = error_message or (error_meta.get("error_message") if isinstance(error_meta, Mapping) else None)
+
+    diag: dict[str, Any] = {
+        "will_retry": False,
+        "retry_scheduled": True,
+        "retry_not_started": True,
+        "retry_aborted_during_backoff": True,
+    }
+    if backoff_wait_ms is not None:
+        diag["retry_backoff_wait_ms"] = backoff_wait_ms
+    if planned_delay_ms is not None:
+        diag["retry_planned_delay_ms"] = planned_delay_ms
+    if total_latency_ms is not None:
+        diag["overall_latency_ms"] = max(0, int(total_latency_ms))
+    if eff_type is not None:
+        diag["overall_error_type"] = str(eff_type)
+    if eff_cls is not None:
+        diag["overall_error_classification"] = str(eff_cls)
+    if eff_msg:
+        diag["overall_error_message"] = _sanitize_secret_text(str(eff_msg))
+    return diag
 
 
 def extract_attempt_response_metadata(
@@ -283,20 +511,37 @@ def extract_attempt_response_metadata(
     error_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve finish_reason, http_status, and usage from error metadata and request_capture."""
+    allow_capture = isinstance(request_capture, Mapping) and not is_waiting_for_retry_backoff(request_capture)
+
     finish_reason = error_meta.get("finish_reason") if isinstance(error_meta, Mapping) else None
     if finish_reason is None and error is not None:
-        finish_reason = getattr(error, "finish_reason", None)
-    if finish_reason is None and isinstance(request_capture, Mapping):
-        finish_reason = request_capture.get("finish_reason")
+        finish_reason = _as_nonempty_str(getattr(error, "finish_reason", None))
+    if finish_reason is None and error is not None:
+        body = getattr(error, "body", None)
+        if body is None and getattr(error, "__cause__", None) is not None:
+            body = getattr(error.__cause__, "body", None)
+        if isinstance(body, Mapping):
+            finish_reason = extract_provider_finish_reason(body)
+    if finish_reason is None and allow_capture:
+        assert isinstance(request_capture, Mapping)
+        finish_reason = _as_nonempty_str(request_capture.get("finish_reason"))
 
     http_status = error_meta.get("http_status") if isinstance(error_meta, Mapping) else None
     if http_status is None and error is not None:
-        http_status = getattr(error, "http_status", None)
-    if http_status is None and isinstance(request_capture, Mapping):
-        http_status = request_capture.get("http_status")
+        http_status = _first_exact_int(getattr(error, "http_status", None), getattr(error, "status_code", None))
+    if http_status is None and allow_capture:
+        assert isinstance(request_capture, Mapping)
+        http_status = _as_exact_int(request_capture.get("http_status"))
 
     usage = getattr(error, "usage", None) if error is not None else None
-    if usage is None and isinstance(request_capture, Mapping):
+    if usage is None and error is not None:
+        body = getattr(error, "body", None)
+        if body is None and getattr(error, "__cause__", None) is not None:
+            body = getattr(error.__cause__, "body", None)
+        if isinstance(body, Mapping):
+            usage = extract_provider_usage(body)
+    if usage is None and allow_capture:
+        assert isinstance(request_capture, Mapping)
         usage = request_capture.get("usage")
     if usage is None and isinstance(error_meta, Mapping):
         diag = error_meta.get("diagnostics")
@@ -316,35 +561,31 @@ def resolve_final_attempt_latency_ms(
     *,
     finished_at_monotonic: float | None = None,
 ) -> int | None:
-    """Return the duration of the final attempt alone when internal retries occurred."""
+    """Return the duration of the final attempt alone when internal retries occurred.
+
+    Returns ``None`` if execution stopped while waiting in retry backoff before
+    the next HTTP attempt started, so wait time is never misreported as attempt latency.
+    """
     if not isinstance(request_capture, Mapping):
         return total_latency_ms
     retry_records = request_capture.get("_retry_attempts")
     if not isinstance(retry_records, list) or not retry_records:
         return total_latency_ms
+    if is_waiting_for_retry_backoff(request_capture):
+        return None
 
-    final_ms = request_capture.get("_final_attempt_latency_ms")
-    if isinstance(final_ms, (int, float)) and not isinstance(final_ms, bool) and math.isfinite(final_ms):
+    final_ms = _finite_nonneg_number(request_capture.get("_final_attempt_latency_ms"))
+    if final_ms is not None:
         return max(0, int(final_ms))
 
-    started_at = request_capture.get("_current_attempt_started_at")
-    if (
-        isinstance(started_at, (int, float))
-        and not isinstance(started_at, bool)
-        and finished_at_monotonic is not None
-    ):
-        return max(0, int((finished_at_monotonic - started_at) * 1000))
+    started_at = _finite_nonneg_number(request_capture.get("_current_attempt_started_at"))
+    finished_at = _finite_nonneg_number(finished_at_monotonic)
+    if started_at is not None and finished_at is not None:
+        return max(0, int((finished_at - started_at) * 1000))
 
     if total_latency_ms is None:
         return None
-    prior_sum = sum(
-        int(rec["latency_ms"])
-        for rec in retry_records
-        if isinstance(rec, Mapping)
-        and isinstance(rec.get("latency_ms"), (int, float))
-        and not isinstance(rec.get("latency_ms"), bool)
-    )
-    return max(0, int(total_latency_ms) - prior_sum)
+    return max(0, int(total_latency_ms) - _sum_retry_latencies_ms(retry_records))
 
 
 def merge_http_attempt_diagnostics(diagnostics: Any, *, http_attempt: int | None) -> Any:
@@ -382,6 +623,7 @@ async def record_retry_attempt_logs(
     request_group_id: str | None = None,
     sanitize_capture_fn: Callable[[Any], Any] | None = None,
     extra_diagnostics: Mapping[str, Any] | None = None,
+    last_attempt_diagnostics: Mapping[str, Any] | None = None,
 ) -> tuple[list[int], int]:
     """Persist intermediate failed HTTP retry attempts captured by a provider adapter."""
     if not isinstance(request_capture, Mapping):
@@ -390,22 +632,27 @@ async def record_retry_attempt_logs(
     if not isinstance(retry_records, list) or not retry_records:
         return [], attempt_no_start
 
+    valid_records = [rec for rec in retry_records if isinstance(rec, Mapping)]
+    if not valid_records:
+        return [], attempt_no_start
+
     recorded_ids: list[int] = []
     attempt_no = attempt_no_start
-    for rec in retry_records:
-        if not isinstance(rec, Mapping):
-            continue
+    last_idx = len(valid_records) - 1
+    for idx, rec in enumerate(valid_records):
         rec_capture = rec.get("request_capture")
         if sanitize_capture_fn is not None and rec_capture is not None:
             rec_capture = sanitize_capture_fn(rec_capture)
         rec_diag = rec.get("diagnostics")
         if isinstance(rec_diag, Mapping):
             rec_diag = dict(rec_diag)
-        elif rec_diag is None and extra_diagnostics:
+        elif rec_diag is None and (extra_diagnostics or (last_attempt_diagnostics and idx == last_idx)):
             rec_diag = {}
         if isinstance(rec_diag, dict) and extra_diagnostics:
             for k, v in extra_diagnostics.items():
                 rec_diag.setdefault(k, v)
+        if isinstance(rec_diag, dict) and last_attempt_diagnostics and idx == last_idx:
+            rec_diag.update(last_attempt_diagnostics)
         log_id = await record_ai_attempt_log(
             session,
             user_id=user_id,
@@ -525,7 +772,7 @@ async def record_ai_attempt_log(
         finish_reason = sanitize_secret_values(finish_reason)
 
     raw_usage = usage
-    if raw_usage is None and isinstance(request_capture, Mapping):
+    if raw_usage is None and isinstance(request_capture, Mapping) and not is_waiting_for_retry_backoff(request_capture):
         raw_usage = request_capture.get("usage")
     if raw_usage is None and isinstance(diagnostics, Mapping):
         raw_usage = diagnostics.get("usage")

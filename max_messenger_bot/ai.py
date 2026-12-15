@@ -28,8 +28,12 @@ from media_scope import load_available_media
 from ai_integration import _build_ai_attempt
 from ai_log_context import (
     apply_ai_log_context,
+    build_retry_backoff_abort_diagnostics,
+    capture_provider_response_metadata,
     extract_attempt_response_metadata,
+    extract_provider_finish_reason,
     extract_provider_usage,
+    is_waiting_for_retry_backoff,
     merge_http_attempt_diagnostics,
     record_ai_attempt_log,
     record_retry_attempt_logs,
@@ -130,6 +134,7 @@ from ai_model_settings import (
 )
 from kie_chat import (
     build_kie_chat_request,
+    extract_kie_chat_response_metadata,
     extract_kie_chat_response_text,
     extract_kie_chat_text,
     kie_error_classification,
@@ -396,6 +401,7 @@ async def _call_openai(
         except Exception as act_err:
             log.warning("Failed to mark activity before outbound call: %s", act_err)
     response = await client.chat.completions.create(**payload)
+    capture_provider_response_metadata(request_capture, response, http_status=200)
     return response.choices[0].message.content or ""
 
 
@@ -557,6 +563,7 @@ async def _call_claude(
         except Exception as act_err:
             log.warning("Failed to mark activity before outbound call: %s", act_err)
     response = await client.messages.create(**payload)
+    capture_provider_response_metadata(request_capture, response, http_status=200)
     return response.content[0].text
 
 
@@ -625,6 +632,11 @@ async def _call_gemini(
                 response_status = int(response_status)
             except (TypeError, ValueError):
                 response_status = 200
+        capture_provider_response_metadata(
+            request_capture,
+            data if isinstance(data, dict) else None,
+            http_status=response_status,
+        )
         _raise_gemini_payload_failure(
             data,
             status=response_status,
@@ -913,6 +925,9 @@ async def _call_kie_vision_inference(
         )
 
     resp_json = _kie_payload_from_response(response)
+    if isinstance(resp_json, dict):
+        raw_meta = extract_kie_chat_response_metadata(response, "openai_chat", stream=False, payload=resp_json)
+        capture_provider_response_metadata(request_capture, http_status=response.status_code, **raw_meta)
 
     response_payload = _validate_kie_json_response(
         response.status_code, resp_json,
@@ -920,9 +935,8 @@ async def _call_kie_vision_inference(
     )
 
     choices = response_payload.get("choices") if isinstance(response_payload, dict) else []
-    first_choice = choices[0] if (choices and isinstance(choices, list)) else {}
-    finish_reason = first_choice.get("finish_reason") if isinstance(first_choice, dict) else None
-    usage_data = response_payload.get("usage") if isinstance(response_payload, dict) else None
+    finish_reason = extract_provider_finish_reason(response_payload)
+    usage_data = extract_provider_usage(response_payload)
     provider_code_val = resp_json.get("code") if isinstance(resp_json, dict) else None
 
     safe_resp_payload = None
@@ -1302,6 +1316,8 @@ async def _call_kie_text_chat(
             )
         if response.status_code != 200:
             error_payload = _kie_payload_from_response(response)
+            err_meta = extract_kie_chat_response_metadata(response, request.protocol, stream=False, payload=error_payload)
+            capture_provider_response_metadata(request_capture, http_status=response.status_code, **err_meta)
             _validate_kie_json_response(
                 response.status_code,
                 error_payload,
@@ -1314,22 +1330,38 @@ async def _call_kie_text_chat(
             except (TypeError, ValueError):
                 response_payload = None
             if is_kie_error_payload(response_payload):
+                err_meta = extract_kie_chat_response_metadata(
+                    response, request.protocol, stream=False, payload=response_payload
+                )
+                capture_provider_response_metadata(request_capture, http_status=response.status_code, **err_meta)
                 _validate_kie_json_response(
                     response.status_code,
                     response_payload,
                     context="Ошибка при обращении к KIE Chat API",
                 )
             text = extract_kie_chat_response_text(response, request.protocol, stream=True)
+            kie_meta = extract_kie_chat_response_metadata(
+                response, request.protocol, stream=True, payload=response_payload
+            )
+            capture_provider_response_metadata(request_capture, http_status=response.status_code, **kie_meta)
         else:
             try:
+                raw_json = _kie_payload_from_response(response)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                text = extract_kie_chat_response_text(response, request.protocol, stream=True)
+                kie_meta = extract_kie_chat_response_metadata(response, request.protocol, stream=True)
+                capture_provider_response_metadata(request_capture, http_status=response.status_code, **kie_meta)
+            else:
+                kie_meta = extract_kie_chat_response_metadata(
+                    response, request.protocol, stream=False, payload=raw_json
+                )
+                capture_provider_response_metadata(request_capture, http_status=response.status_code, **kie_meta)
                 response_payload = _validate_kie_json_response(
                     response.status_code,
-                    _kie_payload_from_response(response),
+                    raw_json,
                     context="Ошибка при обращении к KIE Chat API",
                 )
                 text = extract_kie_chat_text(response_payload, request.protocol)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                text = extract_kie_chat_response_text(response, request.protocol, stream=True)
         if not text:
             raise AIServiceError("KIE chat returned empty content")
         return text
@@ -1771,6 +1803,17 @@ async def get_ai_response(
                 primary_diag = {}
             if exclude_message_id is not None:
                 primary_diag["user_message_id"] = exclude_message_id
+            primary_waiting_for_retry = is_waiting_for_retry_backoff(primary_capture)
+            primary_abort_diag = (
+                build_retry_backoff_abort_diagnostics(
+                    primary_capture,
+                    total_latency_ms=primary_latency,
+                    finished_at_monotonic=primary_end,
+                    error_meta=err_meta,
+                )
+                if primary_waiting_for_retry
+                else None
+            )
             prior_primary_ids, next_attempt_no = await record_retry_attempt_logs(
                 session,
                 request_capture=primary_capture,
@@ -1787,49 +1830,54 @@ async def get_ai_response(
                 prompt_summary=user_prompt if user_prompt else None,
                 request_group_id=request_group_id,
                 extra_diagnostics=retry_extra_diag,
+                last_attempt_diagnostics=primary_abort_diag,
             )
-            primary_retry_count = len(primary_capture.get("_retry_attempts") or ())
-            primary_latency = resolve_final_attempt_latency_ms(
-                primary_capture,
-                primary_latency,
-                finished_at_monotonic=primary_end,
-            )
-            primary_meta = extract_attempt_response_metadata(
-                primary_capture,
-                error=primary_err,
-                error_meta=err_meta,
-            )
-            if primary_retry_count:
-                primary_diag["http_attempt"] = primary_retry_count + 1
-            primary_log_id = await record_ai_attempt_log(
-                session,
-                user_id=user_id,
-                platform="max",
-                dialogue_id=active_dialogue_id,
-                topic_id=active_topic_id,
-                topic_name=active_topic.name if active_topic else None,
-                request_type=request_type or "chat",
-                provider=primary_prov,
-                model=primary_mod,
-                prompt_summary=user_prompt if user_prompt else None,
-                request_capture=primary_capture,
-                raw_response="",
-                latency_ms=primary_latency,
-                status="error",
-                request_group_id=request_group_id,
-                attempt_no=next_attempt_no,
-                attempt_role="primary",
-                error_type=err_meta["error_type"],
-                error_message=err_meta["error_message"],
-                error_classification=err_meta["error_classification"],
-                http_status=primary_meta["http_status"],
-                finish_reason=primary_meta["finish_reason"],
-                usage=primary_meta["usage"],
-                diagnostics=primary_diag if primary_diag else None,
-                provider_response_payload=err_meta["provider_response_payload"],
-            )
-            next_attempt_no += 1
-            primary_log_ids = [i for i in (*prior_primary_ids, primary_log_id) if i is not None]
+            if primary_waiting_for_retry:
+                primary_log_id = prior_primary_ids[-1] if prior_primary_ids else None
+                primary_log_ids = list(prior_primary_ids)
+            else:
+                primary_retry_count = len(primary_capture.get("_retry_attempts") or ())
+                primary_latency = resolve_final_attempt_latency_ms(
+                    primary_capture,
+                    primary_latency,
+                    finished_at_monotonic=primary_end,
+                )
+                primary_meta = extract_attempt_response_metadata(
+                    primary_capture,
+                    error=primary_err,
+                    error_meta=err_meta,
+                )
+                if primary_retry_count:
+                    primary_diag["http_attempt"] = primary_retry_count + 1
+                primary_log_id = await record_ai_attempt_log(
+                    session,
+                    user_id=user_id,
+                    platform="max",
+                    dialogue_id=active_dialogue_id,
+                    topic_id=active_topic_id,
+                    topic_name=active_topic.name if active_topic else None,
+                    request_type=request_type or "chat",
+                    provider=primary_prov,
+                    model=primary_mod,
+                    prompt_summary=user_prompt if user_prompt else None,
+                    request_capture=primary_capture,
+                    raw_response="",
+                    latency_ms=primary_latency,
+                    status="error",
+                    request_group_id=request_group_id,
+                    attempt_no=next_attempt_no,
+                    attempt_role="primary",
+                    error_type=err_meta["error_type"],
+                    error_message=err_meta["error_message"],
+                    error_classification=err_meta["error_classification"],
+                    http_status=primary_meta["http_status"],
+                    finish_reason=primary_meta["finish_reason"],
+                    usage=primary_meta["usage"],
+                    diagnostics=primary_diag if primary_diag else None,
+                    provider_response_payload=err_meta["provider_response_payload"],
+                )
+                next_attempt_no += 1
+                primary_log_ids = [i for i in (*prior_primary_ids, primary_log_id) if i is not None]
 
             from ai_incident_manager import get_provider_account_fingerprint, get_provider_api_key
             prim_api_k = get_provider_api_key(ai_config, primary_prov)
@@ -2381,6 +2429,17 @@ async def get_ai_response(
                         fb_diag = {}
                     if exclude_message_id is not None:
                         fb_diag["user_message_id"] = exclude_message_id
+                    fb_waiting_for_retry = is_waiting_for_retry_backoff(fallback_capture)
+                    fb_abort_diag = (
+                        build_retry_backoff_abort_diagnostics(
+                            fallback_capture,
+                            total_latency_ms=fb_latency,
+                            finished_at_monotonic=fb_end,
+                            error_meta=fb_err_meta,
+                        )
+                        if fb_waiting_for_retry
+                        else None
+                    )
                     prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
                         session,
                         request_capture=fallback_capture,
@@ -2397,48 +2456,54 @@ async def get_ai_response(
                         prompt_summary=user_prompt if user_prompt else None,
                         request_group_id=request_group_id,
                         extra_diagnostics=retry_extra_diag,
+                        last_attempt_diagnostics=fb_abort_diag,
                     )
-                    fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
-                    fb_latency = resolve_final_attempt_latency_ms(
-                        fallback_capture,
-                        fb_latency,
-                        finished_at_monotonic=fb_end,
-                    )
-                    fb_meta = extract_attempt_response_metadata(
-                        fallback_capture,
-                        error=fb_err,
-                        error_meta=fb_err_meta,
-                    )
-                    if fb_retry_count:
-                        fb_diag["http_attempt"] = fb_retry_count + 1
-                    fb_log_id = await record_ai_attempt_log(
-                        session,
-                        user_id=user_id,
-                        platform="max",
-                        dialogue_id=active_dialogue_id,
-                        topic_id=active_topic_id,
-                        topic_name=active_topic.name if active_topic else None,
-                        request_type=request_type or "chat",
-                        provider=fb_prov,
-                        model=fb_mod,
-                        prompt_summary=user_prompt if user_prompt else None,
-                        request_capture=fallback_capture,
-                        raw_response="",
-                        latency_ms=fb_latency,
-                        status="error",
-                        request_group_id=request_group_id,
-                        attempt_no=next_attempt_no,
-                        attempt_role="fallback",
-                        error_type=fb_err_meta["error_type"],
-                        error_message=fb_err_meta["error_message"],
-                        error_classification=fb_err_meta["error_classification"],
-                        http_status=fb_meta["http_status"],
-                        finish_reason=fb_meta["finish_reason"],
-                        usage=fb_meta["usage"],
-                        diagnostics=fb_diag if fb_diag else None,
-                        provider_response_payload=fb_err_meta["provider_response_payload"],
-                    )
-                    next_attempt_no += 1
+                    if fb_waiting_for_retry:
+                        fb_log_id = prior_fb_ids[-1] if prior_fb_ids else None
+                        fb_log_ids = list(prior_fb_ids)
+                    else:
+                        fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
+                        fb_latency = resolve_final_attempt_latency_ms(
+                            fallback_capture,
+                            fb_latency,
+                            finished_at_monotonic=fb_end,
+                        )
+                        fb_meta = extract_attempt_response_metadata(
+                            fallback_capture,
+                            error=fb_err,
+                            error_meta=fb_err_meta,
+                        )
+                        if fb_retry_count:
+                            fb_diag["http_attempt"] = fb_retry_count + 1
+                        fb_log_id = await record_ai_attempt_log(
+                            session,
+                            user_id=user_id,
+                            platform="max",
+                            dialogue_id=active_dialogue_id,
+                            topic_id=active_topic_id,
+                            topic_name=active_topic.name if active_topic else None,
+                            request_type=request_type or "chat",
+                            provider=fb_prov,
+                            model=fb_mod,
+                            prompt_summary=user_prompt if user_prompt else None,
+                            request_capture=fallback_capture,
+                            raw_response="",
+                            latency_ms=fb_latency,
+                            status="error",
+                            request_group_id=request_group_id,
+                            attempt_no=next_attempt_no,
+                            attempt_role="fallback",
+                            error_type=fb_err_meta["error_type"],
+                            error_message=fb_err_meta["error_message"],
+                            error_classification=fb_err_meta["error_classification"],
+                            http_status=fb_meta["http_status"],
+                            finish_reason=fb_meta["finish_reason"],
+                            usage=fb_meta["usage"],
+                            diagnostics=fb_diag if fb_diag else None,
+                            provider_response_payload=fb_err_meta["provider_response_payload"],
+                        )
+                        next_attempt_no += 1
+                        fb_log_ids = [i for i in (*prior_fb_ids, fb_log_id) if i is not None]
                     inc_primary = None
                     inc_fb = None
                     try:
@@ -2472,7 +2537,7 @@ async def get_ai_response(
                     except Exception as rec_err:
                         log.warning("Failed to record MAX AI fallback failure: %s", rec_err)
                     log.error("Fallback provider '%s' also failed: %s", fb_provider, fb_err)
-                    ai_log_ids = [i for i in (*primary_log_ids, *prior_fb_ids, fb_log_id) if i is not None]
+                    ai_log_ids = [i for i in (*primary_log_ids, *fb_log_ids) if i is not None]
                     terminal_attempts = (
                         _build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),
                         _build_ai_attempt(
@@ -3020,21 +3085,10 @@ async def _analyze_gemini(
             prefix="Ошибка анализа изображения (Gemini)",
         ) from exc
 
-    _raise_gemini_payload_failure(
-        data,
-        status=resp.status_code,
-        operation="vision",
-        prefix="Ошибка анализа изображения (Gemini)",
-        request_capture=request_capture,
-        headers=getattr(resp, "headers", None),
-    )
-    if not 200 <= resp.status_code < 300:
-        resp.raise_for_status()
-
-    candidates = data.get("candidates", [])
+    candidates = data.get("candidates", []) if isinstance(data, dict) else []
     cand = candidates[0] if candidates else {}
-    finish_reason = cand.get("finishReason")
-    usage_meta = data.get("usageMetadata")
+    finish_reason = extract_provider_finish_reason(data)
+    usage_meta = extract_provider_usage(data)
 
     safe_resp_payload = None
     try:
@@ -3050,6 +3104,17 @@ async def _analyze_gemini(
             request_capture["usage"] = usage_meta
         if safe_resp_payload is not None:
             request_capture["provider_response_payload"] = safe_resp_payload
+
+    _raise_gemini_payload_failure(
+        data,
+        status=resp.status_code,
+        operation="vision",
+        prefix="Ошибка анализа изображения (Gemini)",
+        request_capture=request_capture,
+        headers=getattr(resp, "headers", None),
+    )
+    if not 200 <= resp.status_code < 300:
+        resp.raise_for_status()
 
     diag_meta = {"usage": usage_meta} if usage_meta else None
 
@@ -3157,13 +3222,7 @@ async def _analyze_openai(
     refusal = getattr(msg, "refusal", None) if msg else None
     content = (getattr(msg, "content", "") or "") if msg else ""
 
-    usage_dict = None
-    usage_obj = getattr(response, "usage", None)
-    if usage_obj is not None:
-        try:
-            usage_dict = usage_obj.model_dump()
-        except Exception:
-            usage_dict = getattr(usage_obj, "__dict__", str(usage_obj))
+    usage_dict = extract_provider_usage(response)
 
     safe_resp_payload = None
     try:
@@ -3284,14 +3343,8 @@ async def _analyze_claude(
             log.warning("Failed to mark activity before outbound call: %s", act_err)
     response = await client.messages.create(**payload)
 
-    stop_reason = getattr(response, "stop_reason", None)
-    usage_dict = None
-    usage_obj = getattr(response, "usage", None)
-    if usage_obj is not None:
-        try:
-            usage_dict = usage_obj.model_dump()
-        except Exception:
-            usage_dict = getattr(usage_obj, "__dict__", str(usage_obj))
+    stop_reason = extract_provider_finish_reason(response)
+    usage_dict = extract_provider_usage(response)
 
     first_block = response.content[0] if getattr(response, "content", None) else None
     content = (getattr(first_block, "text", "") or "") if first_block else ""
@@ -3645,6 +3698,19 @@ async def analyze_image(
         retry_count = len(request_payload.get("_retry_attempts") or ()) if isinstance(request_payload, dict) else 0
         final_duration_ms = duration_ms
         if retry_count:
+            now_mono = time.monotonic()
+            waiting_for_retry = (not success) and is_waiting_for_retry_backoff(request_payload)
+            abort_diag = (
+                build_retry_backoff_abort_diagnostics(
+                    request_payload,
+                    total_latency_ms=duration_ms,
+                    finished_at_monotonic=now_mono,
+                    error_classification=eff_cls,
+                    error_message=sanitized_error,
+                )
+                if waiting_for_retry
+                else None
+            )
             async with async_session_maker() as audit_session:
                 _, next_no = await record_retry_attempt_logs(
                     audit_session,
@@ -3662,12 +3728,16 @@ async def analyze_image(
                     prompt_summary=prompt[:100] if prompt else None,
                     request_group_id=request_group_id,
                     sanitize_capture_fn=sanitize_vision_request_payload,
+                    last_attempt_diagnostics=abort_diag,
                 )
+            if waiting_for_retry:
+                attempt_counter = max(0, next_no - 1)
+                return
             attempt_counter = next_no
             final_duration_ms = resolve_final_attempt_latency_ms(
                 request_payload,
                 duration_ms,
-                finished_at_monotonic=time.monotonic(),
+                finished_at_monotonic=now_mono,
             )
             sanitized_diag = merge_http_attempt_diagnostics(sanitized_diag, http_attempt=retry_count + 1)
 

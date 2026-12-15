@@ -362,3 +362,100 @@ def extract_kie_chat_response_text(response: Any, protocol: str, stream: bool) -
         return extract_kie_chat_text(response.json(), protocol)
     except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
         return ""
+
+
+def _extract_kie_item_metadata(item: Any, protocol: str) -> tuple[str | None, dict[str, Any] | None]:
+    from ai_log_context import extract_provider_finish_reason, extract_provider_usage
+
+    unwrapped = _unwrap_payload(item)
+    if not isinstance(unwrapped, dict):
+        return None, None
+
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+
+    if protocol == KIE_CHAT_PROTOCOL_RESPONSES and isinstance(unwrapped.get("response"), dict):
+        inner = unwrapped["response"]
+        finish_reason = extract_provider_finish_reason(inner)
+        usage = extract_provider_usage(inner)
+    elif protocol == KIE_CHAT_PROTOCOL_ANTHROPIC:
+        event_type = unwrapped.get("type")
+        if event_type == "message_start" and isinstance(unwrapped.get("message"), dict):
+            msg = unwrapped["message"]
+            finish_reason = extract_provider_finish_reason(msg)
+            usage = extract_provider_usage(msg)
+        elif event_type == "message_delta":
+            delta = unwrapped.get("delta")
+            if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str) and delta["stop_reason"].strip():
+                finish_reason = delta["stop_reason"].strip()
+            usage = extract_provider_usage(unwrapped)
+
+    if finish_reason is None:
+        finish_reason = extract_provider_finish_reason(unwrapped)
+    if usage is None:
+        usage = extract_provider_usage(unwrapped)
+    if usage is None and isinstance(item, dict) and item is not unwrapped:
+        usage = extract_provider_usage(item)
+    if finish_reason is None and isinstance(item, dict) and item is not unwrapped:
+        finish_reason = extract_provider_finish_reason(item)
+    return finish_reason, usage
+
+
+def _merge_kie_usage(
+    current: dict[str, Any] | None,
+    candidate: dict[str, Any] | None,
+    protocol: str,
+) -> dict[str, Any] | None:
+    if candidate is None:
+        return current
+    if current is not None and protocol == KIE_CHAT_PROTOCOL_ANTHROPIC:
+        merged = dict(current)
+        merged.update(candidate)
+        return merged
+    return dict(candidate)
+
+
+def extract_kie_chat_response_metadata(
+    response: Any,
+    protocol: str,
+    stream: bool,
+    *,
+    payload: Any = None,
+) -> dict[str, Any]:
+    """Extract finish_reason/native equivalent and full usage across all KIE chat protocols."""
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+
+    def _consume(raw: Any) -> None:
+        nonlocal finish_reason, usage
+        for item in _payload_items(raw):
+            item_finish, item_usage = _extract_kie_item_metadata(item, protocol)
+            if item_finish is not None:
+                finish_reason = item_finish
+            if item_usage is not None:
+                usage = _merge_kie_usage(usage, item_usage, protocol)
+
+    if payload is not None:
+        _consume(payload)
+
+    if stream and (usage is None or finish_reason is None):
+        raw_text = getattr(response, "text", "") or ""
+        try:
+            direct = json.loads(raw_text)
+        except (TypeError, json.JSONDecodeError):
+            direct = None
+        if direct is not None:
+            _consume(direct)
+        else:
+            for chunk in _iter_sse_payloads(raw_text):
+                _consume(chunk)
+
+    if not stream and payload is None and response is not None:
+        try:
+            _consume(response.json())
+        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
+            raw_text = getattr(response, "text", "") or ""
+            for chunk in _iter_sse_payloads(raw_text):
+                _consume(chunk)
+
+    return {"finish_reason": finish_reason, "usage": usage}
