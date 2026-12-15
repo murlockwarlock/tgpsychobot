@@ -12,7 +12,15 @@ import pytest
 import pytest_asyncio
 from aiogram import Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, GetChat, GetMe, SendMessage
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageReplyMarkup,
+    EditMessageText,
+    GetChat,
+    GetMe,
+    SendMessage,
+)
 from aiogram.types import (
     CallbackQuery,
     Chat,
@@ -118,6 +126,7 @@ class ValidatingTelegramSession(BaseSession):
     def __init__(self, *, stateful=False):
         super().__init__()
         self.calls = []
+        self.rejected_calls = []
         self.stateful = stateful
         self._screens = {}
         self._active_screen_keys = {}
@@ -127,12 +136,49 @@ class ValidatingTelegramSession(BaseSession):
     async def close(self):
         return None
 
+    @classmethod
+    def _iter_callback_data(cls, value):
+        if isinstance(value, dict):
+            keyboard = value.get("inline_keyboard")
+            if isinstance(keyboard, list):
+                for row in keyboard:
+                    if not isinstance(row, list):
+                        continue
+                    for button in row:
+                        if isinstance(button, dict) and button.get("callback_data") is not None:
+                            yield button["callback_data"]
+            for key, nested in value.items():
+                if key != "inline_keyboard" and isinstance(nested, (dict, list)):
+                    yield from cls._iter_callback_data(nested)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, (dict, list)):
+                    yield from cls._iter_callback_data(item)
+
     async def make_request(self, bot, method, timeout=None):
-        self.calls.append(method)
-        type(method).model_validate(method.model_dump())
+        dumped = method.model_dump()
+        type(method).model_validate(dumped)
+
+        for callback_data in self._iter_callback_data(dumped):
+            if not isinstance(callback_data, str):
+                reason = "Bad Request: BUTTON_DATA_INVALID (callback_data must be str)"
+                self.rejected_calls.append((method, reason))
+                raise TelegramBadRequest(method, reason)
+            byte_length = len(callback_data.encode("utf-8"))
+            if not (1 <= byte_length <= 64):
+                reason = (
+                    "Bad Request: BUTTON_DATA_INVALID "
+                    f"(callback_data is {byte_length} UTF-8 bytes: {callback_data!r})"
+                )
+                self.rejected_calls.append((method, reason))
+                raise TelegramBadRequest(method, reason)
 
         if isinstance(method, EditMessageText) and len(method.text or "") > 4096:
-            raise TelegramBadRequest(method, "Bad Request: message is too long")
+            reason = "Bad Request: message is too long"
+            self.rejected_calls.append((method, reason))
+            raise TelegramBadRequest(method, reason)
+
+        self.calls.append(method)
 
         if not self.stateful and isinstance(method, (EditMessageText, SendMessage)):
             return Message(
@@ -3506,13 +3552,26 @@ async def test_ai_settings_changed_buttons_use_real_dispatcher_journeys(factory,
 async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_journeys(factory, admin_dispatcher, monkeypatch):
     monkeypatch.setenv("BOT_INSTANCE_ID", "tg_autobusbusbot_new")
     import admin_content_authoring
+    import ai_integration
     import automation_admin
     import handlers
+    import provider_adapters
+    from unittest.mock import patch
     from database import AIModelSettings
     from provider_models import (
         ALL_PROVIDERS,
+        PERPLEXITY_MODES,
+        PROVIDER_CLAUDE,
         PROVIDER_DEEPGRAM,
+        PROVIDER_DEEPSEEK,
+        PROVIDER_GEMINI,
+        PROVIDER_KIE,
+        PROVIDER_OPENAI,
+        PROVIDER_OPENROUTER,
         PROVIDER_PERPLEXITY,
+        get_capability_providers,
+        get_perplexity_catalog_state,
+        get_selectable_models,
         resolve_telegram_model_callback,
     )
 
@@ -3521,6 +3580,11 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
     monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(automation_admin, "get_all_admin_ids", AsyncMock(return_value={11}))
     monkeypatch.setattr(handlers, "send_temp_notification", AsyncMock())
+    monkeypatch.setattr(
+        handlers,
+        "refresh_perplexity_catalog",
+        AsyncMock(side_effect=lambda *args, **kwargs: get_perplexity_catalog_state()),
+    )
 
     async with factory() as session:
         session.add_all([
@@ -3560,11 +3624,13 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
         "provider_model_picker": [0, 8],
         "provider_api_key_cancel": [0, 8],
         "deepseek_reasoning": [0, 1],
+        "main_chat": [0, 1 + len(ALL_PROVIDERS) + 2],
         "text_fallback": [0, 8],
         "vision_fallback": [0, 7],
         "capability_pickers": [0, 19],
     }
     completed_flows = {
+        "main_chat": False,
         "text_fallback": False,
         "vision_fallback": False,
         "transcription": False,
@@ -3587,14 +3653,21 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
         current_text = rendered.text
         return rendered
 
-    async def press(callback_data, expected=None, *, classify=True):
+    async def press(callback_data, expected=None, *, classify=True, require_answer=False):
         nonlocal update_id
         visible = {button.callback_data for button in _ai_callback_buttons(current_markup)}
         assert callback_data in visible, (callback_data, visible, current_text)
         session.calls.clear()
+        session.rejected_calls.clear()
         update_id += 1
         callback_message = message.model_copy(update={"text": current_text, "reply_markup": current_markup})
         await _feed_callback(dispatcher, bot, callback_message, callback_data, update_id)
+        assert not session.rejected_calls, (callback_data, session.rejected_calls)
+        if require_answer:
+            assert any(isinstance(method, AnswerCallbackQuery) for method in session.calls), (
+                callback_data,
+                session.calls,
+            )
         return await render_latest(expected, classify=classify)
 
     async def send_text(value, expected=None):
@@ -3722,6 +3795,314 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
     async def return_to_keys():
         nonlocal keys
         keys = await press("admin_ai_keys", "Провайдеры и модели")
+
+    async def assert_outbound_chat_request_uses(provider, expected_model, *, perplexity_preset=False):
+        captured_openai = []
+        captured_claude = []
+        captured_http = []
+
+        class _FakeHTTPResponse:
+            def __init__(self, payload):
+                self.status_code = 200
+                self.headers = {}
+                self.text = ""
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class _FakeHTTPClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aclose(self):
+                return None
+
+            async def post(self, url, *args, **kwargs):
+                captured_http.append((str(url), kwargs.get("json")))
+                url_str = str(url)
+                if "generativelanguage.googleapis.com" in url_str:
+                    return _FakeHTTPResponse({"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+                if "api.perplexity.ai" in url_str:
+                    return _FakeHTTPResponse({"status": "completed", "output_text": "ok"})
+                return _FakeHTTPResponse({"choices": [{"message": {"content": "ok"}}]})
+
+        openai_client = AsyncMock()
+
+        async def _fake_openai_create(*args, **kwargs):
+            captured_openai.append(kwargs)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+        openai_client.chat.completions.create.side_effect = _fake_openai_create
+
+        claude_client = AsyncMock()
+
+        async def _fake_claude_create(*args, **kwargs):
+            captured_claude.append(kwargs)
+            return SimpleNamespace(content=[SimpleNamespace(text="ok")])
+
+        claude_client.messages.create.side_effect = _fake_claude_create
+
+        with (
+            patch.object(ai_integration, "async_session_maker", factory),
+            patch.object(ai_integration, "build_runtime_automation_context", AsyncMock(return_value="")),
+            patch.object(ai_integration, "AsyncOpenAI", return_value=openai_client),
+            patch.object(ai_integration.anthropic, "AsyncAnthropic", return_value=claude_client),
+            patch.object(ai_integration.httpx, "AsyncClient", _FakeHTTPClient),
+            patch.object(provider_adapters.httpx, "AsyncClient", _FakeHTTPClient),
+        ):
+            reply = await ai_integration.get_ai_response(
+                11,
+                "Привет",
+                "Admin",
+                "unknown",
+                include_test_context=False,
+                persist_service_data=False,
+                track_user_activity=False,
+            )
+
+        assert reply == "ok", (provider, expected_model, reply)
+        if provider in {PROVIDER_OPENAI, PROVIDER_DEEPSEEK}:
+            assert len(captured_openai) == 1
+            assert captured_openai[0]["model"] == expected_model
+            assert not captured_claude and not captured_http
+        elif provider == PROVIDER_CLAUDE:
+            assert len(captured_claude) == 1
+            assert captured_claude[0]["model"] == expected_model
+            assert not captured_openai and not captured_http
+        elif provider == PROVIDER_GEMINI:
+            assert len(captured_http) == 1
+            assert f"/models/{expected_model}:generateContent" in captured_http[0][0]
+            assert not captured_openai and not captured_claude
+        elif provider == PROVIDER_KIE:
+            assert len(captured_http) == 1
+            url_str, payload = captured_http[0]
+            assert expected_model in url_str or (isinstance(payload, dict) and payload.get("model") == expected_model)
+            assert not captured_openai and not captured_claude
+        elif provider == PROVIDER_OPENROUTER:
+            assert len(captured_http) == 1
+            assert captured_http[0][1]["model"] == expected_model
+            assert not captured_openai and not captured_claude
+        elif provider == PROVIDER_PERPLEXITY:
+            assert len(captured_http) == 1
+            payload = captured_http[0][1]
+            if perplexity_preset:
+                assert payload.get("preset") == expected_model
+                assert "model" not in payload
+            else:
+                assert payload.get("model") == expected_model
+                assert "preset" not in payload
+            assert not captured_openai and not captured_claude
+        else:
+            raise AssertionError(f"Unhandled chat provider: {provider}")
+
+    main_chat = await press("admin_ai_main_chat", "💬 <b>Основной чат</b>", require_answer=True)
+    main_chat_provider_picker = await press("admin_ai_main_chat_provider", "провайдера", require_answer=True)
+    provider_back = next(
+        button.callback_data
+        for button in _ai_callback_buttons(main_chat_provider_picker.reply_markup)
+        if button.text == "⬅️ Назад"
+    )
+    await press(provider_back, "💬 <b>Основной чат</b>", require_answer=True)
+    nested_back_contracts["main_chat"][0] += 1
+
+    main_chat_provider_picker = await press("admin_ai_main_chat_provider", "провайдера", require_answer=True)
+    main_chat_provider_buttons = [
+        button
+        for button in _ai_callback_buttons(main_chat_provider_picker.reply_markup)
+        if button.callback_data.startswith("admin_ai_main_chat_set_provider_")
+    ]
+    expected_chat_providers = tuple(get_capability_providers("chat"))
+    assert {
+        button.callback_data.replace("admin_ai_main_chat_set_provider_", "", 1)
+        for button in main_chat_provider_buttons
+    } == set(expected_chat_providers)
+
+    main_chat_model_picker_passes = 0
+    main_chat_path2_sync_passes = 0
+    for idx, provider_button in enumerate(main_chat_provider_buttons):
+        provider = provider_button.callback_data.replace("admin_ai_main_chat_set_provider_", "", 1)
+        main_chat = await press(provider_button.callback_data, "💬 <b>Основной чат</b>", require_answer=True)
+        assert f"Провайдер: <b>{provider}</b>" in main_chat.text
+
+        async with factory() as verify:
+            before_cfg = await verify.get(AIConfig, 1)
+            current_saved = getattr(before_cfg, f"{provider.lower()}_model")
+
+        picker = await press("admin_ai_main_chat_model", "Выберите модель", require_answer=True)
+        picker_back = next(
+            button.callback_data
+            for button in _ai_callback_buttons(picker.reply_markup)
+            if button.text == "⬅️ Назад"
+        )
+        await press(picker_back, "💬 <b>Основной чат</b>", require_answer=True)
+        nested_back_contracts["main_chat"][0] += 1
+
+        picker = await press("admin_ai_main_chat_model", "Выберите модель", require_answer=True)
+        expected_models = list(get_selectable_models(provider, channel="chat"))
+        assert not any(
+            button.callback_data.startswith("admin_ai_main_chat_set_model_")
+            for button in _ai_callback_buttons(picker.reply_markup)
+        )
+
+        if provider == PROVIDER_PERPLEXITY:
+            presets_screen = await press("ai_ppx_mc_presets", "Пресеты", require_answer=True)
+            seen_presets = {}
+            for button in _ai_callback_buttons(presets_screen.reply_markup):
+                if button.callback_data.startswith("ai_m_"):
+                    resolved = resolve_telegram_model_callback(button.callback_data)
+                    assert resolved and resolved[:2] == (PROVIDER_PERPLEXITY, "chat")
+                    seen_presets[resolved[2]] = button.callback_data
+            assert set(seen_presets) == set(PERPLEXITY_MODES)
+            presets_back = next(
+                button.callback_data
+                for button in _ai_callback_buttons(presets_screen.reply_markup)
+                if button.text == "⬅️ Назад"
+            )
+            await press(presets_back, "Выберите модель", require_answer=True)
+            nested_back_contracts["main_chat"][0] += 1
+
+            page_screen = await press("ai_ppx_mc_models:0", "Прямые модели Perplexity", require_answer=True)
+            seen_direct = {}
+            visited_pages = {"ai_ppx_mc_models:0"}
+            page_index = 0
+            while True:
+                for button in _ai_callback_buttons(page_screen.reply_markup):
+                    if button.callback_data.startswith("ai_m_"):
+                        resolved = resolve_telegram_model_callback(button.callback_data)
+                        assert resolved and resolved[:2] == (PROVIDER_PERPLEXITY, "chat")
+                        seen_direct[resolved[2]] = (page_index, button.callback_data)
+                next_button = next(
+                    (button for button in _ai_callback_buttons(page_screen.reply_markup) if button.text == "Далее ➡️"),
+                    None,
+                )
+                if next_button is None:
+                    break
+                assert next_button.callback_data not in visited_pages
+                visited_pages.add(next_button.callback_data)
+                page_index += 1
+                page_screen = await press(next_button.callback_data, "Прямые модели Perplexity", require_answer=True)
+            assert set(seen_direct) == set(get_perplexity_catalog_state().models)
+            assert set(seen_presets) | set(seen_direct) == set(expected_models)
+
+            models_back = next(
+                button.callback_data
+                for button in _ai_callback_buttons(page_screen.reply_markup)
+                if button.text == "К настройкам"
+            )
+            await press(models_back, "Выберите модель", require_answer=True)
+            nested_back_contracts["main_chat"][0] += 1
+
+            chosen_candidates = [m for m in seen_direct if m != current_saved] or list(seen_direct)
+            chosen_model = max(chosen_candidates, key=len)
+            target_page, chosen_cb = seen_direct[chosen_model]
+            page_screen = await press("ai_ppx_mc_models:0", "Прямые модели Perplexity", require_answer=True)
+            for _ in range(target_page):
+                next_button = next(
+                    button for button in _ai_callback_buttons(page_screen.reply_markup) if button.text == "Далее ➡️"
+                )
+                page_screen = await press(next_button.callback_data, "Прямые модели Perplexity", require_answer=True)
+            main_chat = await press(chosen_cb, "💬 <b>Основной чат</b>", require_answer=True)
+            assert f"Модель: <code>{chosen_model}</code>" in main_chat.text
+        else:
+            rendered_models = {}
+            for button in _ai_callback_buttons(picker.reply_markup):
+                if button.callback_data.startswith("ai_m_"):
+                    resolved = resolve_telegram_model_callback(button.callback_data)
+                    assert resolved and resolved[:2] == (provider, "chat")
+                    rendered_models[resolved[2]] = button.callback_data
+            assert set(rendered_models) == set(expected_models)
+            chosen_candidates = [m for m in expected_models if m != current_saved] or expected_models
+            chosen_model = max(chosen_candidates, key=len)
+            chosen_cb = rendered_models[chosen_model]
+            main_chat = await press(chosen_cb, "💬 <b>Основной чат</b>", require_answer=True)
+            assert f"Модель: <code>{chosen_model}</code>" in main_chat.text
+
+        async with factory() as verify:
+            saved_cfg = await verify.get(AIConfig, 1)
+            assert saved_cfg.provider == provider
+            assert getattr(saved_cfg, f"{provider.lower()}_model") == chosen_model
+
+        await return_to_keys()
+        reopened = await press("admin_ai_main_chat", "💬 <b>Основной чат</b>", require_answer=True)
+        assert f"Провайдер: <b>{provider}</b>" in reopened.text
+        assert f"Модель: <code>{chosen_model}</code>" in reopened.text
+
+        if provider == PROVIDER_PERPLEXITY:
+            await press("admin_ai_main_chat_model", "Выберите модель", require_answer=True)
+            reopened_page = await press("ai_ppx_mc_models:0", "Прямые модели Perplexity", require_answer=True)
+            for _ in range(target_page):
+                next_button = next(
+                    button for button in _ai_callback_buttons(reopened_page.reply_markup) if button.text == "Далее ➡️"
+                )
+                reopened_page = await press(next_button.callback_data, "Прямые модели Perplexity", require_answer=True)
+            selected_button = next(
+                button for button in _ai_callback_buttons(reopened_page.reply_markup) if button.callback_data == chosen_cb
+            )
+            assert selected_button.text.endswith(" ✅")
+            await press("admin_ai_main_chat_model", "Выберите модель", require_answer=True)
+            reopened = await press("admin_ai_main_chat", "💬 <b>Основной чат</b>", require_answer=True)
+        else:
+            reopened_picker = await press("admin_ai_main_chat_model", "Выберите модель", require_answer=True)
+            selected_button = next(
+                button for button in _ai_callback_buttons(reopened_picker.reply_markup) if button.callback_data == chosen_cb
+            )
+            assert selected_button.text.startswith("✅ ")
+            reopened = await press("admin_ai_main_chat", "💬 <b>Основной чат</b>", require_answer=True)
+
+        await assert_outbound_chat_request_uses(provider, chosen_model)
+        main_chat_model_picker_passes += 1
+
+        # Verify Path 2 ("Параметры модели" -> "Выбрать модель") returns to provider card and syncs with main chat
+        detail = await press(f"view_models_{provider}", "Параметры модели", require_answer=True)
+        if provider == PROVIDER_PERPLEXITY:
+            presets_screen = await press("ai_ppx_presets", "Пресеты", require_answer=True)
+            alt_model = PERPLEXITY_MODES[1]
+            alt_cb = next(
+                button.callback_data
+                for button in _ai_callback_buttons(presets_screen.reply_markup)
+                if button.callback_data.startswith("ai_m_")
+                and resolve_telegram_model_callback(button.callback_data) == (PROVIDER_PERPLEXITY, "chat", alt_model)
+            )
+            detail = await press(alt_cb, "Параметры модели", require_answer=True)
+            assert "💬 <b>Основной чат</b>" not in detail.text
+            assert alt_model in detail.text
+        else:
+            provider_picker = await press(f"view_provider_models_{provider}", "Выберите модель", require_answer=True)
+            alt_model = next(m for m in expected_models if m != chosen_model) if len(expected_models) > 1 else chosen_model
+            alt_cb = next(
+                button.callback_data
+                for button in _ai_callback_buttons(provider_picker.reply_markup)
+                if button.callback_data.startswith("ai_m_")
+                and resolve_telegram_model_callback(button.callback_data) == (provider, "chat", alt_model)
+            )
+            detail = await press(alt_cb, "Параметры модели", require_answer=True)
+            assert "💬 <b>Основной чат</b>" not in detail.text
+            assert alt_model in detail.text
+
+        await return_to_keys()
+        synced_main_chat = await press("admin_ai_main_chat", "💬 <b>Основной чат</b>", require_answer=True)
+        assert f"Модель: <code>{alt_model}</code>" in synced_main_chat.text
+        await assert_outbound_chat_request_uses(
+            provider,
+            alt_model,
+            perplexity_preset=(provider == PROVIDER_PERPLEXITY),
+        )
+        main_chat_path2_sync_passes += 1
+
+        if idx < len(main_chat_provider_buttons) - 1:
+            await press("admin_ai_main_chat_provider", "провайдера", require_answer=True)
+
+    assert main_chat_model_picker_passes == len(expected_chat_providers)
+    assert main_chat_path2_sync_passes == len(expected_chat_providers)
+    completed_flows["main_chat"] = True
+    await return_to_keys()
 
     fallback = await press("admin_ai_text_fallback", "Резерв текста")
     fallback_picker = await press("admin_ai_fallback_provider", "провайдера")
@@ -3859,6 +4240,7 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
         "provider_model_picker": [8, 8],
         "provider_api_key_cancel": [8, 8],
         "deepseek_reasoning": [1, 1],
+        "main_chat": [1 + len(ALL_PROVIDERS) + 2, 1 + len(ALL_PROVIDERS) + 2],
         "text_fallback": [8, 8],
         "vision_fallback": [7, 7],
         "capability_pickers": [19, 19],
@@ -3866,6 +4248,46 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
     assert all(completed_flows.values())
     assert len(contracts) > 0
     assert all(category in {"navigation", "mutation", "destructive", "external"} for category in contracts.values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method_factory",
+    (
+        lambda markup: SendMessage(chat_id=11, text="ok", reply_markup=markup),
+        lambda markup: EditMessageText(chat_id=11, message_id=1, text="ok", reply_markup=markup),
+        lambda markup: EditMessageReplyMarkup(chat_id=11, message_id=1, reply_markup=markup),
+    ),
+)
+@pytest.mark.parametrize(
+    ("callback_data", "valid"),
+    (
+        ("a", True),
+        ("a" * 64, True),
+        ("я" * 32, True),
+        ("", False),
+        ("a" * 65, False),
+        ("я" * 33, False),
+    ),
+)
+async def test_validating_telegram_session_enforces_callback_data_utf8_bounds(
+    method_factory, callback_data, valid
+):
+    session = ValidatingTelegramSession()
+    bot = Bot("123456:TEST", session=session)
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="Btn", callback_data=callback_data)]]
+    )
+    method = method_factory(markup)
+    if valid:
+        await session.make_request(bot, method)
+        assert session.calls == [method]
+        assert session.rejected_calls == []
+    else:
+        with pytest.raises(TelegramBadRequest, match="BUTTON_DATA_INVALID"):
+            await session.make_request(bot, method)
+        assert session.calls == []
+        assert len(session.rejected_calls) == 1
 
 
 @pytest.mark.asyncio

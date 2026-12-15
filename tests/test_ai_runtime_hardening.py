@@ -10,21 +10,22 @@ os.environ.setdefault("BOT_TOKEN", "test")
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 
 from provider_models import (
+    ALL_PROVIDERS,
     APP_DISABLED_OR_MIGRATED_MODELS,
     PROVIDER_CLAUDE,
+    PROVIDER_DEEPGRAM,
     PROVIDER_DEEPSEEK,
     PROVIDER_GEMINI,
     PROVIDER_KIE,
     PROVIDER_OPENAI,
+    PROVIDER_PERPLEXITY,
     RETIRED_UPSTREAM_MODELS,
-    SELECTABLE_CHAT_MODELS,
-    SELECTABLE_FALLBACK_MODELS,
-    SELECTABLE_IMAGE_EDIT_MODELS,
-    SELECTABLE_IMAGE_GEN_MODELS,
     SELECTABLE_VISION_MODELS,
     ModelUnavailableError,
     build_telegram_model_callback_data,
     ensure_model_available,
+    get_capability_providers,
+    get_perplexity_catalog_state,
     get_selectable_models,
     resolve_telegram_model_callback,
     validate_model_selection,
@@ -78,9 +79,11 @@ class _MaxClient:
 
 
 class _TelegramCallback:
-    def __init__(self, data):
+    def __init__(self, data, *, with_message=False):
         self.data = data
         self.answers = []
+        if with_message:
+            self.message = SimpleNamespace(edit_text=AsyncMock())
 
     async def answer(self, text="", **kwargs):
         self.answers.append((text, kwargs))
@@ -172,22 +175,188 @@ def test_gemini_preview_cannot_return_to_the_vision_picker_after_migration():
     assert migrated in get_selectable_models(PROVIDER_GEMINI, channel="vision")
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("channel", "catalog"),
-    (
-        ("chat", SELECTABLE_CHAT_MODELS),
-        ("fallback", SELECTABLE_FALLBACK_MODELS),
-        ("vision", SELECTABLE_VISION_MODELS),
-        ("image_gen", SELECTABLE_IMAGE_GEN_MODELS),
-        ("image_edit", SELECTABLE_IMAGE_EDIT_MODELS),
-    ),
+    "channel",
+    ("chat", "fallback", "vision", "vision_fallback", "image_gen", "image_edit", "transcription"),
 )
-def test_all_telegram_ai_model_callbacks_are_bounded_and_catalog_bound(channel, catalog):
-    for provider, models in catalog.items():
-        for model in models:
+async def test_all_telegram_ai_model_callbacks_are_bounded_and_catalog_bound(channel, monkeypatch):
+    import handlers
+
+    monkeypatch.setattr(
+        handlers,
+        "refresh_perplexity_catalog",
+        AsyncMock(side_effect=lambda *args, **kwargs: get_perplexity_catalog_state()),
+    )
+
+    def _config_for(provider):
+        fields = {f"{item.lower()}_model": None for item in ALL_PROVIDERS}
+        fields.update(
+            provider=provider,
+            fallback_provider=provider,
+            fallback_model=None,
+            vision_provider=provider,
+            vision_model=None,
+            vision_fallback_provider=provider,
+            vision_fallback_model=None,
+            image_generation_provider=provider,
+            image_generation_model=None,
+            image_edit_provider=provider,
+            image_edit_model=None,
+            transcription_provider=provider,
+            kie_transcription_model=None,
+            deepgram_model=None,
+        )
+        return SimpleNamespace(**fields)
+
+    async def _render_markup(handler, data, provider):
+        session = _SessionContext(config=_config_for(provider))
+        monkeypatch.setattr(handlers, "async_session_maker", lambda: session)
+        callback = _TelegramCallback(data, with_message=True)
+        await handler(callback)
+        assert callback.message.edit_text.await_count == 1, (handler.__name__, provider, data, callback.answers)
+        return callback.message.edit_text.await_args.kwargs["reply_markup"]
+
+    async def _render_perplexity_pages(handler, prefix, provider):
+        markups = []
+        page_cb = f"{prefix}0"
+        visited = set()
+        while page_cb and page_cb not in visited:
+            visited.add(page_cb)
+            markup = await _render_markup(handler, page_cb, provider)
+            markups.append((f"{handler.__name__}:{page_cb}", markup))
+            next_btn = next(
+                (
+                    btn
+                    for row in markup.inline_keyboard
+                    for btn in row
+                    if btn.text == "Далее ➡️" and btn.callback_data
+                ),
+                None,
+            )
+            page_cb = next_btn.callback_data if next_btn else None
+        return markups
+
+    all_oversized = []
+    all_legacy = []
+    all_mismatches = []
+
+    def _collect_rendered_keyboard_issues(screen_label, provider, markups, expected_models):
+        resolved_models = set()
+        for label, markup in markups:
+            assert markup is not None and markup.inline_keyboard, (screen_label, label, provider)
+            for row in markup.inline_keyboard:
+                for button in row:
+                    cb = button.callback_data
+                    if cb is None:
+                        continue
+                    byte_len = len(cb.encode("utf-8"))
+                    if not (1 <= byte_len <= 64):
+                        all_oversized.append((screen_label, label, provider, byte_len, cb))
+                    if cb.startswith("admin_ai_main_chat_set_model_"):
+                        all_legacy.append((screen_label, label, provider, cb))
+                    if cb.startswith("ai_m_"):
+                        resolved = resolve_telegram_model_callback(cb)
+                        assert resolved is not None, (label, provider, cb)
+                        assert resolved[:2] == (provider, channel), (label, provider, channel, resolved)
+                        resolved_models.add(resolved[2])
+        if resolved_models != set(expected_models):
+            all_mismatches.append((screen_label, provider, channel, sorted(resolved_models), sorted(expected_models)))
+
+    for provider in get_capability_providers(channel):
+        expected_models = get_selectable_models(provider, channel=channel)
+        assert expected_models, (channel, provider)
+        for model in expected_models:
             callback_data = build_telegram_model_callback_data(provider, channel, model)
-            assert len(callback_data.encode("utf-8")) <= 64
+            assert 1 <= len(callback_data.encode("utf-8")) <= 64
             assert resolve_telegram_model_callback(callback_data) == (provider, channel, model)
+
+        if channel == "chat":
+            main_markup = await _render_markup(
+                handlers.open_main_chat_model_picker, "admin_ai_main_chat_model", provider
+            )
+            main_screens = [("open_main_chat_model_picker", main_markup)]
+            if provider == PROVIDER_PERPLEXITY:
+                main_callbacks = {
+                    btn.callback_data
+                    for row in main_markup.inline_keyboard
+                    for btn in row
+                    if btn.callback_data
+                }
+                if "ai_ppx_mc_presets" in main_callbacks and hasattr(handlers, "show_perplexity_main_chat_presets"):
+                    main_screens.append((
+                        "show_perplexity_main_chat_presets",
+                        await _render_markup(handlers.show_perplexity_main_chat_presets, "ai_ppx_mc_presets", provider),
+                    ))
+                if "ai_ppx_mc_models:0" in main_callbacks and hasattr(handlers, "show_perplexity_main_chat_models"):
+                    main_screens.extend(
+                        await _render_perplexity_pages(
+                            handlers.show_perplexity_main_chat_models, "ai_ppx_mc_models:", provider
+                        )
+                    )
+            _collect_rendered_keyboard_issues("main_chat", provider, main_screens, expected_models)
+
+            if provider == PROVIDER_PERPLEXITY:
+                provider_screens = [
+                    (
+                        "view_perplexity_presets",
+                        await _render_markup(handlers.view_perplexity_presets, "ai_ppx_presets", provider),
+                    ),
+                    *(await _render_perplexity_pages(handlers.view_perplexity_models, "ai_ppx_models:", provider)),
+                ]
+            else:
+                provider_screens = [(
+                    "view_provider_model_choices",
+                    await _render_markup(
+                        handlers.view_provider_model_choices, f"view_provider_models_{provider}", provider
+                    ),
+                )]
+            _collect_rendered_keyboard_issues("provider_settings", provider, provider_screens, expected_models)
+        elif channel == "fallback":
+            fb_markup = await _render_markup(handlers.open_fallback_model_picker, "admin_ai_fallback_model", provider)
+            fb_screens = [("open_fallback_model_picker", fb_markup)]
+            if provider == PROVIDER_PERPLEXITY:
+                fb_screens.append((
+                    "show_perplexity_fallback_presets",
+                    await _render_markup(handlers.show_perplexity_fallback_presets, "ai_ppx_fb_presets", provider),
+                ))
+                fb_screens.extend(
+                    await _render_perplexity_pages(
+                        handlers.show_perplexity_fallback_models, "ai_ppx_fb_models:", provider
+                    )
+                )
+            _collect_rendered_keyboard_issues("fallback", provider, fb_screens, expected_models)
+        elif channel == "vision_fallback":
+            markup = await _render_markup(
+                handlers.open_vision_fallback_model_picker, "admin_ai_vision_fallback_model", provider
+            )
+            _collect_rendered_keyboard_issues("vision_fallback", provider, [("open_vision_fallback_model_picker", markup)], expected_models)
+        elif channel == "transcription":
+            markup = await _render_markup(handlers.open_audio_model_picker, "admin_audio_model", provider)
+            _collect_rendered_keyboard_issues("transcription", provider, [("open_audio_model_picker", markup)], expected_models)
+            if provider == PROVIDER_DEEPGRAM:
+                dg_markup = await _render_markup(
+                    handlers.view_provider_model_choices, f"view_provider_models_{provider}", provider
+                )
+                _collect_rendered_keyboard_issues("provider_settings", provider, [("view_provider_model_choices", dg_markup)], expected_models)
+        elif channel == "vision":
+            markup = await _render_markup(handlers.admin_change_vision_model_list, "admin_change_vision_model", provider)
+            _collect_rendered_keyboard_issues("vision", provider, [("admin_change_vision_model_list", markup)], expected_models)
+        elif channel == "image_gen":
+            markup = await _render_markup(
+                handlers.admin_change_image_generation_model_list, "admin_change_image_generation_model", provider
+            )
+            _collect_rendered_keyboard_issues("image_gen", provider, [("admin_change_image_generation_model_list", markup)], expected_models)
+        elif channel == "image_edit":
+            markup = await _render_markup(
+                handlers.admin_change_image_edit_model_list, "admin_change_image_edit_model", provider
+            )
+            _collect_rendered_keyboard_issues("image_edit", provider, [("admin_change_image_edit_model_list", markup)], expected_models)
+
+
+    assert not all_oversized, f"{channel}: callback_data exceeds 1-64 UTF-8 bytes ({len(all_oversized)} total): {all_oversized}"
+    assert not all_legacy, f"{channel}: legacy manual model callbacks found ({len(all_legacy)} total): {all_legacy}"
+    assert not all_mismatches, f"{channel}: rendered catalog mismatches: {all_mismatches}"
 
 
 def test_longest_kie_image_generation_callback_resolves_exact_model():
