@@ -5,6 +5,7 @@ import html
 import re
 import tempfile
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -90,6 +91,7 @@ from system_messages import limit_callback_answer, resolve_system_text
 
 
 log = get_bot_logger("common")
+current_source_message_id: ContextVar[str | None] = ContextVar("max_current_source_message_id", default=None)
 
 
 MSK = timezone(timedelta(hours=3))
@@ -1954,7 +1956,8 @@ async def run_ai_dialogue(
     await _settle_max_pending_receipts(user_id)
     user_msg = await save_user_message(user_id, prompt_text)
     exclude_message_id = user_msg.id if user_msg else None
-    event_ids = (f"max_mid:{source_message_id}",) if source_message_id else ()
+    eff_source_mid = source_message_id if source_message_id is not None else current_source_message_id.get()
+    event_ids = (f"max_mid:{eff_source_mid}",) if eff_source_mid else ()
     await _execute_ai_dialogue_turn(
         client,
         chat_id,
@@ -2431,6 +2434,7 @@ async def run_ai_dialogue_with_image(
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ при анализе изображения")
 
+        eff_source_mid = source_message_id if source_message_id is not None else current_source_message_id.get()
         media_delivery = await _deliver_media_edit(
             client,
             chat_id,
@@ -2439,7 +2443,7 @@ async def run_ai_dialogue_with_image(
             request_dialogue_id,
             request_topic_id,
             deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
-            source_event_ids=(f"max_mid:{source_message_id}",) if source_message_id else (),
+            source_event_ids=(f"max_mid:{eff_source_mid}",) if eff_source_mid else (),
             source_db_message_id=user_msg_id,
         )
         if media_delivery:

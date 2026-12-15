@@ -4453,7 +4453,11 @@ async def process_response_button(callback: CallbackQuery, state: FSMContext, bo
         if not accepted or not isinstance(button_text, str) or not button_text:
             return
         user_message_buffers[user_id] = [build_ai_button_system_message(button_text, action)]
-        user_message_buffer_event_ids[user_id] = [f"tg_cb:{callback.id}"]
+        cb_id = getattr(callback, "id", None)
+        if cb_id is not None and cb_id != "":
+            user_message_buffer_event_ids[user_id] = [f"tg_cb:{cb_id}"]
+        else:
+            user_message_buffer_event_ids.pop(user_id, None)
         await process_buffered_messages(
             user_id,
             bot,

@@ -1210,18 +1210,15 @@ class MaxBotApplication:
                 ),
             )
             return
-        self.spawn_ai_user_task(
-            message.sender.user_id,
-            common.run_ai_dialogue(
-                self.client,
-                message.chat_id,
+        mid_token = common.current_source_message_id.set(getattr(message, "message_id", None))
+        try:
+            self.spawn_ai_user_task(
                 message.sender.user_id,
-                text,
-                self.states,
-                source_message_id=message.message_id,
-            ),
-            lease,
-        )
+                common.run_ai_dialogue(self.client, message.chat_id, message.sender.user_id, text, self.states),
+                lease,
+            )
+        finally:
+            common.current_source_message_id.reset(mid_token)
 
     async def _read_text_attachment(self, message: IncomingMessage) -> str | None:
         try:
@@ -1282,14 +1279,17 @@ class MaxBotApplication:
             return
         if not await common.ensure_access_before_chat(self.client, message.chat_id, user):
             return
-        await common.run_ai_dialogue_with_image(
-            self.client,
-            message.chat_id,
-            message.sender.user_id,
-            image_bytes,
-            caption,
-            source_message_id=message.message_id,
-        )
+        mid_token = common.current_source_message_id.set(getattr(message, "message_id", None))
+        try:
+            await common.run_ai_dialogue_with_image(
+                self.client,
+                message.chat_id,
+                message.sender.user_id,
+                image_bytes,
+                caption,
+            )
+        finally:
+            common.current_source_message_id.reset(mid_token)
 
 
     async def handle_callback(self, callback: IncomingCallback) -> None:
@@ -1839,18 +1839,16 @@ class MaxBotApplication:
                         text=await common.localized_system_text(user_id, "ui.ai.busy", AI_BUSY_MESSAGE),
                     )
                     return
-                self.spawn_ai_user_task(
-                    user_id,
-                    common.run_ai_dialogue(
-                        self.client,
-                        chat_id,
+                cb_id = getattr(callback, "callback_id", None)
+                mid_token = common.current_source_message_id.set(f"cb:{cb_id}" if cb_id else None)
+                try:
+                    self.spawn_ai_user_task(
                         user_id,
-                        prompt,
-                        self.states,
-                        source_message_id=f"cb:{callback.callback_id}" if callback.callback_id else None,
-                    ),
-                    lease,
-                )
+                        common.run_ai_dialogue(self.client, chat_id, user_id, prompt, self.states),
+                        lease,
+                    )
+                finally:
+                    common.current_source_message_id.reset(mid_token)
             return
         if data == "cancel_test":
             await self.states.clear(user_id)
