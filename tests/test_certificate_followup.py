@@ -616,3 +616,69 @@ async def test_legacy_cert_callback_messages_and_max_stub():
     cb = SimpleNamespace(callback_id="cb-1", payload="cert_meet:accept:1:2")
     await handle_cert_callback_max(client, cb)
     client.answer_callback.assert_awaited_once_with("cb-1", notification=LEGACY_CERT_BUTTON_MESSAGE)
+
+
+@pytest.mark.asyncio
+async def test_mark_continuation_send_started_rejects_lease_expired_while_waiting_for_lock(session_factory):
+    from event_service import get_user_tx_lock
+
+    uid = 5007
+    await _ensure_user(session_factory, uid, dialogue_id=1, topic_id=1)
+    snap_json = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=10,
+            template_name="tpl",
+            config_identity="c1",
+            source_sha256=None,
+            user_id=uid,
+            platform="telegram",
+            chat_id=uid,
+            dialogue_id=1,
+            topic_id=1,
+            issue_date="07.11.2026",
+            values={"student": "Вера"},
+            assistant_history_text="Готово",
+        )
+    )
+    rec, _ = await get_or_create_receipt(
+        session_factory,
+        user_id=uid,
+        topic_id=1,
+        dialogue_id=1,
+        issuance_key=make_issuance_key(10, uid, {"student": "Вера"}, date="07.11.2026"),
+        issued_snapshot_json=snap_json,
+    )
+    tok = await claim_receipt_for_sending(session_factory, rec.id, user_id=uid)
+    assert await mark_receipt_cert_sent(session_factory, rec.id, user_id=uid, claim_token=tok, message_id="44") is True
+    await record_issuance_event_and_data(session_factory, rec.id, user_id=uid)
+
+    # Short lease: valid when mark_continuation_send_started is invoked, expires while waiting on user tx lock
+    claim = await claim_receipt_for_continuation(session_factory, rec.id, user_id=uid, lease_seconds=0.12)
+    assert claim is not None
+
+    reasons: list[str] = []
+    block = [ServiceDataBlock(current_state={"late": True}, events=["LATE_EV"], metadata={}, save_mode="merge", raw_json="{}")]
+    async with get_user_tx_lock(uid):
+        gate_task = asyncio.create_task(
+            mark_continuation_send_started(
+                session_factory,
+                rec.id,
+                user_id=uid,
+                claim_token=claim.claim_token,
+                deferred_service_blocks=block,
+                reason_out=reasons,
+            )
+        )
+        # Yield so gate_task enters mark_continuation_send_started and blocks on the user tx lock
+        await asyncio.sleep(0.02)
+        # Wait until the lease expires before releasing the lock
+        await asyncio.sleep(0.18)
+
+    ok = await gate_task
+    assert ok is False
+    assert reasons == ["lease_lost"]
+    async with session_factory() as session:
+        row = await session.get(CertificateIssuanceReceipt, rec.id)
+        assert row.send_started_at is None
+        assert await session.scalar(select(AutomationConversationState)) is None
+        assert (await session.scalars(select(AutomationEvent))).all() == []

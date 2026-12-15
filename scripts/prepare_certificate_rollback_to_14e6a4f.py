@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Fail-closed preflight and legacy-shadow preparation before rolling back to 14e6a4f.
+"""Auxiliary fail-closed SQL preflight/backfill for an exceptional rollback to 14e6a4f.
+
+NOTE: The primary and only universally safe emergency rollback mechanism is setting
+``POST_ISSUANCE_CONTINUATION_ENABLED=false`` while keeping the new runtime (preserves
+``v2:`` deduplication, snapshots, ``system_event``, and deferred ``<DATA>``).
+Direct rollback to ``14e6a4f`` is NOT universally safe, and SQL shadow backfill alone
+does not prove runtime compatibility of ``14e6a4f`` against post-release data.
+Do NOT run this script against production without an explicit maintenance rollback plan.
 
 Usage:
   DATABASE_URL=... BOT_TOKEN=... python3 scripts/prepare_certificate_rollback_to_14e6a4f.py
   DATABASE_URL=... BOT_TOKEN=... python3 scripts/prepare_certificate_rollback_to_14e6a4f.py --apply
 
-Exit code 0 means the database is safe to run under 14e6a4f (with active
-``certificate_followup_configs`` kept enabled so 14e6a4f does not fall back to
-receipt-less delivery). Exit code 1 means direct rollback to 14e6a4f would lose
-deduplication or post-release data — use ``POST_ISSUANCE_CONTINUATION_ENABLED=false``
-instead of reverting to 14e6a4f.
+Exit code 0 means preflight found no listed blockers for SQL shadow projection (with
+active ``certificate_followup_configs`` kept enabled). Exit code 1 means direct rollback
+to ``14e6a4f`` would lose deduplication or in-flight data — use
+``POST_ISSUANCE_CONTINUATION_ENABLED=false`` instead.
 """
 
 from __future__ import annotations

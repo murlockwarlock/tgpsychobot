@@ -1045,9 +1045,10 @@ async def mark_continuation_send_started(
     from automation_engine import apply_service_data_blocks
     from event_service import run_user_transaction
 
-    now = datetime.utcnow()
-
     async def _op(session: AsyncSession, user: User) -> bool:
+        # Capture UTC clock *inside* the locked transaction (after waiting on row/user locks)
+        # so a lease that expired while waiting cannot pass the gate.
+        now = datetime.utcnow()
         receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
         if (
             receipt is None
@@ -1430,7 +1431,12 @@ async def prepare_rollback_to_legacy_runtime(
     apply: bool = False,
     now: datetime | None = None,
 ) -> RollbackReport:
-    """Fail-closed preflight and atomic legacy-shadow backfill before rolling back to ``14e6a4f``.
+    """Auxiliary fail-closed SQL preflight and legacy-shadow backfill for ``14e6a4f``.
+
+    The primary and only universally safe emergency rollback mechanism is setting
+    ``POST_ISSUANCE_CONTINUATION_ENABLED=false`` while keeping the new runtime.
+    Direct rollback to ``14e6a4f`` is NOT universally safe, and SQL shadow backfill
+    alone does not prove that ``14e6a4f`` runtime behavior works on post-release data.
 
     Why a blind rollback to ``14e6a4f`` is unsafe:
     - ``14e6a4f`` bypasses ``certificate_issuance_receipts`` completely whenever
@@ -1443,7 +1449,7 @@ async def prepare_rollback_to_legacy_runtime(
     in-flight/unrecorded row, missing active config, non-legacy extra field, or key
     collision would lose deduplication under ``14e6a4f``, and (when ``apply=True``)
     idempotently inserts legacy 32-hex shadow rows (``completed`` or ``uncertain``) so
-    ``14e6a4f`` cannot re-issue documents or re-send invitations.
+    ``14e6a4f`` will not match them as unissued or re-send invitations.
     """
     ref_now = now or datetime.utcnow()
     blockers: list[str] = []
