@@ -232,6 +232,7 @@ _RESPONSES_TERMINAL_STATUSES = frozenset({
     "queued",
     "in_progress",
 })
+_REQUEST_PAYLOAD_RESPONSE_KEYS = frozenset({"http_status", "finish_reason", "usage"})
 
 
 def _get_field(obj: Any, key: str) -> Any:
@@ -729,7 +730,11 @@ async def record_ai_attempt_log(
     payload_str: str | None = None
     if request_capture:
         public_capture = (
-            {k: v for k, v in request_capture.items() if not str(k).startswith("_")}
+            {
+                k: v
+                for k, v in request_capture.items()
+                if not str(k).startswith("_") and str(k) not in _REQUEST_PAYLOAD_RESPONSE_KEYS
+            }
             if isinstance(request_capture, Mapping)
             else request_capture
         )
