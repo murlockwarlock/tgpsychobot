@@ -420,3 +420,183 @@ async def test_pg_lease_fencing_heartbeat_and_legacy_compat(monkeypatch):
             assert (await session.get(CertificateIssuanceReceipt, send_id)).status == STATUS_UNCERTAIN
     finally:
         await pg_engine.dispose()
+
+
+@pytest.mark.postgres_integration
+@pytest.mark.asyncio
+async def test_pg_rollback_preflight_shadow_backfill_and_atomic_send_gate(monkeypatch):
+    from certificate_followup_service import (
+        CONT_SKIPPED,
+        STATUS_FAILED_BEFORE_SEND,
+        prepare_rollback_to_legacy_runtime,
+    )
+    from database import AutomationEvent
+    import scripts.prepare_certificate_rollback_to_14e6a4f as rb_cli
+
+    pg_engine, skip_reason = await _get_safe_postgres_engine()
+    if pg_engine is None:
+        pytest.skip(skip_reason)
+    try:
+        await _clean_pg_schema(pg_engine)
+        sessions = async_sessionmaker(pg_engine, class_=AsyncSession, expire_on_commit=False)
+        _patch_pg_sessions(monkeypatch, sessions, pg_engine)
+        await _seed_pg_user_and_template(sessions, user_id=7704)
+        now = datetime.utcnow()
+
+        def _snap(media_id, values, issue_date="07.11.2026"):
+            return serialize_issued_snapshot(
+                build_issued_snapshot(
+                    media_id=media_id,
+                    template_name="tpl",
+                    config_identity="c1",
+                    source_sha256="d" * 64,
+                    user_id=7704,
+                    platform="telegram",
+                    chat_id=7704,
+                    dialogue_id=1,
+                    topic_id=1,
+                    issue_date=issue_date,
+                    values=values,
+                    assistant_history_text="Готово",
+                )
+            )
+
+        # 1. Fail-closed blockers: missing active config, extra fields, sending_cert, unrecorded cert_sent
+        async with sessions() as session:
+            r_no_cfg = CertificateIssuanceReceipt(
+                user_id=7704, topic_id=1, dialogue_id=1,
+                issuance_key=make_issuance_key(10, 7704, {"recipient": "Аня", "issue_date": "07.11.2026"}, date="07.11.2026"),
+                status=STATUS_COMPLETED, event_status=EVENT_RECORDED,
+                issued_snapshot_json=_snap(10, {"recipient": "Аня", "issue_date": "07.11.2026"}),
+            )
+            r_extra = CertificateIssuanceReceipt(
+                user_id=7704, topic_id=1, dialogue_id=1,
+                issuance_key=make_issuance_key(10, 7704, {"student": "Аня", "program": "Pro"}, date="07.11.2026"),
+                status=STATUS_COMPLETED, event_status=EVENT_RECORDED,
+                issued_snapshot_json=_snap(10, {"student": "Аня", "program": "Pro"}),
+            )
+            r_sending = CertificateIssuanceReceipt(
+                user_id=7704, topic_id=1, dialogue_id=1,
+                issuance_key="v2:sending",
+                status=STATUS_SENDING,
+                issued_snapshot_json=_snap(10, {"recipient": "Б", "issue_date": "07.11.2026"}),
+            )
+            r_unrec = CertificateIssuanceReceipt(
+                user_id=7704, topic_id=1, dialogue_id=1,
+                issuance_key="v2:unrec",
+                status=STATUS_CERT_SENT, event_status=EVENT_PENDING,
+                issued_snapshot_json=_snap(10, {"recipient": "В", "issue_date": "07.11.2026"}),
+            )
+            session.add_all([r_no_cfg, r_extra, r_sending, r_unrec])
+            await session.commit()
+            extra_id, sending_id, unrec_id = r_extra.id, r_sending.id, r_unrec.id
+
+        blocked = await prepare_rollback_to_legacy_runtime(sessions, apply=True, now=now)
+        assert blocked.safe_for_14e6a4f is False and blocked.applied is False
+        assert blocked.shadows_created == 0
+        assert len(blocked.blockers) >= 4
+        assert await rb_cli._main(apply=False) == 1
+        # Clear blockers & add active CertificateFollowupConfig (must remain active for 14e6a4f!)
+        async with sessions() as session:
+            for rid in (extra_id, sending_id, unrec_id):
+                await session.delete(await session.get(CertificateIssuanceReceipt, rid))
+            session.add(
+                CertificateFollowupConfig(
+                    media_id=10, topic_id=1, is_active=True, caption_template="cap", invitation_text="inv", target_stage="S"
+                )
+            )
+            # Add cert_sent (recorded), uncertain, and failed_before_send
+            session.add_all([
+                CertificateIssuanceReceipt(
+                    user_id=7704, topic_id=1, dialogue_id=1,
+                    issuance_key=make_issuance_key(10, 7704, {"recipient": "Олег", "issue_date": "07.11.2026"}, date="07.11.2026"),
+                    status=STATUS_CERT_SENT, event_status=EVENT_RECORDED, continuation_status=CONT_PENDING,
+                    issued_snapshot_json=_snap(10, {"recipient": "Олег", "issue_date": "07.11.2026"}),
+                ),
+                CertificateIssuanceReceipt(
+                    user_id=7704, topic_id=1, dialogue_id=1,
+                    issuance_key=make_issuance_key(10, 7704, {"recipient": "Иван", "issue_date": "07.11.2026"}, date="07.11.2026"),
+                    status=STATUS_UNCERTAIN,
+                    issued_snapshot_json=_snap(10, {"recipient": "Иван", "issue_date": "07.11.2026"}),
+                ),
+                CertificateIssuanceReceipt(
+                    user_id=7704, topic_id=1, dialogue_id=1,
+                    issuance_key=make_issuance_key(10, 7704, {"recipient": "НетОтправки", "issue_date": "07.11.2026"}, date="07.11.2026"),
+                    status=STATUS_FAILED_BEFORE_SEND,
+                    issued_snapshot_json=_snap(10, {"recipient": "НетОтправки", "issue_date": "07.11.2026"}),
+                ),
+            ])
+            await session.commit()
+
+        # 2. Dry-run mutates nothing
+        dry = await prepare_rollback_to_legacy_runtime(sessions, apply=False, now=now)
+        assert dry.safe_for_14e6a4f is True and dry.applied is False
+        assert dry.shadows_created == 3 and dry.cert_sent_finalized == 1
+        async with sessions() as session:
+            assert len((await session.scalars(select(CertificateIssuanceReceipt))).all()) == 4
+
+        # 3. Apply creates 3 legacy shadows, preserves all 4 v2 rows + snapshots, finalizes cert_sent
+        rep = await prepare_rollback_to_legacy_runtime(sessions, apply=True, now=now)
+        assert rep.safe_for_14e6a4f is True and rep.applied is True and rep.shadows_created == 3
+        async with sessions() as session:
+            cfg = await session.scalar(select(CertificateFollowupConfig).where(CertificateFollowupConfig.media_id == 10))
+            assert cfg.is_active is True
+            # Exact 14e6a4f lookup keys exist with blocking statuses
+            lk_anya = make_legacy_issuance_key(10, 7704, "Аня", "07.11.2026")
+            lk_oleg = make_legacy_issuance_key(10, 7704, "Олег", "07.11.2026")
+            lk_ivan = make_legacy_issuance_key(10, 7704, "Иван", "07.11.2026")
+            lk_none = make_legacy_issuance_key(10, 7704, "НетОтправки", "07.11.2026")
+            sh_anya = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == lk_anya))
+            sh_oleg = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == lk_oleg))
+            sh_ivan = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == lk_ivan))
+            sh_none = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == lk_none))
+            assert sh_anya.status == STATUS_COMPLETED and sh_anya.config_id == cfg.id
+            assert sh_oleg.status == STATUS_COMPLETED  # 14e6a4f will NOT re-send invitation
+            assert sh_ivan.status == STATUS_UNCERTAIN  # 14e6a4f will NOT retry uncertain
+            assert sh_none is None  # failed_before_send stays retryable
+            v2_oleg = await session.scalar(
+                select(CertificateIssuanceReceipt).where(
+                    CertificateIssuanceReceipt.issuance_key == make_issuance_key(10, 7704, {"recipient": "Олег", "issue_date": "07.11.2026"}, date="07.11.2026")
+                )
+            )
+            assert v2_oleg.status == STATUS_COMPLETED and v2_oleg.continuation_status == CONT_SKIPPED and v2_oleg.issued_snapshot_json is not None
+
+        # 4. Idempotent second apply + CLI exits 0 when safe
+        rep2 = await prepare_rollback_to_legacy_runtime(sessions, apply=True, now=now)
+        assert rep2.safe_for_14e6a4f is True and rep2.shadows_created == 0 and rep2.shadows_existing == 3
+        assert await rb_cli._main(apply=False) == 0
+
+        # 5. Atomic mark_continuation_send_started + <DATA> rollback & single-fire on real PG
+        rec_g, _ = await get_or_create_receipt(
+            sessions, user_id=7704, topic_id=1, dialogue_id=2,
+            issuance_key="v2:pg-gate",
+            issued_snapshot_json=_snap(10, {"recipient": "Gate", "issue_date": "07.11.2026"}),
+        )
+        tok = await claim_receipt_for_sending(sessions, rec_g.id, user_id=7704)
+        await mark_receipt_cert_sent(sessions, rec_g.id, user_id=7704, claim_token=tok, message_id="301")
+        async with sessions() as session:
+            (await session.get(User, 7704)).current_dialogue_id = 2
+            await session.commit()
+        await record_issuance_event_and_data(sessions, rec_g.id, user_id=7704)
+        claim = await claim_receipt_for_continuation(sessions, rec_g.id, user_id=7704)
+        assert claim is not None
+        block = [ServiceDataBlock(current_state={"pg_fenced": True}, events=["PG_GATE_EV"], metadata={}, save_mode="merge", raw_json="{}")]
+        orig_apply = automation_engine.apply_service_data_blocks
+        monkeypatch.setattr(automation_engine, "apply_service_data_blocks", AsyncMock(side_effect=RuntimeError("pg boom")))
+        with pytest.raises(RuntimeError, match="pg boom"):
+            await mark_continuation_send_started(sessions, rec_g.id, user_id=7704, claim_token=claim.claim_token, deferred_service_blocks=block)
+        async with sessions() as session:
+            assert (await session.get(CertificateIssuanceReceipt, rec_g.id)).send_started_at is None
+            assert (await session.scalars(select(AutomationEvent).where(AutomationEvent.name == "PG_GATE_EV"))).all() == []
+        monkeypatch.setattr(automation_engine, "apply_service_data_blocks", orig_apply)
+
+        r_g1, r_g2 = await asyncio.gather(
+            mark_continuation_send_started(sessions, rec_g.id, user_id=7704, claim_token=claim.claim_token, deferred_service_blocks=block),
+            mark_continuation_send_started(sessions, rec_g.id, user_id=7704, claim_token=claim.claim_token, deferred_service_blocks=block),
+        )
+        assert sorted([r_g1, r_g2]) == [False, True]
+        async with sessions() as session:
+            assert (await session.get(CertificateIssuanceReceipt, rec_g.id)).send_started_at is not None
+            assert len((await session.scalars(select(AutomationEvent).where(AutomationEvent.name == "PG_GATE_EV"))).all()) == 1
+    finally:
+        await pg_engine.dispose()

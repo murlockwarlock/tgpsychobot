@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 import logging
+import os
 from typing import Any
 import uuid
 
@@ -27,7 +28,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import CertificateIssuanceReceipt, Message, User
+from database import CertificateFollowupConfig, CertificateIssuanceReceipt, Message, User
 from max_messenger_bot.models import MAX_ID_OFFSET
 from system_events import build_media_template_issued_system_message, record_system_event
 
@@ -105,6 +106,34 @@ class EventRecordResult:
     scope_current: bool
     event_names: tuple[str, ...]
     history_persisted: bool
+    user_message_persisted: bool = False
+
+
+@dataclass(frozen=True)
+class RollbackReport:
+    safe_for_14e6a4f: bool
+    applied: bool
+    blockers: tuple[str, ...]
+    shadows_created: int
+    shadows_existing: int
+    cert_sent_finalized: int
+
+
+_DISABLED_FLAG_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def is_post_issuance_continuation_enabled() -> bool:
+    """Operational env kill-switch for Phase 3 automatic AI continuation.
+
+    When disabled (``POST_ISSUANCE_CONTINUATION_ENABLED=false``), document delivery,
+    ``v2:`` receipt deduplication, immutable snapshots, ``system_event`` recording,
+    and deferred ``<DATA>`` persistence all remain intact; only the automatic AI
+    continuation turn is skipped (``continuation_status='skipped'``).
+    """
+    raw = os.getenv("POST_ISSUANCE_CONTINUATION_ENABLED")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _DISABLED_FLAG_VALUES
 
 
 @dataclass(frozen=True)
@@ -663,6 +692,7 @@ async def record_issuance_event_and_data(
 
         event_text = _build_event_text_for_receipt(receipt.id, snapshot)
         history_persisted = False
+        user_message_persisted = False
 
         if receipt.event_message_id is None:
             if snapshot:
@@ -681,6 +711,7 @@ async def record_issuance_event_and_data(
                     )
                     await session.flush()
                     history_persisted = True
+                    user_message_persisted = True
 
                 assistant_text = snapshot.get("assistant_history_text")
                 if assistant_text is not None:
@@ -728,14 +759,28 @@ async def record_issuance_event_and_data(
         if receipt.continuation_status is None:
             receipt.continuation_status = CONT_PENDING
 
-        if not current_scope and receipt.continuation_status == CONT_PENDING and receipt.status == STATUS_CERT_SENT:
-            receipt.continuation_status = CONT_SKIPPED
-            receipt.continuation_error = "skipped_scope_changed"
-            receipt.status = STATUS_COMPLETED
-            receipt.completed_at = now
+        if receipt.continuation_status == CONT_PENDING and receipt.status == STATUS_CERT_SENT:
+            if not current_scope:
+                receipt.continuation_status = CONT_SKIPPED
+                receipt.continuation_error = "skipped_scope_changed"
+                receipt.status = STATUS_COMPLETED
+                receipt.completed_at = now
+            elif not is_post_issuance_continuation_enabled():
+                receipt.continuation_status = CONT_SKIPPED
+                receipt.continuation_error = "disabled_by_config"
+                receipt.status = STATUS_COMPLETED
+                receipt.completed_at = now
 
         await session.flush()
-        return EventRecordResult(True, event_msg_id, event_text, current_scope, event_names, history_persisted)
+        return EventRecordResult(
+            True,
+            event_msg_id,
+            event_text,
+            current_scope,
+            event_names,
+            history_persisted,
+            user_message_persisted=user_message_persisted,
+        )
 
     return await run_user_transaction(session_maker, user_id, _op)
 
@@ -823,6 +868,15 @@ async def claim_receipt_for_continuation(
             or receipt.continuation_status != CONT_PENDING
             or receipt.event_message_id is None
         ):
+            return None
+
+        if not is_post_issuance_continuation_enabled():
+            receipt.continuation_status = CONT_SKIPPED
+            receipt.continuation_error = "disabled_by_config"
+            receipt.status = STATUS_COMPLETED
+            receipt.completed_at = now
+            receipt.updated_at = now
+            await session.flush()
             return None
 
         msg_topic = message_topic_id(receipt.topic_id)
@@ -976,13 +1030,46 @@ async def mark_continuation_send_started(
     *,
     user_id: int,
     claim_token: str,
+    deferred_service_blocks: Any = None,
+    service_scope: tuple[int | None, int | None] | None = None,
+    check_current_scope: bool = False,
+    event_names_out: list[str] | None = None,
+    reason_out: list[str] | None = None,
 ) -> bool:
-    """Fenced gate called immediately before sending the first continuation message."""
+    """Fenced gate called immediately before any irreversible continuation side effect.
+
+    Atomically sets ``send_started_at`` (at most once per receipt while ``claim_token``
+    and ``lease_until`` remain valid), optionally verifies the user's current scope,
+    and applies any deferred ``<DATA>`` blocks inside the same ``run_user_transaction``.
+    """
+    from automation_engine import apply_service_data_blocks
     from event_service import run_user_transaction
 
     now = datetime.utcnow()
 
-    async def _op(session: AsyncSession, _user: User) -> bool:
+    async def _op(session: AsyncSession, user: User) -> bool:
+        receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
+        if (
+            receipt is None
+            or receipt.user_id != user_id
+            or receipt.status != STATUS_CERT_SENT
+            or receipt.continuation_status != CONT_RUNNING
+            or receipt.claim_token != claim_token
+            or receipt.send_started_at is not None
+            or (receipt.lease_until is not None and receipt.lease_until <= now)
+        ):
+            if reason_out is not None:
+                reason_out.append("lease_lost")
+            return False
+
+        msg_topic = message_topic_id(receipt.topic_id)
+        if check_current_scope and (
+            user.current_dialogue_id != receipt.dialogue_id or user.current_topic_id != msg_topic
+        ):
+            if reason_out is not None:
+                reason_out.append("scope_changed")
+            return False
+
         res = await session.execute(
             update(CertificateIssuanceReceipt)
             .where(
@@ -991,6 +1078,7 @@ async def mark_continuation_send_started(
                 CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
                 CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
                 CertificateIssuanceReceipt.claim_token == claim_token,
+                CertificateIssuanceReceipt.send_started_at.is_(None),
                 or_(
                     CertificateIssuanceReceipt.lease_until.is_(None),
                     CertificateIssuanceReceipt.lease_until > now,
@@ -998,7 +1086,28 @@ async def mark_continuation_send_started(
             )
             .values(send_started_at=now, updated_at=now)
         )
-        return (getattr(res, "rowcount", 0) or 0) > 0
+        if (getattr(res, "rowcount", 0) or 0) <= 0:
+            if reason_out is not None:
+                reason_out.append("lease_lost")
+            return False
+
+        if deferred_service_blocks:
+            eff_dialogue_id = (
+                service_scope[0]
+                if service_scope is not None and service_scope[0] is not None
+                else receipt.dialogue_id
+            )
+            eff_topic_id = service_scope[1] if service_scope is not None else msg_topic
+            apply_res = await apply_service_data_blocks(
+                session,
+                user=user,
+                dialogue_id=eff_dialogue_id,
+                topic_id=eff_topic_id,
+                blocks=list(deferred_service_blocks),
+            )
+            if event_names_out is not None:
+                event_names_out.extend(apply_res.event_names)
+        return True
 
     return await run_user_transaction(session_maker, user_id, _op)
 
@@ -1313,3 +1422,208 @@ async def handle_cert_callback_max(client: Any, callback: Any) -> None:
     """Read-only retirement handler for previously sent MAX ``cert_meet:*`` buttons."""
     notice = legacy_cert_callback_message(str(getattr(callback, "payload", "") or ""))
     await client.answer_callback(callback.callback_id, notification=notice)
+
+
+async def prepare_rollback_to_legacy_runtime(
+    session_maker: Any,
+    *,
+    apply: bool = False,
+    now: datetime | None = None,
+) -> RollbackReport:
+    """Fail-closed preflight and atomic legacy-shadow backfill before rolling back to ``14e6a4f``.
+
+    Why a blind rollback to ``14e6a4f`` is unsafe:
+    - ``14e6a4f`` bypasses ``certificate_issuance_receipts`` completely whenever
+      ``CertificateFollowupConfig`` is missing or ``is_active=FALSE``.
+    - ``14e6a4f`` queries receipts only by the pre-v2 32-hex key (media_id, user_id,
+      recipient, date), so it ignores ``v2:`` rows and treats ``failed`` as retryable.
+
+    This helper preserves every ``v2:`` receipt and ``issued_snapshot_json`` intact,
+    keeps ``certificate_followup_configs.is_active`` enabled, refuses rollback when any
+    in-flight/unrecorded row, missing active config, non-legacy extra field, or key
+    collision would lose deduplication under ``14e6a4f``, and (when ``apply=True``)
+    idempotently inserts legacy 32-hex shadow rows (``completed`` or ``uncertain``) so
+    ``14e6a4f`` cannot re-issue documents or re-send invitations.
+    """
+    ref_now = now or datetime.utcnow()
+    blockers: list[str] = []
+
+    async with session_maker() as session:
+        active_configs = {
+            int(cfg.media_id): int(cfg.id)
+            for cfg in (
+                await session.scalars(
+                    select(CertificateFollowupConfig).where(CertificateFollowupConfig.is_active.is_(True))
+                )
+            ).all()
+        }
+        v2_rows = (
+            await session.scalars(
+                select(CertificateIssuanceReceipt)
+                .where(CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX))
+                .order_by(CertificateIssuanceReceipt.id.asc())
+            )
+        ).all()
+
+        # Check non-v2 in-flight rows too (sending_cert or unrecorded cert_sent)
+        legacy_inflight = (
+            await session.scalars(
+                select(CertificateIssuanceReceipt).where(
+                    ~CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX),
+                    or_(
+                        CertificateIssuanceReceipt.status.in_((STATUS_SENDING, STATUS_LEGACY_RESUMING)),
+                        CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
+                        (CertificateIssuanceReceipt.status == STATUS_CERT_SENT)
+                        & or_(
+                            CertificateIssuanceReceipt.event_status == EVENT_PENDING,
+                            CertificateIssuanceReceipt.deferred_data_json.is_not(None),
+                        ),
+                    ),
+                )
+            )
+        ).all()
+        for row in legacy_inflight:
+            blockers.append(
+                f"in-flight legacy receipt id={row.id} status={row.status} event_status={row.event_status}"
+            )
+
+        planned: list[tuple[CertificateIssuanceReceipt, str, str, int]] = []
+        seen_legacy_targets: dict[tuple[int, int, int, str], int] = {}
+
+        for row in v2_rows:
+            if row.status in (STATUS_STARTED, STATUS_FAILED_BEFORE_SEND):
+                continue
+            if row.status == STATUS_SENDING:
+                blockers.append(f"receipt id={row.id} is still sending_cert; drain before rollback")
+                continue
+            if row.status == STATUS_CERT_SENT and row.continuation_status == CONT_RUNNING:
+                blockers.append(f"receipt id={row.id} has an active continuation (running); wait or reconcile before rollback")
+                continue
+            if row.status == STATUS_CERT_SENT and (
+                row.event_status in (None, EVENT_PENDING) or row.deferred_data_json is not None
+            ):
+                blockers.append(
+                    f"receipt id={row.id} is cert_sent with unrecorded event/deferred DATA; finish Phase 2 first"
+                )
+                continue
+
+            snapshot = deserialize_issued_snapshot(row.issued_snapshot_json)
+            if not snapshot or snapshot.get("media_id") is None:
+                blockers.append(f"receipt id={row.id} ({row.issuance_key}) lacks valid issued_snapshot_json")
+                continue
+
+            media_id = int(snapshot["media_id"])
+            cfg_id = active_configs.get(media_id)
+            if cfg_id is None:
+                blockers.append(
+                    f"receipt id={row.id} media_id={media_id} has no active CertificateFollowupConfig; "
+                    "14e6a4f falls back to receipt-less delivery without an active config"
+                )
+                continue
+
+            fields_list = snapshot.get("fields") or []
+            values_map = {
+                str(item["key"]): item.get("value")
+                for item in fields_list
+                if isinstance(item, Mapping) and item.get("key") is not None
+            }
+            issue_date = snapshot.get("issue_date")
+            if values_map and not set(values_map).issubset(_LEGACY_KEY_FIELD_NAMES):
+                extra = sorted(set(values_map) - _LEGACY_KEY_FIELD_NAMES)
+                blockers.append(
+                    f"receipt id={row.id} media_id={media_id} uses non-legacy fields {extra}; "
+                    "14e6a4f cannot deduplicate them (use POST_ISSUANCE_CONTINUATION_ENABLED=false instead)"
+                )
+                continue
+
+            recipient = str(values_map.get("recipient") or "")
+            legacy_key = make_legacy_issuance_key(media_id, int(row.user_id), recipient, issue_date)
+            target = (int(row.user_id), int(row.topic_id), int(row.dialogue_id), legacy_key)
+            if target in seen_legacy_targets:
+                blockers.append(
+                    f"receipt id={row.id} collides on legacy key {legacy_key} with receipt id={seen_legacy_targets[target]}"
+                )
+                continue
+            seen_legacy_targets[target] = int(row.id)
+
+            shadow_status = (
+                STATUS_COMPLETED
+                if row.status in (STATUS_COMPLETED, STATUS_CERT_SENT)
+                else STATUS_UNCERTAIN
+            )
+            planned.append((row, legacy_key, shadow_status, cfg_id))
+
+        if blockers:
+            return RollbackReport(
+                safe_for_14e6a4f=False,
+                applied=False,
+                blockers=tuple(blockers),
+                shadows_created=0,
+                shadows_existing=0,
+                cert_sent_finalized=0,
+            )
+
+        shadows_created = 0
+        shadows_existing = 0
+        cert_sent_finalized = 0
+
+        for row, legacy_key, shadow_status, cfg_id in planned:
+            existing = await session.scalar(
+                select(CertificateIssuanceReceipt).where(
+                    CertificateIssuanceReceipt.user_id == row.user_id,
+                    CertificateIssuanceReceipt.topic_id == row.topic_id,
+                    CertificateIssuanceReceipt.dialogue_id == row.dialogue_id,
+                    CertificateIssuanceReceipt.issuance_key == legacy_key,
+                )
+            )
+            if existing is not None:
+                shadows_existing += 1
+                if apply and existing.status in (STATUS_STARTED, STATUS_FAILED_BEFORE_SEND, STATUS_LEGACY_FAILED):
+                    existing.status = shadow_status
+                    existing.config_id = existing.config_id or cfg_id
+                    existing.updated_at = ref_now
+                    if shadow_status == STATUS_COMPLETED and existing.completed_at is None:
+                        existing.completed_at = row.completed_at or ref_now
+            else:
+                shadows_created += 1
+                if apply:
+                    session.add(
+                        CertificateIssuanceReceipt(
+                            user_id=row.user_id,
+                            topic_id=row.topic_id,
+                            dialogue_id=row.dialogue_id,
+                            issuance_key=legacy_key,
+                            status=shadow_status,
+                            config_id=cfg_id,
+                            chat_id=row.chat_id,
+                            certificate_message_id=row.certificate_message_id,
+                            deferred_data_json=None,
+                            error_details=f"rollback_shadow_from:{row.issuance_key}",
+                            created_at=row.created_at or ref_now,
+                            updated_at=ref_now,
+                            completed_at=(row.completed_at or ref_now) if shadow_status == STATUS_COMPLETED else None,
+                        )
+                    )
+            if row.status == STATUS_CERT_SENT:
+                cert_sent_finalized += 1
+                if apply:
+                    row.status = STATUS_COMPLETED
+                    if row.continuation_status in (None, CONT_PENDING, CONT_RUNNING):
+                        row.continuation_status = CONT_SKIPPED
+                        row.continuation_error = "skipped_rollback"
+                    row.claim_token = None
+                    row.lease_until = None
+                    row.completed_at = row.completed_at or ref_now
+                    row.updated_at = ref_now
+
+        if apply:
+            await session.commit()
+
+    return RollbackReport(
+        safe_for_14e6a4f=True,
+        applied=apply,
+        blockers=(),
+        shadows_created=shadows_created,
+        shadows_existing=shadows_existing,
+        cert_sent_finalized=cert_sent_finalized,
+    )

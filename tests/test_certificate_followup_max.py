@@ -535,3 +535,97 @@ async def test_max_hardening_no_pre_fence_message_and_mark_cert_sent_error(sessi
     outcome = await common._run_max_certificate_continuation(client, 100, MAX_UID, rid)
     assert outcome == "lease_lost"
     assert len(client.wire) == wire_before
+
+
+@pytest.mark.asyncio
+async def test_max_fences_continuation_data_preserves_user_messages_and_kill_switch(
+    session_factory, media_setup, monkeypatch
+):
+    from database import AutomationEvent
+    from certificate_followup_service import make_issuance_key, record_issuance_event_and_data
+
+    source, _ = await _seed_max_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    client = MaxTransport()
+    monkeypatch.setattr(client, "download_attachment_url", AsyncMock(return_value=source))
+
+    async def _seed_pending(suffix: str) -> int:
+        async with session_factory() as session:
+            r = CertificateIssuanceReceipt(
+                user_id=MAX_UID,
+                topic_id=1,
+                dialogue_id=1,
+                issuance_key=f"v2:mx-f-{suffix}",
+                status=STATUS_CERT_SENT,
+                chat_id=100,
+                event_status=EVENT_PENDING,
+                continuation_status=CONT_PENDING,
+                issued_snapshot_json=serialize_issued_snapshot(
+                    build_issued_snapshot(
+                        media_id=40, template_name="panda_certificate", config_identity="c1", source_sha256=None,
+                        user_id=MAX_UID, platform="max", chat_id=100, dialogue_id=1, topic_id=1,
+                        issue_date="07.11.2026", values={"recipient": suffix, "issue_date": "07.11.2026"},
+                        assistant_history_text="Готово",
+                    )
+                ),
+                updated_at=datetime.utcnow() - timedelta(seconds=60),
+            )
+            session.add(r)
+            await session.commit()
+            rid = r.id
+        await record_issuance_event_and_data(session_factory, rid, user_id=MAX_UID)
+        return rid
+
+    cont_with_data = 'Ответ MAX!\n<DATA>{"current_state": {"mx_fenced": true}, "events": ["MX_EV"]}</DATA>'
+
+    # 1. Lease lost during MAX continuation AI call -> ZERO DATA, ZERO events, ZERO wire messages
+    rid1 = await _seed_pending("1")
+    async def steal_lease(*args, **kwargs):
+        async with session_factory() as session:
+            (await session.get(CertificateIssuanceReceipt, rid1)).claim_token = "stolen"
+            await session.commit()
+        return cont_with_data
+    monkeypatch.setattr(max_ai, "_dispatch_provider", AsyncMock(side_effect=steal_lease))
+    wire_before = len(client.wire)
+    assert await common._run_max_certificate_continuation(client, 100, MAX_UID, rid1) == "lease_lost"
+    assert len(client.wire) == wire_before
+    async with session_factory() as session:
+        assert await session.scalar(select(AutomationConversationState)) is None
+        assert (await session.scalars(select(AutomationEvent))).all() == []
+        (await session.get(CertificateIssuanceReceipt, rid1)).status = STATUS_COMPLETED
+        await session.commit()
+
+    # 2. Scope changed inside gate -> skipped_scope_changed, ZERO DATA
+    rid2 = await _seed_pending("2")
+    orig_mark = common.mark_continuation_send_started
+    async def shift_then_mark(*args, **kwargs):
+        async with session_factory() as session:
+            (await session.get(User, MAX_UID)).current_topic_id = 2
+            await session.commit()
+        return await orig_mark(*args, **kwargs)
+    monkeypatch.setattr(common, "mark_continuation_send_started", shift_then_mark)
+    monkeypatch.setattr(max_ai, "_dispatch_provider", AsyncMock(return_value=cont_with_data))
+    assert await common._run_max_certificate_continuation(client, 100, MAX_UID, rid2) == "skipped"
+    async with session_factory() as session:
+        assert await session.scalar(select(AutomationConversationState)) is None
+        row2 = await session.get(CertificateIssuanceReceipt, rid2)
+        assert row2.continuation_status == CONT_SKIPPED and row2.continuation_error == "skipped_scope_changed"
+        (await session.get(User, MAX_UID)).current_topic_id = 1
+        await session.commit()
+    monkeypatch.setattr(common, "mark_continuation_send_started", orig_mark)
+
+    # 3. Kill-switch + incoming user message preserved on blocked repeat
+    monkeypatch.setenv("POST_ISSUANCE_CONTINUATION_ENABLED", "false")
+    issuance = f'Вот:\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]\n<DATA>{{"current_state": {{"ks": true}}}}</DATA>'
+    model = AsyncMock(side_effect=[issuance, issuance])
+    monkeypatch.setattr(max_ai, "_dispatch_provider", model)
+    await common.run_ai_dialogue(client, 100, MAX_UID, "Первое MAX")
+    assert len(client.uploads) == 1 and model.await_count == 1
+    await common.run_ai_dialogue(client, 100, MAX_UID, "Второе MAX после completed")
+    assert len(client.uploads) == 1
+    async with session_factory() as session:
+        texts = [m.content for m in (await session.scalars(select(DBMessage).where(DBMessage.user_id == MAX_UID, DBMessage.role == "user"))).all()]
+        assert "Второе MAX после completed" in texts
+        k = make_issuance_key(40, MAX_UID, {**VALUES, "issue_date": "07.11.2026"}, date="07.11.2026")
+        rec = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k))
+        assert rec.continuation_status == CONT_SKIPPED and rec.continuation_error == "disabled_by_config"

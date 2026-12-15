@@ -1605,6 +1605,7 @@ async def get_ai_response(
     minutes_since_last_message: int | None = None,
     request_type: str = "chat",
     response_capture: dict | None = None,
+    defer_side_effects: bool = False,
 ) -> str:
     async with async_session_maker() as session:
         user = await session.scalar(
@@ -2796,11 +2797,14 @@ async def get_ai_response(
                 raise service_err from primary_err
 
         has_media_template = bool(re.search(r'\bRENDER_IMG_MEDIA\b', visible_text, re.I))
-        if has_media_template and response_capture is not None:
+        defer_all = bool(defer_side_effects and response_capture is not None)
+        if (has_media_template or defer_all) and response_capture is not None:
             response_capture["deferred_service_blocks"] = service_blocks
+            if defer_all:
+                response_capture["deferred_service_scope"] = (active_dialogue_id, active_topic_id)
 
-        # If response_capture is None, or there is no media template: persist immediately
-        if service_blocks and (not has_media_template or response_capture is None):
+        # If response_capture is None, or there is no media template/deferral: persist immediately
+        if service_blocks and not defer_all and (not has_media_template or response_capture is None):
             try:
                 await persist_service_data_blocks(
                     async_session_maker,

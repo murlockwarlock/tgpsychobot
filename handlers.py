@@ -2242,7 +2242,8 @@ async def execute_media_commands(message: Message, response_text: str, user_id: 
 @dataclass(frozen=True)
 class MediaEditDelivery:
     content: str | None
-    history_persisted: bool = False
+    user_history_persisted: bool = False
+    assistant_history_persisted: bool = False
     continuation_receipt_id: int | None = None
 
 
@@ -2348,7 +2349,7 @@ async def _deliver_media_template(
             ev_names = await flush_legacy_deferred_data_if_any(async_session_maker, receipt.id, user_id=user_id)
             if ev_names:
                 await _process_pending_automation_events_best_effort(bot, user_id)
-            return MediaEditDelivery('[Шаблон изображения]', history_persisted=True)
+            return MediaEditDelivery('[Шаблон изображения]', user_history_persisted=False, assistant_history_persisted=True)
 
         if receipt.status == STATUS_CERT_SENT:
             log.info("Template document already delivered (cert_sent) for user %s, receipt=%s", user_id, receipt.id)
@@ -2368,7 +2369,12 @@ async def _deliver_media_template(
                     )
                     scope_ok = False
             cont_id = receipt.id if scope_ok and receipt.continuation_status in (None, CONT_PENDING) else None
-            return MediaEditDelivery('[Шаблон изображения]', history_persisted=True, continuation_receipt_id=cont_id)
+            return MediaEditDelivery(
+                '[Шаблон изображения]',
+                user_history_persisted=False,
+                assistant_history_persisted=True,
+                continuation_receipt_id=cont_id,
+            )
 
         if receipt.status not in CLAIMABLE_SEND_STATUSES:
             log.warning(
@@ -2377,7 +2383,7 @@ async def _deliver_media_template(
                 receipt.status,
                 user_id,
             )
-            return MediaEditDelivery('[Шаблон изображения]', history_persisted=True)
+            return MediaEditDelivery('[Шаблон изображения]', user_history_persisted=False, assistant_history_persisted=True)
 
         claim_token = await claim_receipt_for_sending(
             async_session_maker,
@@ -2389,7 +2395,7 @@ async def _deliver_media_template(
         )
         if not claim_token:
             log.info("Template sending already claimed concurrently for receipt %s", receipt.id)
-            return MediaEditDelivery('[Шаблон изображения]', history_persisted=True)
+            return MediaEditDelivery('[Шаблон изображения]', user_history_persisted=False, assistant_history_persisted=True)
 
         markup = _telegram_response_text_markup(presentation)
         try:
@@ -2434,7 +2440,7 @@ async def _deliver_media_template(
 
         sent_msg_id = getattr(sent_cert, "message_id", None)
         try:
-            await mark_receipt_cert_sent(
+            marked_sent = await mark_receipt_cert_sent(
                 async_session_maker,
                 receipt.id,
                 user_id=user_id,
@@ -2451,7 +2457,26 @@ async def _deliver_media_template(
                 sent_msg_id,
                 mark_err,
             )
-            return MediaEditDelivery(assistant_history_text, history_persisted=True, continuation_receipt_id=None)
+            return MediaEditDelivery(
+                assistant_history_text,
+                user_history_persisted=False,
+                assistant_history_persisted=True,
+                continuation_receipt_id=None,
+            )
+        if not marked_sent:
+            log.warning(
+                "Template document delivered (receipt=%s, user_id=%s, message_id=%s), "
+                "but mark_receipt_cert_sent returned False; skipping Phase 2/3.",
+                receipt.id,
+                user_id,
+                sent_msg_id,
+            )
+            return MediaEditDelivery(
+                assistant_history_text,
+                user_history_persisted=False,
+                assistant_history_persisted=True,
+                continuation_receipt_id=None,
+            )
 
         try:
             ev_res = await record_issuance_event_and_data(async_session_maker, receipt.id, user_id=user_id)
@@ -2462,15 +2487,22 @@ async def _deliver_media_template(
                 user_id,
                 ev_err,
             )
-            return MediaEditDelivery(assistant_history_text, history_persisted=True, continuation_receipt_id=None)
+            # pending_user_text is safely stored inside issued_snapshot_json for Phase 2 recovery.
+            return MediaEditDelivery(
+                assistant_history_text,
+                user_history_persisted=pending_user_text is not None,
+                assistant_history_persisted=True,
+                continuation_receipt_id=None,
+            )
 
         if ev_res.event_names:
             await _process_pending_automation_events_best_effort(bot, user_id)
 
         return MediaEditDelivery(
             assistant_history_text if ev_res.scope_current else None,
-            history_persisted=True,
-            continuation_receipt_id=receipt.id if ev_res.scope_current else None,
+            user_history_persisted=bool(ev_res.user_message_persisted),
+            assistant_history_persisted=bool(ev_res.recorded),
+            continuation_receipt_id=receipt.id if ev_res.recorded and ev_res.scope_current else None,
         )
     except Exception as exc:
         if not await current():
@@ -2783,13 +2815,24 @@ async def _run_telegram_certificate_continuation(
 
     send_gated = False
 
-    async def _gate_send() -> bool:
+    async def _gate_send(
+        *,
+        deferred_service_blocks: Any = None,
+        service_scope: tuple[int | None, int | None] | None = None,
+        event_names_out: list[str] | None = None,
+        reason_out: list[str] | None = None,
+    ) -> bool:
         nonlocal send_gated
         ok = await mark_continuation_send_started(
             async_session_maker,
             claim.receipt_id,
             user_id=user_id,
             claim_token=claim.claim_token,
+            deferred_service_blocks=deferred_service_blocks,
+            service_scope=service_scope,
+            check_current_scope=True,
+            event_names_out=event_names_out,
+            reason_out=reason_out,
         )
         if ok:
             send_gated = True
@@ -3006,11 +3049,15 @@ async def process_buffered_messages(
                 return False
         return True
 
-    typing_task = asyncio.create_task(keep_typing_loop())
+    is_continuation_turn = bool(scoped_kickoff is not None and not scoped_kickoff.allow_media_template_render)
+    # Do not emit even chat-action API calls before before_send_hook fencing on continuation turns.
+    typing_task = None if is_continuation_turn else asyncio.create_task(keep_typing_loop())
     processing_message = None
     ai_config = None
     send_started = False
     first_sent_message_id: str | None = None
+    response_capture: dict[str, Any] = {}
+    last_gate_fail_status = "lease_lost"
 
     def _scope_drop_outcome() -> KickoffOutcome:
         if first_sent_message_id is not None:
@@ -3018,12 +3065,33 @@ async def process_buffered_messages(
         return KickoffOutcome("scope_changed")
 
     async def _enter_send_gate() -> bool:
-        nonlocal send_started
+        nonlocal send_started, last_gate_fail_status
         if send_started:
             return True
         if scoped_kickoff is not None and scoped_kickoff.before_send_hook is not None:
-            if not await scoped_kickoff.before_send_hook():
+            deferred_blocks = response_capture.get("deferred_service_blocks") if is_continuation_turn else None
+            deferred_scope = response_capture.get("deferred_service_scope") if is_continuation_turn else None
+            event_names_out: list[str] = []
+            reason_out: list[str] = []
+            ok = await scoped_kickoff.before_send_hook(
+                deferred_service_blocks=deferred_blocks,
+                service_scope=deferred_scope,
+                event_names_out=event_names_out,
+                reason_out=reason_out,
+            )
+            if not ok:
+                last_gate_fail_status = reason_out[0] if reason_out else "lease_lost"
                 return False
+            send_started = True
+            if event_names_out:
+                await _process_pending_automation_events_best_effort(bot, user_id)
+            debug_msg = response_capture.pop("deferred_ai_debug_message", None)
+            if debug_msg and bot is not None:
+                try:
+                    await bot.send_message(chat_id=user_id, text=debug_msg, parse_mode="HTML")
+                except Exception as dbg_exc:
+                    log.warning("Could not send fenced AI debug message to user %s: %s", user_id, dbg_exc)
+            return True
         send_started = True
         return True
 
@@ -3043,7 +3111,6 @@ async def process_buffered_messages(
             general_config = await session.get(BotGeneralConfig, 1)
             locale = await resolve_user_effective_locale(session, user_id)
 
-        is_continuation_turn = bool(scoped_kickoff is not None and not scoped_kickoff.allow_media_template_render)
         if request_user is not None and not is_continuation_turn and request_dialogue_id is not None:
             try:
                 settled_events = await settle_pending_receipts_on_user_message(
@@ -3068,13 +3135,18 @@ async def process_buffered_messages(
 
         exclude_message_id = scoped_kickoff.navigation_message_id if scoped_kickoff is not None else None
         response_capture = {}
+        gen_kwargs: dict[str, Any] = {
+            "bot": bot,
+            "response_capture": response_capture,
+            "exclude_message_id": exclude_message_id,
+            "track_user_activity": scoped_kickoff.track_user_activity if scoped_kickoff is not None else True,
+        }
+        if is_continuation_turn:
+            gen_kwargs["defer_side_effects"] = True
         response_text = await ai_integration.generate_response(
             user_id,
             full_text,
-            bot=bot,
-            response_capture=response_capture,
-            exclude_message_id=exclude_message_id,
-            track_user_activity=scoped_kickoff.track_user_activity if scoped_kickoff is not None else True,
+            **gen_kwargs,
         )
         ai_context_content = response_capture.get("raw_response") or response_text
         if not await _check_scope_guard():
@@ -3095,7 +3167,7 @@ async def process_buffered_messages(
             )
         if is_continuation_turn and re.search(r'\bEDIT_IMG_MEDIA\b', response_text, re.I):
             if not await _enter_send_gate():
-                return KickoffOutcome("lease_lost")
+                return KickoffOutcome(last_gate_fail_status)
         is_hidden_turn = bool(scoped_kickoff and scoped_kickoff.is_hidden)
         media_delivery = await _deliver_media_edit(
             bot,
@@ -3104,7 +3176,7 @@ async def process_buffered_messages(
             request_dialogue_id,
             request_topic_id,
             ai_config,
-            deferred_service_blocks=response_capture.get("deferred_service_blocks") if response_capture else None,
+            deferred_service_blocks=None if is_continuation_turn else (response_capture.get("deferred_service_blocks") if response_capture else None),
             pending_user_text=None if is_hidden_turn else history_user_text,
             pending_user_ai_context=None if is_hidden_turn else user_ai_context_content,
         )
@@ -3114,17 +3186,20 @@ async def process_buffered_messages(
             await _delete_ai_processing_message(processing_message)
             processing_message = None
             if (
-                not media_delivery.history_persisted
-                and media_delivery.content is not None
+                media_delivery.content is not None
                 and await media_edit_context_is_current(async_session_maker, user_id, request_dialogue_id, request_topic_id)
             ):
-                async with async_session_maker() as session:
-                    if not is_hidden_turn:
-                        session.add(DBMessage(user_id=user_id, role='user', content=history_user_text, ai_context_content=user_ai_context_content,
-                                              dialogue_id=request_dialogue_id, topic_id=request_topic_id))
-                    session.add(DBMessage(user_id=user_id, role='assistant', content=media_delivery.content,
-                                          dialogue_id=request_dialogue_id, topic_id=request_topic_id))
-                    await session.commit()
+                need_user = not is_hidden_turn and history_user_text is not None and not media_delivery.user_history_persisted
+                need_assistant = not media_delivery.assistant_history_persisted
+                if need_user or need_assistant:
+                    async with async_session_maker() as session:
+                        if need_user:
+                            session.add(DBMessage(user_id=user_id, role='user', content=history_user_text, ai_context_content=user_ai_context_content,
+                                                  dialogue_id=request_dialogue_id, topic_id=request_topic_id))
+                        if need_assistant:
+                            session.add(DBMessage(user_id=user_id, role='assistant', content=media_delivery.content,
+                                                  dialogue_id=request_dialogue_id, topic_id=request_topic_id))
+                        await session.commit()
             if media_delivery.continuation_receipt_id is not None:
                 await _run_telegram_certificate_continuation(
                     bot,
@@ -3150,7 +3225,7 @@ async def process_buffered_messages(
             if not await _check_scope_guard():
                 return _scope_drop_outcome()
             if not await _enter_send_gate():
-                return KickoffOutcome("lease_lost")
+                return KickoffOutcome(last_gate_fail_status)
             if directive_clean_text:
                 html_response = markdown_to_html(directive_clean_text)
                 for chunk in split_html_text(html_response):
@@ -3204,7 +3279,7 @@ async def process_buffered_messages(
         if not await _check_scope_guard():
             return _scope_drop_outcome()
         if not await _enter_send_gate():
-            return KickoffOutcome("lease_lost")
+            return KickoffOutcome(last_gate_fail_status)
 
         async with async_session_maker() as session:
             user = await session.get(User, user_id)
@@ -10144,7 +10219,7 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
         if media_delivery is not None:
             await _delete_ai_processing_message(thinking_msg)
             if (
-                not media_delivery.history_persisted
+                not media_delivery.assistant_history_persisted
                 and media_delivery.content is not None
                 and await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id)
             ):
@@ -26002,7 +26077,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             if processing_msg:
                 await _delete_ai_processing_message(processing_msg)
             if (
-                not media_delivery.history_persisted
+                not media_delivery.assistant_history_persisted
                 and media_delivery.content is not None
                 and await media_edit_context_is_current(async_session_maker, user_id, current_dialogue_id, current_topic_id)
             ):

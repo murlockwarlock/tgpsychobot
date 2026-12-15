@@ -1096,13 +1096,22 @@ async def _run_max_certificate_continuation(
 
     send_gated = False
 
-    async def _gate_send() -> bool:
+    async def _gate_send(
+        *,
+        deferred_service_blocks=None,
+        service_scope=None,
+        reason_out=None,
+    ) -> bool:
         nonlocal send_gated
         ok = await mark_continuation_send_started(
             async_session_maker,
             claim.receipt_id,
             user_id=user_id,
             claim_token=claim.claim_token,
+            deferred_service_blocks=deferred_service_blocks,
+            service_scope=service_scope,
+            check_current_scope=True,
+            reason_out=reason_out,
         )
         if ok:
             send_gated = True
@@ -1391,7 +1400,7 @@ async def _deliver_media_template(client, chat_id, user_id, response, dialogue_i
             str(sent_cert) if sent_cert and not isinstance(sent_cert, (dict, list)) else None
         )
         try:
-            await mark_receipt_cert_sent(
+            marked_sent = await mark_receipt_cert_sent(
                 async_session_maker,
                 receipt.id,
                 user_id=user_id,
@@ -1407,6 +1416,15 @@ async def _deliver_media_template(client, chat_id, user_id, response, dialogue_i
                 user_id,
                 cert_msg_id,
                 mark_err,
+            )
+            return MaxMediaDelivery()
+        if not marked_sent:
+            log.warning(
+                "MAX template document delivered (receipt=%s, user_id=%s, message_id=%s), "
+                "but mark_receipt_cert_sent returned False; skipping Phase 2/3.",
+                receipt.id,
+                user_id,
+                cert_msg_id,
             )
             return MaxMediaDelivery()
 
@@ -1793,13 +1811,24 @@ async def run_hidden_ai_kickoff(
     send_target: dict = {"chat_id": chat_id} if chat_id is not None else {"user_id": raw_max_user_id(user_id)}
     is_continuation_turn = not allow_media_template_render
     send_started = False
+    resp_capture: dict = {}
+    last_gate_fail_status = "lease_lost"
 
     async def _enter_send_gate() -> bool:
-        nonlocal send_started
+        nonlocal send_started, last_gate_fail_status
         if send_started:
             return True
         if callable(before_send_hook):
-            if not await before_send_hook():
+            deferred_blocks = resp_capture.get("deferred_service_blocks") if is_continuation_turn else None
+            deferred_scope = resp_capture.get("deferred_service_scope") if is_continuation_turn else None
+            reason_out: list[str] = []
+            ok = await before_send_hook(
+                deferred_service_blocks=deferred_blocks,
+                service_scope=deferred_scope,
+                reason_out=reason_out,
+            )
+            if not ok:
+                last_gate_fail_status = reason_out[0] if reason_out else "lease_lost"
                 return False
         send_started = True
         return True
@@ -1837,12 +1866,17 @@ async def run_hidden_ai_kickoff(
 
     try:
         resp_capture = {}
+        ai_kwargs: dict = {
+            "exclude_message_id": exclude_message_id,
+            "response_capture": resp_capture,
+            "track_user_activity": track_user_activity,
+        }
+        if is_continuation_turn:
+            ai_kwargs["defer_side_effects"] = True
         response_text = await get_ai_response(
             user_id,
             final_prompt,
-            exclude_message_id=exclude_message_id,
-            response_capture=resp_capture,
-            track_user_activity=track_user_activity,
+            **ai_kwargs,
         )
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ")
@@ -1903,7 +1937,7 @@ async def run_hidden_ai_kickoff(
                         await client.delete_message(thinking_message_id)
                     except Exception:
                         pass
-                return MaxKickoffOutcome("lease_lost" if chat_id is not None else "failed_before_send", error="MAX chat_id unavailable for EDIT_IMG_MEDIA" if chat_id is None else None)
+                return MaxKickoffOutcome(last_gate_fail_status if chat_id is not None else "failed_before_send", error="MAX chat_id unavailable for EDIT_IMG_MEDIA" if chat_id is None else None)
 
         if chat_id is not None:
             media_delivery = await _deliver_media_edit(
@@ -1913,7 +1947,7 @@ async def run_hidden_ai_kickoff(
                 response_text,
                 expected_dialogue_id,
                 expected_topic_id,
-                deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
+                deferred_service_blocks=None if is_continuation_turn else resp_capture.get("deferred_service_blocks"),
             )
             if media_delivery:
                 if thinking_message_id:
@@ -1938,7 +1972,7 @@ async def run_hidden_ai_kickoff(
                     await client.delete_message(thinking_message_id)
                 except Exception:
                     pass
-            return MaxKickoffOutcome("lease_lost")
+            return MaxKickoffOutcome(last_gate_fail_status)
 
         should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
         await save_ai_message(user_id, response_without_test_directive, dialogue_id=expected_dialogue_id, topic_id=expected_topic_id)

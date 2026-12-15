@@ -1009,3 +1009,378 @@ async def test_telegram_hardening_safe_send_none_mark_cert_sent_error_and_no_pre
             assert rec2.status == "sending_cert"
     finally:
         await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blocked_status,event_status",
+    [
+        (STATUS_COMPLETED, EVENT_RECORDED),
+        (STATUS_UNCERTAIN, None),
+        ("sending_cert", None),
+        (STATUS_LEGACY_FAILED, None),
+        (STATUS_CERT_SENT, EVENT_RECORDED),
+        (STATUS_CERT_SENT, EVENT_PENDING),
+    ],
+)
+async def test_telegram_incoming_user_message_never_lost_on_existing_or_blocked_receipt(
+    session_factory, media_setup, monkeypatch, blocked_status, event_status
+):
+    source, _ = await seed_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    rendered_vals = {**VALUES, "issue_date": "07.11.2026"}
+    key = make_issuance_key(3, media_setup, rendered_vals, date="07.11.2026")
+    snap = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=3,
+            template_name="panda_certificate",
+            config_identity="c1",
+            source_sha256=None,
+            user_id=media_setup,
+            platform="telegram",
+            chat_id=media_setup,
+            dialogue_id=1,
+            topic_id=1,
+            issue_date="07.11.2026",
+            values=VALUES,
+            assistant_history_text="Старая выдача",
+            pending_user_text="Старый запрос",
+        )
+    )
+    async with session_factory() as session:
+        session.add(
+            CertificateIssuanceReceipt(
+                user_id=media_setup,
+                topic_id=1,
+                dialogue_id=1,
+                issuance_key=key,
+                status=blocked_status,
+                event_status=event_status,
+                continuation_status=CONT_PENDING if blocked_status == STATUS_CERT_SENT else CONT_COMPLETED,
+                issued_snapshot_json=snap,
+                certificate_message_id="77" if blocked_status in (STATUS_CERT_SENT, STATUS_COMPLETED) else None,
+            )
+        )
+        await session.commit()
+
+    # Keep settle from preempting the existing cert_sent row in the _deliver_media_template branch itself
+    monkeypatch.setattr(handlers, "settle_pending_receipts_on_user_message", AsyncMock(return_value=()))
+    issuance = f'Повтор:\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]'
+    monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(return_value=issuance))
+
+    transport = ValidatingCertTelegramTransport()
+
+    async def stream(*args, **kwargs):
+        yield source
+
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport)
+    try:
+        fresh_text = f"Новое важное сообщение ({blocked_status}/{event_status})"
+        await _send_user_text(dp, bot, media_setup, fresh_text, update_id=3501)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 0
+        async with session_factory() as session:
+            user_msgs = (
+                await session.scalars(
+                    select(DBMessage).where(DBMessage.user_id == media_setup, DBMessage.role == "user").order_by(DBMessage.id.asc())
+                )
+            ).all()
+            assert any(m.content == fresh_text for m in user_msgs), [m.content for m in user_msgs]
+            asst_msgs = (
+                await session.scalars(
+                    select(DBMessage).where(DBMessage.user_id == media_setup, DBMessage.role == "assistant")
+                )
+            ).all()
+            assert all(m.content != "[Шаблон изображения]" for m in asst_msgs), [m.content for m in asst_msgs]
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_incoming_user_message_preserved_on_claim_loss_and_mark_sent_failure(
+    session_factory, media_setup, monkeypatch
+):
+    source, _ = await seed_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    transport = ValidatingCertTelegramTransport()
+
+    async def stream(*args, **kwargs):
+        yield source
+
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport)
+    try:
+        # 1. Concurrent claim loss (claim_receipt_for_sending returns None)
+        monkeypatch.setattr(handlers, "claim_receipt_for_sending", AsyncMock(return_value=None))
+        issuance = f'Повтор:\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]'
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(return_value=issuance))
+        await _send_user_text(dp, bot, media_setup, "Сообщение при проигрыше claim", update_id=3511)
+
+        # 2. mark_receipt_cert_sent returns False / raises after SendDocument
+        monkeypatch.setattr(handlers, "claim_receipt_for_sending", cfs.claim_receipt_for_sending)
+        monkeypatch.setattr(handlers, "mark_receipt_cert_sent", AsyncMock(return_value=False))
+        await _send_user_text(dp, bot, media_setup, "Сообщение при mark_sent=False", update_id=3512)
+
+        async with session_factory() as session:
+            user_texts = [
+                m.content
+                for m in (await session.scalars(select(DBMessage).where(DBMessage.user_id == media_setup, DBMessage.role == "user"))).all()
+            ]
+            assert "Сообщение при проигрыше claim" in user_texts
+            assert "Сообщение при mark_sent=False" in user_texts
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_continuation_fences_all_side_effects_data_events_debug_and_typing(
+    session_factory, media_setup, monkeypatch
+):
+    import automation_engine
+    from aiogram.methods import SendChatAction
+
+    source, _ = await seed_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    async with session_factory() as session:
+        user = await session.get(User, media_setup)
+        user.ai_debug_enabled = True
+        await session.commit()
+
+    async def _seed_pending_receipt(key_suffix: str) -> int:
+        snap = serialize_issued_snapshot(
+            build_issued_snapshot(
+                media_id=3,
+                template_name="panda_certificate",
+                config_identity="c1",
+                source_sha256=None,
+                user_id=media_setup,
+                platform="telegram",
+                chat_id=media_setup,
+                dialogue_id=1,
+                topic_id=1,
+                issue_date="07.11.2026",
+                values={"recipient": key_suffix, "issue_date": "07.11.2026"},
+                assistant_history_text="Готово!",
+            )
+        )
+        async with session_factory() as session:
+            r = CertificateIssuanceReceipt(
+                user_id=media_setup,
+                topic_id=1,
+                dialogue_id=1,
+                issuance_key=f"v2:fence-{key_suffix}",
+                status=STATUS_CERT_SENT,
+                event_status=EVENT_PENDING,
+                continuation_status=CONT_PENDING,
+                issued_snapshot_json=snap,
+                certificate_message_id="99",
+                updated_at=datetime.utcnow() - timedelta(seconds=60),
+            )
+            session.add(r)
+            await session.commit()
+            rid = r.id
+        await cfs.record_issuance_event_and_data(session_factory, rid, user_id=media_setup)
+        return rid
+
+    cont_with_data = (
+        "Продолжаем разговор!\n"
+        '<DATA>{"current_state": {"fenced_ok": true}, "events": ["AFTER_DOC_EV"]}</DATA>'
+    )
+    transport = ValidatingCertTelegramTransport()
+    bot, dp = _make_dispatcher(transport)
+    proc_spy = AsyncMock()
+    monkeypatch.setattr(handlers, "_process_pending_automation_events_best_effort", proc_spy)
+    try:
+        # Case A: Lease lost during AI call -> ZERO DATA, ZERO events, ZERO AI debug, ZERO typing, ZERO messages
+        rid_a = await _seed_pending_receipt("A")
+        async def expire_during_ai(*args, **kwargs):
+            async with session_factory() as session:
+                row = await session.get(CertificateIssuanceReceipt, rid_a)
+                row.claim_token = "stolen-by-other-worker"
+                await session.commit()
+            return cont_with_data
+
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=expire_during_ai))
+        res_a = await handlers._run_telegram_certificate_continuation(bot, media_setup, rid_a)
+        assert res_a == "lease_lost"
+        assert not any(isinstance(c, (SendMessage, SendChatAction)) for c in transport.calls)
+        proc_spy.assert_not_awaited()
+        async with session_factory() as session:
+            assert await session.scalar(select(AutomationConversationState)) is None
+            assert (await session.scalars(select(AutomationEvent))).all() == []
+            row_a = await session.get(CertificateIssuanceReceipt, rid_a)
+            assert row_a.send_started_at is None
+            # Clean up A so it does not interfere with later sub-cases
+            row_a.status = STATUS_COMPLETED
+            await session.commit()
+
+        # Case B: Scope changed concurrently right before gate (caught atomically inside gate) -> ZERO side effects, CONT_SKIPPED
+        rid_b = await _seed_pending_receipt("B")
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(return_value=cont_with_data))
+        orig_mark = handlers.mark_continuation_send_started
+        async def shift_then_mark(*args, **kwargs):
+            async with session_factory() as session:
+                (await session.get(User, media_setup)).current_topic_id = 2
+                await session.commit()
+            return await orig_mark(*args, **kwargs)
+        monkeypatch.setattr(handlers, "mark_continuation_send_started", shift_then_mark)
+        res_b = await handlers._run_telegram_certificate_continuation(bot, media_setup, rid_b)
+        assert res_b == "skipped"
+        assert not any(isinstance(c, (SendMessage, SendChatAction)) for c in transport.calls)
+        async with session_factory() as session:
+            assert await session.scalar(select(AutomationConversationState)) is None
+            assert (await session.scalars(select(AutomationEvent))).all() == []
+            row_b = await session.get(CertificateIssuanceReceipt, rid_b)
+            assert row_b.status == STATUS_COMPLETED and row_b.continuation_status == CONT_SKIPPED and row_b.continuation_error == "skipped_scope_changed"
+            (await session.get(User, media_setup)).current_topic_id = 1
+            await session.commit()
+        monkeypatch.setattr(handlers, "mark_continuation_send_started", orig_mark)
+
+        # Case C: Atomic rollback when apply_service_data_blocks crashes inside gate -> send_started_at stays NULL, then clean single recovery
+        rid_c = await _seed_pending_receipt("C")
+        orig_apply = automation_engine.apply_service_data_blocks
+        monkeypatch.setattr(automation_engine, "apply_service_data_blocks", AsyncMock(side_effect=RuntimeError("data boom")))
+        res_c1 = await handlers._run_telegram_certificate_continuation(bot, media_setup, rid_c)
+        assert res_c1 == "failed"
+        assert not any(isinstance(c, SendMessage) and "AI DEBUG" in (c.text or "") for c in transport.calls)
+        assert not any(isinstance(c, SendMessage) and "Продолжаем разговор!" in (c.text or "") for c in transport.calls)
+        async with session_factory() as session:
+            row_c = await session.get(CertificateIssuanceReceipt, rid_c)
+            assert row_c.send_started_at is None
+            assert await session.scalar(select(AutomationConversationState)) is None
+            # Reset to pending to simulate pre-send crash recovery (reconcile_stuck_receipts)
+            row_c.status = STATUS_CERT_SENT
+            row_c.continuation_status = CONT_PENDING
+            row_c.updated_at = datetime.utcnow() - timedelta(seconds=60)
+            await session.commit()
+
+        monkeypatch.setattr(automation_engine, "apply_service_data_blocks", orig_apply)
+        transport.calls.clear()
+        proc_spy.reset_mock()
+        processed = await handlers.process_pending_telegram_certificate_continuations(bot, grace_seconds=20.0)
+        assert processed == 1
+        assert sum(1 for c in transport.calls if isinstance(c, SendMessage) and "AI DEBUG" in (c.text or "")) == 1
+        assert sum(
+            1
+            for c in transport.calls
+            if isinstance(c, SendMessage) and "AI DEBUG" not in (c.text or "") and "Продолжаем разговор!" in (c.text or "")
+        ) == 1
+        assert proc_spy.await_count >= 1
+        async with session_factory() as session:
+            assert len((await session.scalars(select(AutomationEvent).where(AutomationEvent.name == "AFTER_DOC_EV"))).all()) == 1
+            conv = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == media_setup))
+            assert json.loads(conv.current_state_json).get("fenced_ok") is True
+
+        # Case D: Crash AFTER gate commits (before SendMessage) -> reconcile marks CONT_UNCERTAIN, never duplicates DATA
+        rid_d = await _seed_pending_receipt("D")
+        cont_d = 'Финал D!\n<DATA>{"current_state": {"d_done": true}, "events": ["EV_D"]}</DATA>'
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(return_value=cont_d))
+        claim_d = await cfs.claim_receipt_for_continuation(session_factory, rid_d, user_id=media_setup, lease_seconds=1.0)
+        assert claim_d is not None
+        ok_d = await cfs.mark_continuation_send_started(
+            session_factory,
+            rid_d,
+            user_id=media_setup,
+            claim_token=claim_d.claim_token,
+            deferred_service_blocks=[ServiceDataBlock(current_state={"d_done": True}, events=["EV_D"], metadata={}, save_mode="merge", raw_json="{}")],
+        )
+        assert ok_d is True
+        # Second gate call with same token is rejected (send_started_at IS NULL guard)
+        assert await cfs.mark_continuation_send_started(
+            session_factory,
+            rid_d,
+            user_id=media_setup,
+            claim_token=claim_d.claim_token,
+            deferred_service_blocks=[ServiceDataBlock(current_state={"d_done": True}, events=["EV_D"], metadata={}, save_mode="merge", raw_json="{}")],
+        ) is False
+        await cfs.reconcile_stuck_receipts(session_factory, platform="telegram", now=datetime.utcnow() + timedelta(minutes=5))
+        async with session_factory() as session:
+            row_d = await session.get(CertificateIssuanceReceipt, rid_d)
+            assert row_d.status == STATUS_COMPLETED and row_d.continuation_status == CONT_UNCERTAIN
+            assert len((await session.scalars(select(AutomationEvent).where(AutomationEvent.name == "EV_D"))).all()) == 1
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_non_certificate_template_without_issue_date_and_kill_switch(
+    session_factory, media_setup, monkeypatch
+):
+    source, _ = await seed_template(session_factory)
+    w, _ = normalized_source(source).size
+    base = {
+        "font_key": "certificate_regular",
+        "min_font_size": 12,
+        "max_font_size": 28,
+        "align": "center",
+        "valign": "middle",
+        "color": "#FFFFFF",
+        "uppercase": False,
+        "max_lines": 1,
+        "required": True,
+    }
+    badge_cfg = bind_source(
+        source,
+        {
+            "guest": {**base, "label": "Гость", "bbox": [20, 20, w - 20, 90], "sample_value": "Елена"},
+            "role": {**base, "label": "Роль", "bbox": [20, 110, w - 20, 175], "sample_value": "Спикер"},
+        },
+    )
+    async with session_factory() as session:
+        media = await session.get(MediaLibrary, 3)
+        media.file_name = "event_badge"
+        media.render_template_config = badge_cfg
+        media.render_template_enabled = True
+        await session.commit()
+
+    transport = ValidatingCertTelegramTransport()
+
+    async def stream(*args, **kwargs):
+        yield source
+
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport)
+    try:
+        # 1. With continuation enabled: neutral event (no "сертификат", no issue_date) + 1 continuation call
+        issuance = (
+            'Ваш бейдж:\n[RENDER_IMG_MEDIA: event_badge | {"guest": "Елена", "role": "Спикер"}]\n'
+            '<DATA>{"current_state": {"badge_issued": true}}</DATA>'
+        )
+        model = AsyncMock(side_effect=[issuance, "Увидимся на мероприятии!"])
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", model)
+        await _send_user_text(dp, bot, media_setup, "Сделай бейдж", update_id=3601)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        assert model.await_count == 2
+        async with session_factory() as session:
+            ev = await session.scalar(select(DBMessage).where(DBMessage.role == "system_event"))
+            assert "event_badge" in ev.content
+            assert 'Гость: "Елена"' in ev.content and 'Роль: "Спикер"' in ev.content
+            assert "сертификат" not in ev.content.lower()
+
+        # 2. Operational kill-switch POST_ISSUANCE_CONTINUATION_ENABLED=false keeps v2 dedup & system_event & DATA, skips AI continuation
+        monkeypatch.setenv("POST_ISSUANCE_CONTINUATION_ENABLED", "false")
+        issuance2 = (
+            'Бейдж 2:\n[RENDER_IMG_MEDIA: event_badge | {"guest": "Олег", "role": "Участник"}]\n'
+            '<DATA>{"current_state": {"badge2": true}}</DATA>'
+        )
+        model2 = AsyncMock(side_effect=[issuance2, issuance2])
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", model2)
+        await _send_user_text(dp, bot, media_setup, "Бейдж для Олега", update_id=3602)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+        assert model2.await_count == 1  # No continuation AI call
+        # Repeat does NOT re-send (v2 dedup preserved!) and still preserves the user message
+        await _send_user_text(dp, bot, media_setup, "Повтори бейдж Олега", update_id=3603)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+        async with session_factory() as session:
+            k2 = make_issuance_key(3, media_setup, {"guest": "Олег", "role": "Участник"})
+            rec2 = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k2))
+            assert rec2.status == STATUS_COMPLETED
+            assert rec2.event_status == EVENT_RECORDED
+            assert rec2.continuation_status == CONT_SKIPPED
+            assert rec2.continuation_error == "disabled_by_config"
+            conv = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == media_setup))
+            assert json.loads(conv.current_state_json).get("badge2") is True
+            user_texts = [m.content for m in (await session.scalars(select(DBMessage).where(DBMessage.role == "user"))).all()]
+            assert "Повтори бейдж Олега" in user_texts
+    finally:
+        await _close_dispatcher(bot, dp)
