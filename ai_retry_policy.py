@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from typing import Any
 
 from error_reporting import classify_external_error
-from provider_failures import evaluate_request_group_retryability
+from provider_failures import canonical_classification, evaluate_request_group_retryability
 
 RETRYABLE_ERROR_CLASSIFICATIONS = frozenset({
     "timeout",
@@ -35,6 +36,13 @@ NON_RETRYABLE_ERROR_CLASSIFICATIONS = frozenset({
     "application_internal",
 })
 
+MAX_FALLBACK_AUTO_RETRY_ATTEMPTS = 2
+TRUNCATED_FINISH_REASONS = frozenset({
+    "length",
+    "max_tokens",
+    "max_output_tokens",
+})
+
 _MAX_RETRY_TOKEN_CLAIMS = 4096
 _claimed_retry_tokens: OrderedDict[tuple[str, Any], None] = OrderedDict()
 
@@ -61,6 +69,55 @@ def is_retryable_ai_error(exception: Exception | None, provider: str | None = No
         return is_retryable_classification(explicit)
     code, _ = classify_external_error(exception, provider=effective_provider)
     return is_retryable_classification(code)
+
+
+def is_truncated_finish_reason(finish_reason: Any) -> bool:
+    if not isinstance(finish_reason, str):
+        return False
+    return finish_reason.strip().lower() in TRUNCATED_FINISH_REASONS
+
+
+def is_fallback_auto_retryable(
+    exception: BaseException | None,
+    *,
+    provider: str | None = None,
+    finish_reason: Any = None,
+) -> bool:
+    """Return True when a fallback text attempt may be automatically retried once."""
+    if isinstance(exception, asyncio.CancelledError):
+        return False
+    if exception is None:
+        return is_truncated_finish_reason(finish_reason)
+
+    failure = getattr(exception, "failure", None)
+    if failure is not None:
+        if not failure.network_attempted:
+            return False
+        classification = canonical_classification(failure.classification)
+        if classification == "output_budget_exhausted":
+            return True
+        if classification in NON_RETRYABLE_ERROR_CLASSIFICATIONS:
+            return False
+        if is_retryable_classification(classification):
+            return True
+        return bool(failure.retryable)
+
+    explicit = getattr(exception, "classification", None)
+    if isinstance(explicit, str) and explicit.strip():
+        classification = canonical_classification(explicit)
+    else:
+        effective_provider = provider or getattr(exception, "provider", None)
+        code, _ = classify_external_error(exception, provider=effective_provider)
+        classification = canonical_classification(code)
+
+    if classification == "output_budget_exhausted":
+        return True
+    if classification in NON_RETRYABLE_ERROR_CLASSIFICATIONS:
+        return False
+    if is_retryable_classification(classification):
+        return True
+    eff_finish = finish_reason if finish_reason is not None else getattr(exception, "finish_reason", None)
+    return is_truncated_finish_reason(eff_finish)
 
 
 def claim_retry_token(platform: str, token: Any) -> bool:

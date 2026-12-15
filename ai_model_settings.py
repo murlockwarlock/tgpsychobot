@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+import math
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
+
+logger = logging.getLogger(__name__)
 
 from database import AIConfig, AIModelSettings
 from provider_models import (
@@ -33,6 +37,53 @@ REASONING_MEDIUM = "medium"
 REASONING_HIGH = "high"
 REASONING_MAX = "max"
 REASONING_VALUES = (REASONING_AUTO, REASONING_NONE, REASONING_LOW, REASONING_HIGH, REASONING_MAX)
+TEXT_GENERATION_CHANNELS = frozenset({"chat", "fallback"})
+DEFAULT_AI_TIMEOUT_SECONDS = 60
+MIN_AI_TIMEOUT_SECONDS = 5
+
+
+def _coerce_positive_timeout(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = float(stripped)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def resolve_primary_timeout(config: Any | None) -> float:
+    if config is None:
+        return float(DEFAULT_AI_TIMEOUT_SECONDS)
+    primary = _coerce_positive_timeout(getattr(config, "primary_timeout", None))
+    if primary is not None:
+        return primary
+    legacy = _coerce_positive_timeout(getattr(config, "fallback_timeout", None))
+    return legacy if legacy is not None else float(DEFAULT_AI_TIMEOUT_SECONDS)
+
+
+def resolve_fallback_timeout(config: Any | None) -> float:
+    if config is None:
+        return float(DEFAULT_AI_TIMEOUT_SECONDS)
+    fallback = _coerce_positive_timeout(getattr(config, "fallback_timeout", None))
+    return fallback if fallback is not None else float(DEFAULT_AI_TIMEOUT_SECONDS)
+
+
+def format_timeout_seconds(value: float | int) -> str:
+    numeric = float(value)
+    if numeric.is_integer():
+        return str(int(numeric))
+    return f"{numeric:g}"
 
 
 @dataclass(frozen=True)
@@ -75,7 +126,7 @@ def get_generation_capabilities(
     channel: str = "chat",
 ) -> GenerationCapabilities:
     normalized_provider, normalized_model, normalized_channel = normalize_model_scope(provider, model, channel)
-    if normalized_channel != "chat":
+    if normalized_channel not in TEXT_GENERATION_CHANNELS:
         return GenerationCapabilities(False, False, None, False, ())
     if normalized_provider == PROVIDER_DEEPSEEK:
         return GenerationCapabilities(
@@ -165,42 +216,14 @@ def normalize_reasoning_effort(provider: str | None, model: str | None, value: A
     return normalized if normalized in REASONING_VALUES else REASONING_AUTO
 
 
-def normalize_persisted_max_output_tokens(
-    provider: str | None,
-    model: str | None,
-    value: Any,
-    *,
-    reasoning_effort: str | None = None,
-) -> int | None:
-    if value is None:
+def _parse_persisted_max_output_tokens(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         parsed = int(value)
     except (TypeError, ValueError):
         return None
-    if parsed < 1:
-        return None
-    normalized_provider = canonical_provider_name(provider)
-    normalized_model = str(model or "").strip()
-    normalized_reasoning = normalize_reasoning_effort(normalized_provider, normalized_model, reasoning_effort)
-    limit = get_chat_output_token_limit(normalized_provider, normalized_model, normalized_reasoning)
-    return min(parsed, limit) if limit is not None else parsed
-
-
-async def normalize_persisted_model_settings(session) -> int:
-    rows = (await session.execute(select(AIModelSettings))).scalars().all()
-    changed = 0
-    for row in rows:
-        normalized = normalize_persisted_max_output_tokens(
-            row.provider,
-            row.model,
-            row.max_output_tokens,
-            reasoning_effort=row.reasoning_effort,
-        )
-        if row.max_output_tokens != normalized:
-            row.max_output_tokens = normalized
-            changed += 1
-    return changed
+    return parsed if parsed >= 1 else None
 
 
 def reasoning_from_legacy(value: bool | None) -> str:
@@ -218,9 +241,10 @@ def validate_model_setting(
     value: Any,
     *,
     reasoning_effort: str | None = None,
+    channel: str = "chat",
 ) -> Any:
-    normalized_provider, normalized_model, _ = normalize_model_scope(provider, model)
-    capabilities = get_generation_capabilities(normalized_provider, normalized_model)
+    normalized_provider, normalized_model, normalized_channel = normalize_model_scope(provider, model, channel)
+    capabilities = get_generation_capabilities(normalized_provider, normalized_model, normalized_channel)
     if name == "max_output_tokens":
         if value is None or str(value).strip().casefold() in {"auto", "авто", "default", "по умолчанию", "по умолчанию."}:
             return None
@@ -312,6 +336,32 @@ async def resolve_model_settings(
                 raise
             scoped_table_available = False
             row = None
+    if row is None and normalized_channel == "fallback" and normalized_model and scoped_table_available:
+        chat_statement = select(AIModelSettings).where(
+            AIModelSettings.provider == normalized_provider,
+            AIModelSettings.model == normalized_model,
+            AIModelSettings.channel == "chat",
+        )
+        try:
+            chat_row = await _session_scalar(session, chat_statement)
+        except OperationalError as exc:
+            if "no such table" not in str(exc).lower() and "does not exist" not in str(exc).lower():
+                raise
+            chat_row = None
+        if chat_row is not None and all(
+            hasattr(chat_row, field)
+            for field in ("max_output_tokens", "temperature", "reasoning_effort")
+        ):
+            normalized_reasoning = normalize_reasoning_effort(normalized_provider, normalized_model, chat_row.reasoning_effort)
+            return ResolvedModelSettings(
+                normalized_provider,
+                normalized_model,
+                normalized_channel,
+                _parse_persisted_max_output_tokens(chat_row.max_output_tokens),
+                chat_row.temperature,
+                normalized_reasoning,
+                "chat_fallback",
+            )
     if row is None and scoped_table_available:
         try:
             scoped_rows_exist = bool(await _session_scalar(session, select(AIModelSettings.id).limit(1)))
@@ -324,18 +374,11 @@ async def resolve_model_settings(
         for field in ("max_output_tokens", "temperature", "reasoning_effort")
     ):
         normalized_reasoning = normalize_reasoning_effort(normalized_provider, normalized_model, row.reasoning_effort)
-        normalized_max_output_tokens = normalize_persisted_max_output_tokens(
-            normalized_provider,
-            normalized_model,
-            row.max_output_tokens,
-            reasoning_effort=normalized_reasoning,
-        )
-        row.max_output_tokens = normalized_max_output_tokens
         return ResolvedModelSettings(
             normalized_provider,
             normalized_model,
             normalized_channel,
-            normalized_max_output_tokens,
+            _parse_persisted_max_output_tokens(row.max_output_tokens),
             row.temperature,
             normalized_reasoning,
             "model",
@@ -348,12 +391,7 @@ async def resolve_model_settings(
             normalized_provider,
             normalized_model,
             normalized_channel,
-            normalize_persisted_max_output_tokens(
-                normalized_provider,
-                normalized_model,
-                getattr(config, "max_output_tokens", None),
-                reasoning_effort=legacy_reasoning,
-            ),
+            _parse_persisted_max_output_tokens(getattr(config, "max_output_tokens", None)),
             getattr(config, "temperature", None),
             legacy_reasoning,
             "legacy",
@@ -371,13 +409,6 @@ async def get_or_create_model_settings(session, provider: str | None, model: str
         )
     )
     if row is not None:
-        normalized = normalize_persisted_max_output_tokens(
-            normalized_provider,
-            normalized_model,
-            row.max_output_tokens,
-            reasoning_effort=row.reasoning_effort,
-        )
-        row.max_output_tokens = normalized
         return row
     resolved = await resolve_model_settings(session, normalized_provider, normalized_model, normalized_channel, config=config)
     row = AIModelSettings(
@@ -386,7 +417,7 @@ async def get_or_create_model_settings(session, provider: str | None, model: str
         channel=normalized_channel,
         max_output_tokens=resolved.max_output_tokens,
         temperature=resolved.temperature,
-        reasoning_effort=resolved.reasoning_effort if get_generation_capabilities(normalized_provider, normalized_model).reasoning_effort else None,
+        reasoning_effort=resolved.reasoning_effort if get_generation_capabilities(normalized_provider, normalized_model, normalized_channel).reasoning_effort else None,
     )
     session.add(row)
     await session.flush()
@@ -396,21 +427,36 @@ async def get_or_create_model_settings(session, provider: str | None, model: str
 def wire_max_output_tokens(settings: ResolvedModelSettings) -> int | None:
     capabilities = get_generation_capabilities(settings.provider, settings.model, settings.channel)
     if settings.max_output_tokens is not None:
-        normalized = normalize_persisted_max_output_tokens(
-            settings.provider,
-            settings.model,
-            settings.max_output_tokens,
-            reasoning_effort=settings.reasoning_effort,
-        )
-        if normalized is None:
+        parsed = _parse_persisted_max_output_tokens(settings.max_output_tokens)
+        if parsed is None:
             return capabilities.output_limit if capabilities.max_output_tokens_required else None
-        return validate_model_setting(
-            settings.provider,
-            settings.model,
-            "max_output_tokens",
-            normalized,
-            reasoning_effort=settings.reasoning_effort,
+        normalized_provider = canonical_provider_name(settings.provider)
+        normalized_model = str(settings.model or "").strip()
+        normalized_reasoning = normalize_reasoning_effort(
+            normalized_provider,
+            normalized_model,
+            settings.reasoning_effort,
         )
+        limit = get_chat_output_token_limit(normalized_provider, normalized_model, normalized_reasoning)
+        if limit is not None and parsed > limit:
+            if normalized_provider == PROVIDER_OPENROUTER:
+                logger.warning(
+                    "Persisted OpenRouter max_output_tokens=%s for %s exceeds static catalog limit %s; sending without silent clamp",
+                    parsed,
+                    normalized_model,
+                    limit,
+                )
+                return parsed
+            logger.warning(
+                "Persisted %s max_output_tokens=%s for %s exceeds limit %s (reasoning=%s); clamping for wire request only",
+                normalized_provider,
+                parsed,
+                normalized_model,
+                limit,
+                normalized_reasoning,
+            )
+            return limit
+        return parsed
     if capabilities.max_output_tokens_required:
         return capabilities.output_limit
     return None
@@ -432,7 +478,13 @@ def wire_temperature(settings: ResolvedModelSettings) -> float | None:
         return None
     if settings.temperature is None:
         return None
-    return validate_model_setting(settings.provider, settings.model, "temperature", settings.temperature)
+    return validate_model_setting(
+        settings.provider,
+        settings.model,
+        "temperature",
+        settings.temperature,
+        channel=settings.channel,
+    )
 
 
 def wire_reasoning_effort(settings: ResolvedModelSettings) -> str | None:

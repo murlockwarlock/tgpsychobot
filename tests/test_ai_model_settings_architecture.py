@@ -29,7 +29,6 @@ from ai_model_settings import (
     get_generation_capabilities,
     get_or_create_model_settings,
     normalize_reasoning_effort,
-    normalize_persisted_model_settings,
     resolve_model_settings,
     validate_model_setting,
     wire_max_output_tokens,
@@ -134,20 +133,16 @@ async def test_model_scoped_settings_survive_switching(settings_db):
 
 
 @pytest.mark.asyncio
-async def test_persisted_output_overrides_are_normalized_for_all_lowered_models(settings_db):
-    legacy_values = {
-        "deepseek/deepseek-v4-flash": 100000,
-        "deepseek/deepseek-v4-pro": 32768,
+async def test_persisted_openrouter_output_overrides_are_not_silently_lowered(settings_db):
+    saved_values = {
+        "deepseek/deepseek-v4-flash": 200000,
+        "deepseek/deepseek-v4-pro": 64000,
         "deepseek/deepseek-v4.1-flash": 200000,
+        "~deepseek/deepseek-flash-latest": 500000,
+        "~deepseek/deepseek-pro-latest": 500000,
         "qwen/qwen3-vl-235b-a22b-instruct": 32768,
+        "qwen/qwen3.8-27b": 235929,
         "moonshotai/kimi-k2.6": 235929,
-    }
-    expected = {
-        "deepseek/deepseek-v4-flash": 32768,
-        "deepseek/deepseek-v4-pro": 16384,
-        "deepseek/deepseek-v4.1-flash": 131072,
-        "qwen/qwen3-vl-235b-a22b-instruct": 16384,
-        "moonshotai/kimi-k2.6": 16384,
     }
     async with settings_db() as session:
         session.add_all(
@@ -157,19 +152,33 @@ async def test_persisted_output_overrides_are_normalized_for_all_lowered_models(
                 channel="chat",
                 max_output_tokens=value,
             )
-            for model, value in legacy_values.items()
+            for model, value in saved_values.items()
+        )
+        session.add(
+            AIModelSettings(
+                provider="OpenRouter",
+                model="deepseek/deepseek-v4-pro",
+                channel="fallback",
+                max_output_tokens=500000,
+            )
         )
         await session.commit()
 
-        assert await normalize_persisted_model_settings(session) == len(legacy_values)
+    async with settings_db() as session:
+        for model, value in saved_values.items():
+            resolved = await resolve_model_settings(session, "OpenRouter", model)
+            assert resolved.max_output_tokens == value
+            assert wire_max_output_tokens(resolved) == value
+        fb_resolved = await resolve_model_settings(session, "OpenRouter", "deepseek/deepseek-v4-pro", "fallback")
+        assert fb_resolved.max_output_tokens == 500000
+        assert wire_max_output_tokens(fb_resolved) == 500000
+        fb_row = await get_or_create_model_settings(session, "OpenRouter", "deepseek/deepseek-v4-pro", "fallback")
+        assert fb_row.max_output_tokens == 500000
         await session.commit()
 
     async with settings_db() as session:
-        rows = (await session.execute(select(AIModelSettings))).scalars().all()
-        assert {row.model: row.max_output_tokens for row in rows} == expected
-        resolved = await resolve_model_settings(session, "OpenRouter", "deepseek/deepseek-v4-pro")
-        assert resolved.max_output_tokens == 16384
-        assert wire_max_output_tokens(resolved) == 16384
+        rows = (await session.execute(select(AIModelSettings).where(AIModelSettings.channel == "chat"))).scalars().all()
+        assert {row.model: row.max_output_tokens for row in rows} == saved_values
 
 
 @pytest.mark.asyncio

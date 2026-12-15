@@ -375,7 +375,7 @@ async def test_empty_fallback_response_is_a_final_failure(monkeypatch, surface, 
             fallback_call=fallback,
         )
 
-    fallback.assert_awaited_once()
+    assert fallback.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -596,9 +596,10 @@ async def test_primary_and_fallback_failure_have_both_attempts_and_one_admin_rep
 
     error = raised.value
     assert error.ai_outcome == "BOTH_FAILED"
-    assert len(error.provider_attempts) == 2
+    assert len(error.provider_attempts) == 3
     assert error.provider_attempts[0]["error"] == "KIE chat returned empty content"
     assert error.provider_attempts[1]["error"] == "fallback timed out"
+    assert error.provider_attempts[2]["error"] == "fallback timed out"
     notify = AsyncMock()
     with patch.object(handlers, "notify_admins_about_error", notify):
         await handlers._report_ai_failure(

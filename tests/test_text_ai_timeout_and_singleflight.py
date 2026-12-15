@@ -66,6 +66,7 @@ async def db_session(tmp_path, monkeypatch):
             fallback_provider="OpenAI",
             fallback_model="gpt-5.6-terra",
             openai_api_key="oai-key",
+            primary_timeout=0.05,
             fallback_timeout=0.05,
         ))
         session.add(SubscriptionConfig(id=1, subscriptions_enabled=False))
@@ -275,13 +276,16 @@ async def test_telegram_ai_hard_timeout_both_providers_fail(db_session, monkeypa
             select(AILog).where(AILog.user_id == 999).order_by(AILog.id.asc())
         )).scalars().all()
 
-        assert len(logs) == 2
+        assert len(logs) == 3
         assert logs[0].status == "error"
         assert logs[0].attempt_role == "primary"
         assert logs[0].error_classification == "timeout"
         assert logs[1].status == "error"
         assert logs[1].attempt_role == "fallback"
         assert logs[1].error_classification == "timeout"
+        assert logs[2].status == "error"
+        assert logs[2].attempt_role == "fallback"
+        assert logs[2].error_classification == "timeout"
 
 
 @pytest.mark.asyncio
@@ -334,6 +338,7 @@ async def test_max_dispatch_provider_timeout(monkeypatch):
     ai_config.provider = "deepseek"
     ai_config.deepseek_api_key = "test-key"
     ai_config.deepseek_model = "deepseek-chat"
+    ai_config.primary_timeout = 0.05
     ai_config.fallback_timeout = 0.05
 
     start = asyncio.get_event_loop().time()
@@ -436,13 +441,16 @@ async def test_max_get_ai_response_both_timeout(db_session, monkeypatch):
             select(AILog).where(AILog.user_id == 999, AILog.platform == "max").order_by(AILog.id.asc())
         )).scalars().all()
 
-        assert len(logs) == 2
+        assert len(logs) == 3
         assert logs[0].status == "error"
         assert logs[0].attempt_role == "primary"
         assert logs[0].error_classification == "timeout"
         assert logs[1].status == "error"
         assert logs[1].attempt_role == "fallback"
         assert logs[1].error_classification == "timeout"
+        assert logs[2].status == "error"
+        assert logs[2].attempt_role == "fallback"
+        assert logs[2].error_classification == "timeout"
 
 
 # ============================================================================

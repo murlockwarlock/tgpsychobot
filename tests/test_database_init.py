@@ -790,9 +790,9 @@ async def test_init_db_seeds_menu_content_and_preserves_custom_text(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_init_db_normalizes_lowered_openrouter_output_override(tmp_path, monkeypatch):
+async def test_init_db_preserves_persisted_openrouter_output_override(tmp_path, monkeypatch):
     engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'model-settings-limit-normalization.db'}"
+        f"sqlite+aiosqlite:///{tmp_path / 'model-settings-limit-preservation.db'}"
     )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(database, "engine", engine)
@@ -806,7 +806,15 @@ async def test_init_db_normalizes_lowered_openrouter_output_override(tmp_path, m
                     provider=PROVIDER_OPENROUTER,
                     model="deepseek/deepseek-v4-pro",
                     channel="chat",
-                    max_output_tokens=32768,
+                    max_output_tokens=64000,
+                )
+            )
+            session.add(
+                AIModelSettings(
+                    provider=PROVIDER_OPENROUTER,
+                    model="deepseek/deepseek-v4-pro",
+                    channel="fallback",
+                    max_output_tokens=500000,
                 )
             )
             await session.commit()
@@ -814,13 +822,21 @@ async def test_init_db_normalizes_lowered_openrouter_output_override(tmp_path, m
         await database.init_db()
 
         async with sessions() as session:
-            row = await session.scalar(
+            chat_row = await session.scalar(
                 select(AIModelSettings).where(
                     AIModelSettings.provider == PROVIDER_OPENROUTER,
                     AIModelSettings.model == "deepseek/deepseek-v4-pro",
                     AIModelSettings.channel == "chat",
                 )
             )
-            assert row.max_output_tokens == 16384
+            fb_row = await session.scalar(
+                select(AIModelSettings).where(
+                    AIModelSettings.provider == PROVIDER_OPENROUTER,
+                    AIModelSettings.model == "deepseek/deepseek-v4-pro",
+                    AIModelSettings.channel == "fallback",
+                )
+            )
+            assert chat_row.max_output_tokens == 64000
+            assert fb_row.max_output_tokens == 500000
     finally:
         await engine.dispose()

@@ -118,6 +118,8 @@ def _classify_max_callback(payload):
         "admin_ai_toggle_",
         "admin_ai_set_context_",
         "admin_ai_set_audio_limit",
+        "admin_ai_set_primary_timeout",
+        "admin_ai_set_fallback_timeout",
         "admin_ai_cycle_memory_scope",
         "admin_ai_image_generation_models",
         "admin_ai_image_edit_models",

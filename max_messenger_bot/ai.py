@@ -127,10 +127,17 @@ from ai_request_context import (
     normalize_request_messages,
 )
 from ai_model_settings import (
+    resolve_fallback_timeout,
     resolve_model_settings,
+    resolve_primary_timeout,
     wire_max_output_tokens,
     wire_reasoning_effort,
     wire_temperature,
+)
+from ai_retry_policy import (
+    MAX_FALLBACK_AUTO_RETRY_ATTEMPTS,
+    is_fallback_auto_retryable,
+    is_truncated_finish_reason,
 )
 from kie_chat import (
     build_kie_chat_request,
@@ -376,11 +383,12 @@ async def _call_openai(
     request_capture: dict | None = None,
     activity_tracker: ActivityTracker | None = None,
     max_completion_tokens: int | None = OPENAI_CHAT_MAX_TOKENS,
+    timeout: float = 60.0,
 ) -> str:
     target_model = model or "gpt-5.6-terra"
     ensure_model_available(PROVIDER_OPENAI, target_model)
     base_url = os.getenv("BASE_URL_OPENAI", "https://api.openai.com/v1")
-    client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+    client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
     payload: dict = {
         "model": target_model,
         "messages": build_openai_chat_messages(request_layout or _legacy_layout(messages)),
@@ -417,11 +425,12 @@ async def _call_deepseek(
     max_output_tokens: int | None = None,
     thinking_enabled: bool | None = None,
     reasoning_effort: str | None = None,
+    timeout: float = 60.0,
 ) -> str:
     normalized_model = normalize_deepseek_model(model)
     ensure_model_available(PROVIDER_DEEPSEEK, normalized_model)
     base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-    client = AsyncOpenAI(api_key=api_key, base_url=base_url, max_retries=0)
+    client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
     payload = {
         "model": normalized_model,
         "messages": build_openai_chat_messages(request_layout or _legacy_layout(messages)),
@@ -532,6 +541,7 @@ async def _call_claude(
     request_capture: dict | None = None,
     activity_tracker: ActivityTracker | None = None,
     max_output_tokens: int | None = None,
+    timeout: float = 60.0,
 ) -> str:
     target_model = model or "claude-sonnet-5"
     ensure_model_available(PROVIDER_CLAUDE, target_model)
@@ -542,7 +552,7 @@ async def _call_claude(
     ]
     if layout.current_user_content is not None:
         anthropic_messages.append({"role": "user", "content": layout.current_user_content})
-    client = anthropic.AsyncAnthropic(api_key=api_key, max_retries=0)
+    client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout, max_retries=0)
     payload: dict = {
         "model": target_model,
         "max_tokens": max_output_tokens or CLAUDE_CHAT_MAX_TOKENS,
@@ -564,6 +574,8 @@ async def _call_claude(
             log.warning("Failed to mark activity before outbound call: %s", act_err)
     response = await client.messages.create(**payload)
     capture_provider_response_metadata(request_capture, response, http_status=200)
+    if not getattr(response, "content", None):
+        return ""
     return response.content[0].text
 
 
@@ -589,6 +601,7 @@ async def _call_gemini(
     request_capture: dict | None = None,
     activity_tracker: ActivityTracker | None = None,
     max_output_tokens: int | None = None,
+    timeout: float = 60.0,
 ) -> str:
     import httpx
 
@@ -623,7 +636,7 @@ async def _call_gemini(
         except Exception as act_err:
             log.warning("Failed to mark activity before outbound call: %s", act_err)
     try:
-        async with httpx.AsyncClient(timeout=60.0, transport=transport) as client:
+        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
             response = await client.post(url, json=payload, headers={"Content-Type": "application/json"})
             data = _kie_payload_from_response(response)
         response_status = getattr(response, "status_code", 200)
@@ -1284,6 +1297,7 @@ async def _call_kie_text_chat(
     request_capture: dict | None = None,
     activity_tracker: ActivityTracker | None = None,
     max_output_tokens: int | None = None,
+    timeout: float = 120.0,
 ) -> str:
     """Call KIE text chat using the model's documented protocol."""
     ensure_model_available(PROVIDER_KIE, model, channel="chat")
@@ -1308,7 +1322,7 @@ async def _call_kie_text_chat(
                 await activity_tracker.mark_outbound_attempt_once()
             except Exception as act_err:
                 log.warning("Failed to mark activity before outbound call: %s", act_err)
-        async with httpx.AsyncClient(timeout=120.0, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             response = await client.post(
                 request.endpoint,
                 headers=request.headers,
@@ -1395,7 +1409,7 @@ async def _dispatch_provider(
         else _legacy_layout(messages, request_layout)
     )
 
-    timeout = float(getattr(ai_config, "fallback_timeout", 60) or 60.0)
+    timeout = resolve_primary_timeout(ai_config)
     configured_model = {
         "openai": getattr(ai_config, "openai_model", None),
         "claude": getattr(ai_config, "claude_model", None),
@@ -1445,6 +1459,7 @@ async def _dispatch_provider(
                 request_capture=request_capture,
                 activity_tracker=activity_tracker,
                 max_completion_tokens=output_tokens,
+                timeout=timeout,
             )
         elif provider in {"claude", "anthropic"}:
             claude_key = getattr(ai_config, "claude_api_key", None) or getattr(ai_config, "anthropic_api_key", None)
@@ -1460,6 +1475,7 @@ async def _dispatch_provider(
                 request_capture=request_capture,
                 activity_tracker=activity_tracker,
                 max_output_tokens=output_tokens,
+                timeout=timeout,
             )
         elif provider == "gemini":
             if not ai_config.gemini_api_key:
@@ -1474,6 +1490,7 @@ async def _dispatch_provider(
                 request_capture=request_capture,
                 activity_tracker=activity_tracker,
                 max_output_tokens=output_tokens,
+                timeout=timeout,
             )
         elif provider == "deepseek":
             if not ai_config.deepseek_api_key:
@@ -1488,6 +1505,7 @@ async def _dispatch_provider(
                 activity_tracker=activity_tracker,
                 max_output_tokens=output_tokens,
                 reasoning_effort=reasoning_effort,
+                timeout=timeout,
             )
         elif provider == "kie":
             if not ai_config.kie_api_key:
@@ -1504,6 +1522,7 @@ async def _dispatch_provider(
                 request_capture=request_capture,
                 activity_tracker=activity_tracker,
                 max_output_tokens=output_tokens,
+                timeout=timeout,
             )
         elif provider == "openrouter":
             if not getattr(ai_config, "openrouter_api_key", None):
@@ -2185,11 +2204,9 @@ async def get_ai_response(
                     raise service_err from primary_err
 
                 log.warning("Primary provider '%s' failed (%s), falling back to '%s'", ai_config.provider, primary_err, fb_provider)
-                fb_start = time.monotonic()
-                fb_started_at = datetime.utcnow()
-                fb_timeout = float(getattr(ai_config, "fallback_timeout", 60) or 60.0)
+                fb_timeout = resolve_fallback_timeout(ai_config)
 
-                async def _invoke_fb():
+                async def _invoke_fb(attempt_capture: dict, *, max_transport_attempts: int | None = None):
                     fb_settings_provider = {
                         "openai": PROVIDER_OPENAI,
                         "claude": PROVIDER_CLAUDE,
@@ -2205,7 +2222,7 @@ async def get_ai_response(
                             settings_session,
                             fb_settings_provider,
                             fb_model,
-                            "chat",
+                            "fallback",
                             config=ai_config,
                         )
                     fb_tokens = wire_max_output_tokens(fb_model_settings)
@@ -2215,155 +2232,418 @@ async def get_ai_response(
                         return await _call_openai(
                             fb_api_key, fb_model, [], fb_temperature,
                             request_layout=request_layout,
-                            request_capture=fallback_capture,
+                            request_capture=attempt_capture,
                             activity_tracker=activity_tracker,
                             max_completion_tokens=fb_tokens,
+                            timeout=fb_timeout,
                         )
                     elif fb_key in {"claude", "anthropic"}:
                         return await _call_claude(
                             fb_api_key, fb_model, [], stable_system_prompt, fb_temperature,
                             request_layout=request_layout,
-                            request_capture=fallback_capture,
+                            request_capture=attempt_capture,
                             activity_tracker=activity_tracker,
                             max_output_tokens=fb_tokens,
+                            timeout=fb_timeout,
                         )
                     elif fb_key == "gemini":
                         return await _call_gemini(
                             fb_api_key, fb_model, [], stable_system_prompt, fb_temperature,
                             request_layout=request_layout,
-                            request_capture=fallback_capture,
+                            request_capture=attempt_capture,
                             activity_tracker=activity_tracker,
                             max_output_tokens=fb_tokens,
+                            timeout=fb_timeout,
                         )
                     elif fb_key == "deepseek":
                         return await _call_deepseek(
                             fb_api_key, fb_model, [], fb_temperature,
                             request_layout=request_layout,
-                            request_capture=fallback_capture,
+                            request_capture=attempt_capture,
                             activity_tracker=activity_tracker,
                             max_output_tokens=fb_tokens,
                             reasoning_effort=fb_reasoning_effort,
+                            timeout=fb_timeout,
                         )
                     elif fb_key == "kie":
                         return await _call_kie_text_chat(
                             fb_api_key, _get_kie_base_url(ai_config), fb_model, [],
                             stable_system_prompt, fb_temperature,
                             request_layout=request_layout,
-                            request_capture=fallback_capture,
+                            request_capture=attempt_capture,
                             activity_tracker=activity_tracker,
                             max_output_tokens=fb_tokens,
+                            timeout=fb_timeout,
                         )
                     elif fb_key == "openrouter":
                         try:
+                            or_kwargs: dict = {
+                                "temperature": fb_temperature,
+                                "max_output_tokens": fb_tokens,
+                                "reasoning_effort": fb_reasoning_effort,
+                                "timeout": fb_timeout,
+                                "request_capture": attempt_capture,
+                                "activity_tracker": activity_tracker,
+                            }
+                            if max_transport_attempts is not None and max_transport_attempts != 2:
+                                or_kwargs["retries"] = max(0, max_transport_attempts - 1)
                             return await call_openrouter(
                                 fb_api_key,
                                 request_layout,
                                 fb_model,
-                                temperature=fb_temperature,
-                                max_output_tokens=fb_tokens,
-                                reasoning_effort=fb_reasoning_effort,
-                                timeout=fb_timeout,
-                                request_capture=fallback_capture,
-                                activity_tracker=activity_tracker,
+                                **or_kwargs,
                             )
                         except ProviderAdapterError as exc:
                             raise _wrap_provider_adapter_error(exc) from exc
                     elif fb_key == "perplexity":
                         try:
+                            ppx_kwargs: dict = {
+                                "temperature": fb_temperature,
+                                "max_output_tokens": fb_tokens,
+                                "timeout": fb_timeout,
+                                "request_capture": attempt_capture,
+                                "activity_tracker": activity_tracker,
+                            }
+                            if max_transport_attempts is not None and max_transport_attempts != 2:
+                                ppx_kwargs["max_attempts"] = max(1, max_transport_attempts)
                             return await call_perplexity(
                                 fb_api_key,
                                 request_layout,
                                 fb_model,
-                                temperature=fb_temperature,
-                                max_output_tokens=fb_tokens,
-                                timeout=fb_timeout,
-                                request_capture=fallback_capture,
-                                activity_tracker=activity_tracker,
+                                **ppx_kwargs,
                             )
                         except ProviderAdapterError as exc:
                             raise _wrap_provider_adapter_error(exc) from exc
                     else:
                         raise AIServiceError(f"Неизвестный фолбэк провайдер: {fb_provider}")
 
-                try:
+                all_fb_log_ids: list[int] = []
+                fb_terminal_attempts: list = []
+                fb_attempts_used = 0
+                fb_outer_attempt = 0
+                last_fb_err: Exception | None = None
+                last_fb_err_meta: dict | None = None
+                last_fb_log_id: int | None = None
+                fb_prov = str(fb_provider)
+                fb_mod = str(fb_model)
+                fb_started_at = datetime.utcnow()
+
+                while fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS:
+                    fb_outer_attempt += 1
+                    remaining_fb_attempts = MAX_FALLBACK_AUTO_RETRY_ATTEMPTS - fb_attempts_used
+                    fallback_capture = {}
+                    fb_start = time.monotonic()
+                    fb_started_at = datetime.utcnow()
                     try:
-                        result = await asyncio.wait_for(_invoke_fb(), timeout=fb_timeout)
-                    except asyncio.CancelledError:
-                        raise
-                    except (asyncio.TimeoutError, TimeoutError) as timeout_exc:
-                        err = AIServiceError(f"Fallback AI provider {fb_provider} timed out after {fb_timeout}s")
-                        err.classification = "timeout"
-                        raise err from timeout_exc
+                        try:
+                            candidate_result = await asyncio.wait_for(
+                                _invoke_fb(fallback_capture, max_transport_attempts=remaining_fb_attempts),
+                                timeout=fb_timeout,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except (asyncio.TimeoutError, TimeoutError) as timeout_exc:
+                            err = AIServiceError(f"Fallback AI provider {fb_provider} timed out after {fb_timeout}s")
+                            err.classification = "timeout"
+                            raise err from timeout_exc
 
-                    result = _validate_text_response(result, provider=fb_key)
-                    fb_end = time.monotonic()
-                    fb_latency = int((fb_end - fb_start) * 1000)
-                    actual_provider, actual_model = _extract_effective_provider_and_model(
-                        fallback_capture,
-                        default_provider=str(fb_provider),
-                        default_model=str(fb_model),
-                    )
-                    extraction = extract_service_data_details(result)
-                    visible_text = extraction.visible_text
-                    service_blocks = extraction.blocks
-                    invalid_data_blocks = extraction.invalid_count
-                    if invalid_data_blocks:
-                        log.warning("AI returned %s invalid DATA block(s) for user %s", invalid_data_blocks, user_id)
+                        candidate_result = _validate_text_response(candidate_result, provider=fb_key)
+                        fb_end = time.monotonic()
+                        fb_latency = int((fb_end - fb_start) * 1000)
+                        fb_prov, fb_mod = _extract_effective_provider_and_model(
+                            fallback_capture,
+                            default_provider=str(fb_provider),
+                            default_model=str(fb_model),
+                        )
+                        prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
+                            session,
+                            request_capture=fallback_capture,
+                            attempt_no_start=next_attempt_no,
+                            attempt_role="fallback",
+                            user_id=user_id,
+                            platform="max",
+                            dialogue_id=active_dialogue_id,
+                            topic_id=active_topic_id,
+                            topic_name=active_topic.name if active_topic else None,
+                            request_type=request_type or "chat",
+                            provider=fb_prov,
+                            model=fb_mod,
+                            prompt_summary=user_prompt if user_prompt else None,
+                            request_group_id=request_group_id,
+                            extra_diagnostics=retry_extra_diag,
+                        )
+                        all_fb_log_ids.extend(i for i in prior_fb_ids if i is not None)
+                        fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
+                        fb_attempts_used += fb_retry_count + 1
+                        fb_latency = resolve_final_attempt_latency_ms(
+                            fallback_capture,
+                            fb_latency,
+                            finished_at_monotonic=fb_end,
+                        )
+                        fb_meta = extract_attempt_response_metadata(fallback_capture)
+                        if is_truncated_finish_reason(fb_meta["finish_reason"]):
+                            will_retry_fb = fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS
+                            trunc_err = AIResponseError(
+                                f"Fallback AI provider {fb_prov} returned truncated response "
+                                f"(finish_reason={fb_meta['finish_reason']})"
+                            )
+                            trunc_err.classification = "output_budget_exhausted"
+                            trunc_err.finish_reason = fb_meta["finish_reason"]
+                            trunc_err.http_status = fb_meta["http_status"]
+                            if fb_meta["usage"] is not None:
+                                trunc_err.usage = fb_meta["usage"]
+                            trunc_diag: dict = {
+                                "classification": "output_budget_exhausted",
+                                "finish_reason": fb_meta["finish_reason"],
+                                "output_budget_exhausted": True,
+                                "truncated_response": True,
+                                "fallback_attempt": fb_outer_attempt,
+                                "will_retry": will_retry_fb,
+                            }
+                            if will_retry_fb:
+                                trunc_diag["retry_reason"] = "output_budget_exhausted"
+                            if fb_retry_count:
+                                trunc_diag["http_attempt"] = fb_retry_count + 1
+                            if exclude_message_id is not None:
+                                trunc_diag["user_message_id"] = exclude_message_id
+                            fb_log_id = await record_ai_attempt_log(
+                                session,
+                                user_id=user_id,
+                                platform="max",
+                                dialogue_id=active_dialogue_id,
+                                topic_id=active_topic_id,
+                                topic_name=active_topic.name if active_topic else None,
+                                request_type=request_type or "chat",
+                                provider=fb_prov,
+                                model=fb_mod,
+                                prompt_summary=user_prompt if user_prompt else None,
+                                request_capture=fallback_capture,
+                                raw_response=candidate_result,
+                                latency_ms=fb_latency,
+                                status="error",
+                                request_group_id=request_group_id,
+                                attempt_no=next_attempt_no,
+                                attempt_role="fallback",
+                                error_type=type(trunc_err).__name__,
+                                error_message=str(trunc_err),
+                                error_classification="output_budget_exhausted",
+                                http_status=fb_meta["http_status"],
+                                finish_reason=fb_meta["finish_reason"],
+                                usage=fb_meta["usage"],
+                                diagnostics=trunc_diag,
+                            )
+                            next_attempt_no += 1
+                            if fb_log_id is not None:
+                                all_fb_log_ids.append(fb_log_id)
+                            last_fb_log_id = fb_log_id
+                            last_fb_err = trunc_err
+                            last_fb_err_meta = extract_error_metadata(trunc_err, provider=fb_prov)
+                            last_fb_err_meta["error_classification"] = "output_budget_exhausted"
+                            fb_terminal_attempts.append(
+                                _build_ai_attempt(
+                                    fb_prov,
+                                    fb_mod,
+                                    trunc_err,
+                                    include_context=False,
+                                    attempt_role="fallback",
+                                )
+                            )
+                            if will_retry_fb:
+                                log.warning(
+                                    "Fallback provider '%s' truncated response (finish_reason=%s) on attempt %s; retrying once",
+                                    fb_prov,
+                                    fb_meta["finish_reason"],
+                                    fb_outer_attempt,
+                                )
+                                continue
+                            break
 
-                    prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
-                        session,
-                        request_capture=fallback_capture,
-                        attempt_no_start=next_attempt_no,
-                        attempt_role="fallback",
-                        user_id=user_id,
-                        platform="max",
-                        dialogue_id=active_dialogue_id,
-                        topic_id=active_topic_id,
-                        topic_name=active_topic.name if active_topic else None,
-                        request_type=request_type or "chat",
-                        provider=actual_provider,
-                        model=actual_model,
-                        prompt_summary=user_prompt if user_prompt else None,
-                        request_group_id=request_group_id,
-                        extra_diagnostics=retry_extra_diag,
-                    )
-                    fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
-                    fb_latency = resolve_final_attempt_latency_ms(
-                        fallback_capture,
-                        fb_latency,
-                        finished_at_monotonic=fb_end,
-                    )
-                    fb_meta = extract_attempt_response_metadata(fallback_capture)
-                    fb_diag_ok = merge_http_attempt_diagnostics(
-                        service_data_diagnostics(extraction),
-                        http_attempt=(fb_retry_count + 1) if fb_retry_count else None,
-                    )
-                    fb_log_id = await record_ai_attempt_log(
-                        session,
-                        user_id=user_id,
-                        platform="max",
-                        dialogue_id=active_dialogue_id,
-                        topic_id=active_topic_id,
-                        topic_name=active_topic.name if active_topic else None,
-                        request_type=request_type or "chat",
-                        provider=actual_provider,
-                        model=actual_model,
-                        prompt_summary=user_prompt if user_prompt else None,
-                        request_capture=fallback_capture,
-                        raw_response=result,
-                        clean_text=visible_text,
-                        latency_ms=fb_latency,
-                        status="success",
-                        request_group_id=request_group_id,
-                        attempt_no=next_attempt_no,
-                        attempt_role="fallback",
-                        http_status=fb_meta["http_status"],
-                        finish_reason=fb_meta["finish_reason"],
-                        usage=fb_meta["usage"],
-                        diagnostics=fb_diag_ok,
-                    )
-                    next_attempt_no += 1
-                    fallback_succeeded = True
+                        result = candidate_result
+                        actual_provider, actual_model = fb_prov, fb_mod
+                        extraction = extract_service_data_details(result)
+                        visible_text = extraction.visible_text
+                        service_blocks = extraction.blocks
+                        invalid_data_blocks = extraction.invalid_count
+                        if invalid_data_blocks:
+                            log.warning("AI returned %s invalid DATA block(s) for user %s", invalid_data_blocks, user_id)
+
+                        fb_diag_ok = merge_http_attempt_diagnostics(
+                            service_data_diagnostics(extraction),
+                            http_attempt=(fb_retry_count + 1) if fb_retry_count else None,
+                        )
+                        if fb_outer_attempt > 1:
+                            if isinstance(fb_diag_ok, dict):
+                                fb_diag_ok = dict(fb_diag_ok)
+                            elif fb_diag_ok is None:
+                                fb_diag_ok = {}
+                            else:
+                                fb_diag_ok = {"details": fb_diag_ok}
+                            fb_diag_ok["fallback_attempt"] = fb_outer_attempt
+                        fb_log_id = await record_ai_attempt_log(
+                            session,
+                            user_id=user_id,
+                            platform="max",
+                            dialogue_id=active_dialogue_id,
+                            topic_id=active_topic_id,
+                            topic_name=active_topic.name if active_topic else None,
+                            request_type=request_type or "chat",
+                            provider=actual_provider,
+                            model=actual_model,
+                            prompt_summary=user_prompt if user_prompt else None,
+                            request_capture=fallback_capture,
+                            raw_response=result,
+                            clean_text=visible_text,
+                            latency_ms=fb_latency,
+                            status="success",
+                            request_group_id=request_group_id,
+                            attempt_no=next_attempt_no,
+                            attempt_role="fallback",
+                            http_status=fb_meta["http_status"],
+                            finish_reason=fb_meta["finish_reason"],
+                            usage=fb_meta["usage"],
+                            diagnostics=fb_diag_ok,
+                        )
+                        next_attempt_no += 1
+                        if fb_log_id is not None:
+                            all_fb_log_ids.append(fb_log_id)
+                        fallback_succeeded = True
+                        break
+                    except Exception as fb_err:
+                        fb_end = time.monotonic()
+                        fb_latency = int((fb_end - fb_start) * 1000)
+                        fb_prov, fb_mod = _extract_effective_provider_and_model(
+                            fallback_capture,
+                            default_provider=str(fb_provider),
+                            default_model=str(fb_model),
+                        )
+                        fb_err_meta = extract_error_metadata(fb_err, provider=fb_prov)
+                        raw_fb_diag = fb_err_meta.get("diagnostics")
+                        if isinstance(raw_fb_diag, dict):
+                            fb_diag = dict(raw_fb_diag)
+                        elif hasattr(raw_fb_diag, "__dict__"):
+                            fb_diag = {k: v for k, v in raw_fb_diag.__dict__.items() if not k.startswith("_")}
+                        else:
+                            fb_diag = {}
+                        if exclude_message_id is not None:
+                            fb_diag["user_message_id"] = exclude_message_id
+                        fb_waiting_for_retry = is_waiting_for_retry_backoff(fallback_capture)
+                        fb_abort_diag = (
+                            build_retry_backoff_abort_diagnostics(
+                                fallback_capture,
+                                total_latency_ms=fb_latency,
+                                finished_at_monotonic=fb_end,
+                                error_meta=fb_err_meta,
+                            )
+                            if fb_waiting_for_retry
+                            else None
+                        )
+                        prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
+                            session,
+                            request_capture=fallback_capture,
+                            attempt_no_start=next_attempt_no,
+                            attempt_role="fallback",
+                            user_id=user_id,
+                            platform="max",
+                            dialogue_id=active_dialogue_id,
+                            topic_id=active_topic_id,
+                            topic_name=active_topic.name if active_topic else None,
+                            request_type=request_type or "chat",
+                            provider=fb_prov,
+                            model=fb_mod,
+                            prompt_summary=user_prompt if user_prompt else None,
+                            request_group_id=request_group_id,
+                            extra_diagnostics=retry_extra_diag,
+                            last_attempt_diagnostics=fb_abort_diag,
+                        )
+                        all_fb_log_ids.extend(i for i in prior_fb_ids if i is not None)
+                        fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
+                        if fb_waiting_for_retry:
+                            fb_attempts_used += max(1, fb_retry_count)
+                            fb_log_id = prior_fb_ids[-1] if prior_fb_ids else None
+                            will_retry_fb = (
+                                fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS
+                                and is_fallback_auto_retryable(fb_err, provider=fb_prov)
+                            )
+                        else:
+                            fb_attempts_used += fb_retry_count + 1
+                            fb_latency = resolve_final_attempt_latency_ms(
+                                fallback_capture,
+                                fb_latency,
+                                finished_at_monotonic=fb_end,
+                            )
+                            fb_meta = extract_attempt_response_metadata(
+                                fallback_capture,
+                                error=fb_err,
+                                error_meta=fb_err_meta,
+                            )
+                            will_retry_fb = (
+                                fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS
+                                and is_fallback_auto_retryable(
+                                    fb_err,
+                                    provider=fb_prov,
+                                    finish_reason=fb_meta["finish_reason"],
+                                )
+                            )
+                            if fb_retry_count:
+                                fb_diag["http_attempt"] = fb_retry_count + 1
+                            if will_retry_fb or fb_outer_attempt > 1:
+                                fb_diag["fallback_attempt"] = fb_outer_attempt
+                                if will_retry_fb:
+                                    fb_diag["will_retry"] = True
+                                    fb_diag["retry_reason"] = fb_err_meta["error_classification"]
+                            fb_log_id = await record_ai_attempt_log(
+                                session,
+                                user_id=user_id,
+                                platform="max",
+                                dialogue_id=active_dialogue_id,
+                                topic_id=active_topic_id,
+                                topic_name=active_topic.name if active_topic else None,
+                                request_type=request_type or "chat",
+                                provider=fb_prov,
+                                model=fb_mod,
+                                prompt_summary=user_prompt if user_prompt else None,
+                                request_capture=fallback_capture,
+                                raw_response="",
+                                latency_ms=fb_latency,
+                                status="error",
+                                request_group_id=request_group_id,
+                                attempt_no=next_attempt_no,
+                                attempt_role="fallback",
+                                error_type=fb_err_meta["error_type"],
+                                error_message=fb_err_meta["error_message"],
+                                error_classification=fb_err_meta["error_classification"],
+                                http_status=fb_meta["http_status"],
+                                finish_reason=fb_meta["finish_reason"],
+                                usage=fb_meta["usage"],
+                                diagnostics=fb_diag if fb_diag else None,
+                                provider_response_payload=fb_err_meta["provider_response_payload"],
+                            )
+                            next_attempt_no += 1
+                            if fb_log_id is not None:
+                                all_fb_log_ids.append(fb_log_id)
+                        last_fb_log_id = fb_log_id
+                        last_fb_err = fb_err
+                        last_fb_err_meta = fb_err_meta
+                        fb_terminal_attempts.append(
+                            _build_ai_attempt(
+                                fb_prov,
+                                fb_mod,
+                                fb_err,
+                                include_context=False,
+                                attempt_role="fallback",
+                            )
+                        )
+                        if will_retry_fb:
+                            log.warning(
+                                "Fallback provider '%s' failed (%s) on attempt %s; retrying once",
+                                fb_prov,
+                                fb_err_meta["error_classification"],
+                                fb_outer_attempt,
+                            )
+                            continue
+                        break
+
+                if fallback_succeeded:
                     log.info("Fallback response generated user_id=%s provider=%s", user_id, actual_provider)
                     rec_incident = None
                     try:
@@ -2406,104 +2686,15 @@ async def get_ai_response(
                             incident_id=rec_incident.id if rec_incident else None,
                             credential_scope=prim_cred_scope,
                             attempt_started_at=primary_started_at,
-                            ai_log_ids=[i for i in (*primary_log_ids, *prior_fb_ids, fb_log_id) if i is not None] or None,
+                            ai_log_ids=[i for i in (*primary_log_ids, *all_fb_log_ids) if i is not None] or None,
                             session_maker=async_session_maker,
                         )
                     except Exception as alert_err:
                         log.error("[AI Incident Manager] Failed to send MAX AI fallback alert: %s", alert_err, exc_info=True)
-                except Exception as fb_err:
-                    fb_end = time.monotonic()
-                    fb_latency = int((fb_end - fb_start) * 1000)
-                    fb_prov, fb_mod = _extract_effective_provider_and_model(
-                        fallback_capture,
-                        default_provider=str(fb_provider),
-                        default_model=str(fb_model),
-                    )
-                    fb_err_meta = extract_error_metadata(fb_err, provider=fb_prov)
-                    raw_fb_diag = fb_err_meta.get("diagnostics")
-                    if isinstance(raw_fb_diag, dict):
-                        fb_diag = dict(raw_fb_diag)
-                    elif hasattr(raw_fb_diag, "__dict__"):
-                        fb_diag = {k: v for k, v in raw_fb_diag.__dict__.items() if not k.startswith("_")}
-                    else:
-                        fb_diag = {}
-                    if exclude_message_id is not None:
-                        fb_diag["user_message_id"] = exclude_message_id
-                    fb_waiting_for_retry = is_waiting_for_retry_backoff(fallback_capture)
-                    fb_abort_diag = (
-                        build_retry_backoff_abort_diagnostics(
-                            fallback_capture,
-                            total_latency_ms=fb_latency,
-                            finished_at_monotonic=fb_end,
-                            error_meta=fb_err_meta,
-                        )
-                        if fb_waiting_for_retry
-                        else None
-                    )
-                    prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
-                        session,
-                        request_capture=fallback_capture,
-                        attempt_no_start=next_attempt_no,
-                        attempt_role="fallback",
-                        user_id=user_id,
-                        platform="max",
-                        dialogue_id=active_dialogue_id,
-                        topic_id=active_topic_id,
-                        topic_name=active_topic.name if active_topic else None,
-                        request_type=request_type or "chat",
-                        provider=fb_prov,
-                        model=fb_mod,
-                        prompt_summary=user_prompt if user_prompt else None,
-                        request_group_id=request_group_id,
-                        extra_diagnostics=retry_extra_diag,
-                        last_attempt_diagnostics=fb_abort_diag,
-                    )
-                    if fb_waiting_for_retry:
-                        fb_log_id = prior_fb_ids[-1] if prior_fb_ids else None
-                        fb_log_ids = list(prior_fb_ids)
-                    else:
-                        fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
-                        fb_latency = resolve_final_attempt_latency_ms(
-                            fallback_capture,
-                            fb_latency,
-                            finished_at_monotonic=fb_end,
-                        )
-                        fb_meta = extract_attempt_response_metadata(
-                            fallback_capture,
-                            error=fb_err,
-                            error_meta=fb_err_meta,
-                        )
-                        if fb_retry_count:
-                            fb_diag["http_attempt"] = fb_retry_count + 1
-                        fb_log_id = await record_ai_attempt_log(
-                            session,
-                            user_id=user_id,
-                            platform="max",
-                            dialogue_id=active_dialogue_id,
-                            topic_id=active_topic_id,
-                            topic_name=active_topic.name if active_topic else None,
-                            request_type=request_type or "chat",
-                            provider=fb_prov,
-                            model=fb_mod,
-                            prompt_summary=user_prompt if user_prompt else None,
-                            request_capture=fallback_capture,
-                            raw_response="",
-                            latency_ms=fb_latency,
-                            status="error",
-                            request_group_id=request_group_id,
-                            attempt_no=next_attempt_no,
-                            attempt_role="fallback",
-                            error_type=fb_err_meta["error_type"],
-                            error_message=fb_err_meta["error_message"],
-                            error_classification=fb_err_meta["error_classification"],
-                            http_status=fb_meta["http_status"],
-                            finish_reason=fb_meta["finish_reason"],
-                            usage=fb_meta["usage"],
-                            diagnostics=fb_diag if fb_diag else None,
-                            provider_response_payload=fb_err_meta["provider_response_payload"],
-                        )
-                        next_attempt_no += 1
-                        fb_log_ids = [i for i in (*prior_fb_ids, fb_log_id) if i is not None]
+                else:
+                    fb_err = last_fb_err or AIServiceError(f"Fallback AI provider {fb_provider} failed")
+                    fb_err_meta = last_fb_err_meta or extract_error_metadata(fb_err, provider=fb_prov)
+                    fb_log_id = last_fb_log_id
                     inc_primary = None
                     inc_fb = None
                     try:
@@ -2537,16 +2728,10 @@ async def get_ai_response(
                     except Exception as rec_err:
                         log.warning("Failed to record MAX AI fallback failure: %s", rec_err)
                     log.error("Fallback provider '%s' also failed: %s", fb_provider, fb_err)
-                    ai_log_ids = [i for i in (*primary_log_ids, *fb_log_ids) if i is not None]
+                    ai_log_ids = [i for i in (*primary_log_ids, *all_fb_log_ids) if i is not None]
                     terminal_attempts = (
                         _build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),
-                        _build_ai_attempt(
-                            fb_prov,
-                            fb_mod,
-                            fb_err,
-                            include_context=False,
-                            attempt_role="fallback",
-                        ),
+                        *fb_terminal_attempts,
                     )
                     await send_terminal_ai_failure_alert(
                         bot=None,

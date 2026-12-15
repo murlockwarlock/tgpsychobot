@@ -28,7 +28,7 @@
 - `FALSE` становится `Выкл`;
 - legacy поля не удаляются и не перезаписываются.
 
-При инициализации и при разрешении scoped-настройки числовой persisted override нормализуется к текущему лимиту модели. Например, старый `32768` для OpenRouter DeepSeek V4 Pro становится `16384`; это сохраняется application initialization path и не требует ручного сброса в Admin. Runtime дополнительно применяет тот же fail-safe clamp перед wire serialization.
+При инициализации (`init_db`), чтении (`resolve_model_settings`) и получении записи (`get_or_create_model_settings`) сохранённые положительные значения `max_output_tokens` не уменьшаются и не перезаписываются автоматически по статическому снимку каталога. Для OpenRouter перед wire serialization сохранённое значение `max_tokens` также передаётся без скрытого обрезания (если оно превышает статический лимит каталога, пишется предупреждение в лог), чтобы штатная маршрутизация OpenRouter сама выбирала совместимые endpoints. Для остальных провайдеров при превышении жёсткого лимита модели (например, при переключении DeepSeek thinking в `Выкл`) на уровне wire применяется защитный clamp с предупреждением в лог без изменения записи в БД. Ввод в Admin валидируется против актуального лимита выбранной модели.
 
 `Auto` не вычисляет внутренний лимит для отправки. Для провайдеров с обязательным output budget runtime использует их безопасный обязательный limit; для остальных поле не отправляется. Fallback-разговор разрешает настройки по фактической паре fallback provider/model.
 
@@ -47,14 +47,14 @@ OpenRouter capability хранится в `OpenRouterModelSpec.reasoning`. В н
 | `deepseek/deepseek-v4-flash` | `Auto / Выкл / High / Max` | `High`, `Max → xhigh`, `Выкл → none` |
 | `deepseek/deepseek-v4-pro` | `Auto / Выкл / High / Max` | `High`, `Max → xhigh`, `Выкл → none` |
 | `deepseek/deepseek-v4.1-flash` | `Auto / Выкл / Low / High / Max` | documented effort values; `Max → max` |
+| `~deepseek/deepseek-flash-latest` | `Auto / Выкл / Low / High / Max` | rolling alias OpenRouter (актуальный DeepSeek Flash) |
+| `~deepseek/deepseek-pro-latest` | `Auto / Выкл / Low / High / Max` | rolling alias OpenRouter (актуальный DeepSeek Pro) |
 
 Для Qwen3.7 отсутствие ключа `supported_efforts` означает toggle-only contract. Это не эквивалентно JSON `supported_efforts: null`: verifier сохраняет presence и отмечает такой drift, не добавляя неподтверждённые effort-кнопки.
 
 `Auto` означает отсутствие `reasoning` override. Explicit mode отправляет документированный OpenRouter `reasoning` object и `exclude: true`, чтобы reasoning trace не возвращался в ответ. Для explicit override добавляется `provider.require_parameters=true`; это гарантирует маршрутизацию только на endpoints, поддерживающие фактический request contract. Auto не включает reasoning-specific routing restriction.
 
-`output_limit` curated-модели — portable safe floor для всех request contracts, которые приложение может отправить. Для `qwen/qwen3.8-27b` это `32768`: live `top_provider.max_completion_tokens` может быть `235929`, но endpoint matrix содержит активный совместимый endpoint с лимитом `32768`. Catalog verifier сравнивает отдельно top-provider limit, endpoint-safe floor и static application limit.
-
-`moonshotai/kimi-k2.6` также имеет `configured_output_limit=16384`: текущая live endpoint matrix содержит активный endpoint с минимумом `16384`, поэтому прежний `235929` не был routing-independent safe floor. Это не reasoning UI change, а обязательная защита общего endpoint-safe contract.
+`output_limit` curated-модели отражает максимальный подтверждённый `max_completion_tokens` среди активных совместимых endpoints OpenRouter (а не минимум по самому слабому endpoint). Согласно официальной документации OpenRouter Provider Selection, при передаче `max_tokens` в Chat Completions стандартная маршрутизация OpenRouter сама направляет запрос только на endpoints, поддерживающие ответ такой длины. Catalog verifier сравнивает отдельно `top_provider.max_completion_tokens`, максимальный маршрутизируемый лимит по активным совместимым endpoints (`endpoint_max_output_limit`, при этом для динамических alias `~*` разрешается `alias_target.slug`) и статический `output_limit` каталога; `endpoint_min_output_limit` сохраняется только как справочная диагностика.
 
 Reasoning tokens входят в output budget. Ответ `finish_reason=length` с пустым content классифицируется как `output_budget_exhausted`, сохраняет только finish reason и безопасный usage summary и не запускает платный retry. `reasoning`, `reasoning_details` и аналогичные скрытые поля не попадают в user-facing text, историю, diagnostics или fallback prompt.
 

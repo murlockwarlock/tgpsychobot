@@ -111,10 +111,17 @@ from provider_adapters import (
     normalize_provider_error_classification,
 )
 from ai_model_settings import (
+    resolve_fallback_timeout,
     resolve_model_settings,
+    resolve_primary_timeout,
     wire_max_output_tokens,
     wire_reasoning_effort,
     wire_temperature,
+)
+from ai_retry_policy import (
+    MAX_FALLBACK_AUTO_RETRY_ATTEMPTS,
+    is_fallback_auto_retryable,
+    is_truncated_finish_reason,
 )
 from vision_reliability import (
     VisionExecutionContext,
@@ -1602,6 +1609,8 @@ async def _call_claude_api(
             **payload,
         )
         capture_provider_response_metadata(request_capture, message, http_status=200)
+        if not getattr(message, "content", None):
+            return ""
         return message.content[0].text
     except (AIServiceError, InsufficientBalanceError):
         raise
@@ -2329,11 +2338,19 @@ async def get_ai_response(
 
         request_group_id = uuid.uuid4().hex[:12]
         primary_capture: dict = {}
-        fallback_capture: dict = {}
 
-        async def _dispatch_call(p_key, p_api_key, p_model, capture_dict: dict):
+        async def _dispatch_call(
+            p_key,
+            p_api_key,
+            p_model,
+            capture_dict: dict,
+            *,
+            settings_channel: str = "chat",
+            timeout_override: float | None = None,
+            max_transport_attempts: int | None = None,
+        ):
             use_proxy = getattr(ai_config, 'use_proxy', True)
-            timeout = float(getattr(ai_config, "fallback_timeout", 60))
+            timeout = float(timeout_override) if timeout_override is not None else resolve_primary_timeout(ai_config)
             normalized_provider = {
                 "openai": PROVIDER_OPENAI,
                 "anthropic": PROVIDER_CLAUDE,
@@ -2350,7 +2367,7 @@ async def get_ai_response(
                 session,
                 settings_provider,
                 p_model,
-                "chat",
+                settings_channel,
                 config=ai_config,
             )
             output_tokens = wire_max_output_tokens(model_settings)
@@ -2408,30 +2425,40 @@ async def get_ai_response(
                     return await _call_deepseek_api(p_api_key, p_model, list(request_layout.history), "", formatted_body, request_temperature, use_proxy=use_proxy, timeout=timeout, request_capture=capture_dict, request_layout=request_layout, activity_tracker=activity_tracker, max_output_tokens=output_tokens, reasoning_effort=reasoning_effort)
                 elif p_key == 'openrouter':
                     try:
+                        or_kwargs: dict[str, Any] = {
+                            "temperature": request_temperature,
+                            "max_output_tokens": output_tokens,
+                            "reasoning_effort": reasoning_effort,
+                            "timeout": timeout,
+                            "request_capture": capture_dict,
+                            "activity_tracker": activity_tracker,
+                        }
+                        if max_transport_attempts is not None and max_transport_attempts != 2:
+                            or_kwargs["retries"] = max(0, max_transport_attempts - 1)
                         return await call_openrouter(
                             p_api_key,
                             request_layout,
                             p_model,
-                            temperature=request_temperature,
-                            max_output_tokens=output_tokens,
-                            reasoning_effort=reasoning_effort,
-                            timeout=timeout,
-                            request_capture=capture_dict,
-                            activity_tracker=activity_tracker,
+                            **or_kwargs,
                         )
                     except ProviderAdapterError as exc:
                         raise _wrap_provider_adapter_error(exc) from exc
                 elif p_key == 'perplexity':
                     try:
+                        ppx_kwargs: dict[str, Any] = {
+                            "temperature": request_temperature,
+                            "max_output_tokens": output_tokens,
+                            "timeout": timeout,
+                            "request_capture": capture_dict,
+                            "activity_tracker": activity_tracker,
+                        }
+                        if max_transport_attempts is not None and max_transport_attempts != 2:
+                            ppx_kwargs["max_attempts"] = max(1, max_transport_attempts)
                         return await call_perplexity(
                             p_api_key,
                             request_layout,
                             p_model,
-                            temperature=request_temperature,
-                            max_output_tokens=output_tokens,
-                            timeout=timeout,
-                            request_capture=capture_dict,
-                            activity_tracker=activity_tracker,
+                            **ppx_kwargs,
                         )
                     except ProviderAdapterError as exc:
                         raise _wrap_provider_adapter_error(exc) from exc
@@ -2475,7 +2502,14 @@ async def get_ai_response(
         try:
             if primary_config_error is not None:
                 raise primary_config_error
-            response_text = await _dispatch_call(provider_key, api_key, model, primary_capture)
+            response_text = await _dispatch_call(
+                provider_key,
+                api_key,
+                model,
+                primary_capture,
+                settings_channel="chat",
+                timeout_override=resolve_primary_timeout(ai_config),
+            )
             primary_end = time.monotonic()
             primary_latency = int((primary_end - primary_start) * 1000)
             primary_prov, primary_mod = extract_effective_provider_and_model(
@@ -2953,87 +2987,337 @@ async def get_ai_response(
                 f"Primary provider '{primary_prov}' failed ({primary_err}), "
                 f"falling back to '{fb_provider}' / '{fb_model}'"
             )
-            fallback_start = time.monotonic()
+            fb_timeout = resolve_fallback_timeout(ai_config)
+            all_fb_log_ids: list[int] = []
+            fb_terminal_attempts: list[Any] = []
+            fb_attempts_used = 0
+            fb_outer_attempt = 0
+            fallback_succeeded = False
+            last_fb_err: Exception | None = None
+            last_fb_err_meta: dict[str, Any] | None = None
+            last_fb_log_id: int | None = None
+            fb_prov = fb_provider
+            fb_mod = fb_model
             fallback_started_at = datetime.utcnow()
-            try:
-                response_text = await _dispatch_call(fb_key, fb_api_key, fb_model, fallback_capture)
-                fallback_end = time.monotonic()
-                fallback_latency = int((fallback_end - fallback_start) * 1000)
-                fb_prov, fb_mod = extract_effective_provider_and_model(
-                    fallback_capture,
-                    default_provider=fb_provider,
-                    default_model=fb_model,
-                )
-                extraction = extract_service_data_details(response_text)
-                visible_text = extraction.visible_text
-                service_blocks = extraction.blocks
-                invalid_data_blocks = extraction.invalid_count
-                if response_capture is not None:
-                    response_capture.clear()
-                    response_capture.update({
-                        "raw_response": response_text,
-                        "visible_text": visible_text,
-                    })
-                if invalid_data_blocks:
-                    logging.warning("AI returned %s invalid DATA block(s) for user %s", invalid_data_blocks, user_id)
 
-                prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
-                    session,
-                    request_capture=fallback_capture,
-                    attempt_no_start=next_attempt_no,
-                    attempt_role="fallback",
-                    user_id=user_id,
-                    platform="telegram",
-                    dialogue_id=active_dialogue_id,
-                    topic_id=active_topic_id,
-                    topic_name=active_topic.name if active_topic else None,
-                    request_type=request_type or "chat",
-                    provider=fb_prov,
-                    model=fb_mod,
-                    prompt_summary=user_prompt if user_prompt else None,
-                    request_group_id=request_group_id,
-                )
-                fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
-                fallback_latency = resolve_final_attempt_latency_ms(
-                    fallback_capture,
-                    fallback_latency,
-                    finished_at_monotonic=fallback_end,
-                )
-                fb_meta = extract_attempt_response_metadata(fallback_capture)
-                fb_diag = merge_http_attempt_diagnostics(
-                    service_data_diagnostics(extraction),
-                    http_attempt=(fb_retry_count + 1) if fb_retry_count else None,
-                )
-                fb_log_id = await record_ai_attempt_log(
-                    session,
-                    user_id=user_id,
-                    platform="telegram",
-                    dialogue_id=active_dialogue_id,
-                    topic_id=active_topic_id,
-                    topic_name=active_topic.name if active_topic else None,
-                    request_type=request_type or "chat",
-                    provider=fb_prov,
-                    model=fb_mod,
-                    prompt_summary=user_prompt if user_prompt else None,
-                    request_capture=fallback_capture,
-                    raw_response=response_text,
-                    clean_text=visible_text,
-                    latency_ms=fallback_latency,
-                    status="success",
-                    request_group_id=request_group_id,
-                    attempt_no=next_attempt_no,
-                    attempt_role="fallback",
-                    http_status=fb_meta["http_status"],
-                    finish_reason=fb_meta["finish_reason"],
-                    usage=fb_meta["usage"],
-                    diagnostics=fb_diag,
-                )
-                next_attempt_no += 1
-                successful_log_id = fb_log_id
-                actual_provider = fb_prov
-                actual_model = fb_mod
-                latency_ms = fallback_latency
+            while fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS:
+                fb_outer_attempt += 1
+                remaining_fb_attempts = MAX_FALLBACK_AUTO_RETRY_ATTEMPTS - fb_attempts_used
+                fallback_capture: dict = {}
+                fallback_start = time.monotonic()
+                fallback_started_at = datetime.utcnow()
+                try:
+                    candidate_text = await _dispatch_call(
+                        fb_key,
+                        fb_api_key,
+                        fb_model,
+                        fallback_capture,
+                        settings_channel="fallback",
+                        timeout_override=fb_timeout,
+                        max_transport_attempts=remaining_fb_attempts,
+                    )
+                    fallback_end = time.monotonic()
+                    fallback_latency = int((fallback_end - fallback_start) * 1000)
+                    fb_prov, fb_mod = extract_effective_provider_and_model(
+                        fallback_capture,
+                        default_provider=fb_provider,
+                        default_model=fb_model,
+                    )
+                    prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
+                        session,
+                        request_capture=fallback_capture,
+                        attempt_no_start=next_attempt_no,
+                        attempt_role="fallback",
+                        user_id=user_id,
+                        platform="telegram",
+                        dialogue_id=active_dialogue_id,
+                        topic_id=active_topic_id,
+                        topic_name=active_topic.name if active_topic else None,
+                        request_type=request_type or "chat",
+                        provider=fb_prov,
+                        model=fb_mod,
+                        prompt_summary=user_prompt if user_prompt else None,
+                        request_group_id=request_group_id,
+                    )
+                    all_fb_log_ids.extend(i for i in prior_fb_ids if i is not None)
+                    fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
+                    fb_attempts_used += fb_retry_count + 1
+                    fallback_latency = resolve_final_attempt_latency_ms(
+                        fallback_capture,
+                        fallback_latency,
+                        finished_at_monotonic=fallback_end,
+                    )
+                    fb_meta = extract_attempt_response_metadata(fallback_capture)
+                    if is_truncated_finish_reason(fb_meta["finish_reason"]):
+                        will_retry_fb = fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS
+                        trunc_err = AIResponseError(
+                            f"Fallback provider {fb_prov} returned truncated response "
+                            f"(finish_reason={fb_meta['finish_reason']})"
+                        )
+                        trunc_err.classification = "output_budget_exhausted"
+                        trunc_err.finish_reason = fb_meta["finish_reason"]
+                        trunc_err.http_status = fb_meta["http_status"]
+                        if fb_meta["usage"] is not None:
+                            trunc_err.usage = fb_meta["usage"]
+                        trunc_diag: dict[str, Any] = {
+                            "classification": "output_budget_exhausted",
+                            "finish_reason": fb_meta["finish_reason"],
+                            "output_budget_exhausted": True,
+                            "truncated_response": True,
+                            "fallback_attempt": fb_outer_attempt,
+                            "will_retry": will_retry_fb,
+                        }
+                        if will_retry_fb:
+                            trunc_diag["retry_reason"] = "output_budget_exhausted"
+                        if fb_retry_count:
+                            trunc_diag["http_attempt"] = fb_retry_count + 1
+                        fb_log_id = await record_ai_attempt_log(
+                            session,
+                            user_id=user_id,
+                            platform="telegram",
+                            dialogue_id=active_dialogue_id,
+                            topic_id=active_topic_id,
+                            topic_name=active_topic.name if active_topic else None,
+                            request_type=request_type or "chat",
+                            provider=fb_prov,
+                            model=fb_mod,
+                            prompt_summary=user_prompt if user_prompt else None,
+                            request_capture=fallback_capture,
+                            raw_response=candidate_text,
+                            latency_ms=fallback_latency,
+                            status="error",
+                            request_group_id=request_group_id,
+                            attempt_no=next_attempt_no,
+                            attempt_role="fallback",
+                            error_type=type(trunc_err).__name__,
+                            error_message=str(trunc_err),
+                            error_classification="output_budget_exhausted",
+                            http_status=fb_meta["http_status"],
+                            finish_reason=fb_meta["finish_reason"],
+                            usage=fb_meta["usage"],
+                            diagnostics=trunc_diag,
+                        )
+                        next_attempt_no += 1
+                        if fb_log_id is not None:
+                            all_fb_log_ids.append(fb_log_id)
+                        last_fb_log_id = fb_log_id
+                        last_fb_err = trunc_err
+                        last_fb_err_meta = extract_error_metadata(trunc_err, provider=fb_prov)
+                        last_fb_err_meta["error_classification"] = "output_budget_exhausted"
+                        fb_terminal_attempts.append(
+                            _build_ai_attempt(
+                                fb_prov,
+                                fb_mod,
+                                trunc_err,
+                                include_context=False,
+                                attempt_role="fallback",
+                            )
+                        )
+                        if will_retry_fb:
+                            logging.warning(
+                                "Fallback provider '%s' truncated response (finish_reason=%s) on attempt %s; retrying once",
+                                fb_prov,
+                                fb_meta["finish_reason"],
+                                fb_outer_attempt,
+                            )
+                            continue
+                        break
 
+                    response_text = candidate_text
+                    extraction = extract_service_data_details(response_text)
+                    visible_text = extraction.visible_text
+                    service_blocks = extraction.blocks
+                    invalid_data_blocks = extraction.invalid_count
+                    if response_capture is not None:
+                        response_capture.clear()
+                        response_capture.update({
+                            "raw_response": response_text,
+                            "visible_text": visible_text,
+                        })
+                    if invalid_data_blocks:
+                        logging.warning("AI returned %s invalid DATA block(s) for user %s", invalid_data_blocks, user_id)
+
+                    fb_diag = merge_http_attempt_diagnostics(
+                        service_data_diagnostics(extraction),
+                        http_attempt=(fb_retry_count + 1) if fb_retry_count else None,
+                    )
+                    if fb_outer_attempt > 1:
+                        if isinstance(fb_diag, dict):
+                            fb_diag = dict(fb_diag)
+                        elif fb_diag is None:
+                            fb_diag = {}
+                        else:
+                            fb_diag = {"details": fb_diag}
+                        fb_diag["fallback_attempt"] = fb_outer_attempt
+                    fb_log_id = await record_ai_attempt_log(
+                        session,
+                        user_id=user_id,
+                        platform="telegram",
+                        dialogue_id=active_dialogue_id,
+                        topic_id=active_topic_id,
+                        topic_name=active_topic.name if active_topic else None,
+                        request_type=request_type or "chat",
+                        provider=fb_prov,
+                        model=fb_mod,
+                        prompt_summary=user_prompt if user_prompt else None,
+                        request_capture=fallback_capture,
+                        raw_response=response_text,
+                        clean_text=visible_text,
+                        latency_ms=fallback_latency,
+                        status="success",
+                        request_group_id=request_group_id,
+                        attempt_no=next_attempt_no,
+                        attempt_role="fallback",
+                        http_status=fb_meta["http_status"],
+                        finish_reason=fb_meta["finish_reason"],
+                        usage=fb_meta["usage"],
+                        diagnostics=fb_diag,
+                    )
+                    next_attempt_no += 1
+                    if fb_log_id is not None:
+                        all_fb_log_ids.append(fb_log_id)
+                    successful_log_id = fb_log_id
+                    actual_provider = fb_prov
+                    actual_model = fb_mod
+                    latency_ms = fallback_latency
+                    fallback_succeeded = True
+                    break
+                except Exception as fb_err:
+                    fallback_end = time.monotonic()
+                    fallback_latency = int((fallback_end - fallback_start) * 1000)
+                    fb_prov, fb_mod = extract_effective_provider_and_model(
+                        fallback_capture,
+                        default_provider=fb_provider,
+                        default_model=fb_model,
+                    )
+                    fb_err_meta = extract_error_metadata(fb_err, provider=fb_prov)
+                    fb_waiting_for_retry = is_waiting_for_retry_backoff(fallback_capture)
+                    fb_abort_diag = (
+                        build_retry_backoff_abort_diagnostics(
+                            fallback_capture,
+                            total_latency_ms=fallback_latency,
+                            finished_at_monotonic=fallback_end,
+                            error_meta=fb_err_meta,
+                        )
+                        if fb_waiting_for_retry
+                        else None
+                    )
+                    prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
+                        session,
+                        request_capture=fallback_capture,
+                        attempt_no_start=next_attempt_no,
+                        attempt_role="fallback",
+                        user_id=user_id,
+                        platform="telegram",
+                        dialogue_id=active_dialogue_id,
+                        topic_id=active_topic_id,
+                        topic_name=active_topic.name if active_topic else None,
+                        request_type=request_type or "chat",
+                        provider=fb_prov,
+                        model=fb_mod,
+                        prompt_summary=user_prompt if user_prompt else None,
+                        request_group_id=request_group_id,
+                        last_attempt_diagnostics=fb_abort_diag,
+                    )
+                    all_fb_log_ids.extend(i for i in prior_fb_ids if i is not None)
+                    fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
+                    if fb_waiting_for_retry:
+                        fb_attempts_used += max(1, fb_retry_count)
+                        fb_log_id = prior_fb_ids[-1] if prior_fb_ids else None
+                        will_retry_fb = (
+                            fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS
+                            and is_fallback_auto_retryable(fb_err, provider=fb_prov)
+                        )
+                    else:
+                        fb_attempts_used += fb_retry_count + 1
+                        fallback_latency = resolve_final_attempt_latency_ms(
+                            fallback_capture,
+                            fallback_latency,
+                            finished_at_monotonic=fallback_end,
+                        )
+                        fb_meta = extract_attempt_response_metadata(
+                            fallback_capture,
+                            error=fb_err,
+                            error_meta=fb_err_meta,
+                        )
+                        will_retry_fb = (
+                            fb_attempts_used < MAX_FALLBACK_AUTO_RETRY_ATTEMPTS
+                            and is_fallback_auto_retryable(
+                                fb_err,
+                                provider=fb_prov,
+                                finish_reason=fb_meta["finish_reason"],
+                            )
+                        )
+                        fb_diag = merge_http_attempt_diagnostics(
+                            fb_err_meta["diagnostics"],
+                            http_attempt=(fb_retry_count + 1) if fb_retry_count else None,
+                        )
+                        if will_retry_fb or fb_outer_attempt > 1:
+                            if isinstance(fb_diag, dict):
+                                fb_diag = dict(fb_diag)
+                            elif hasattr(fb_diag, "__dict__"):
+                                fb_diag = {k: v for k, v in fb_diag.__dict__.items() if not k.startswith("_")}
+                            elif fb_diag is None:
+                                fb_diag = {}
+                            else:
+                                fb_diag = {"repr": str(fb_diag)}
+                            fb_diag["fallback_attempt"] = fb_outer_attempt
+                            if will_retry_fb:
+                                fb_diag["will_retry"] = True
+                                fb_diag["retry_reason"] = fb_err_meta["error_classification"]
+                        fb_log_id = await record_ai_attempt_log(
+                            session,
+                            user_id=user_id,
+                            platform="telegram",
+                            dialogue_id=active_dialogue_id,
+                            topic_id=active_topic_id,
+                            topic_name=active_topic.name if active_topic else None,
+                            request_type=request_type or "chat",
+                            provider=fb_prov,
+                            model=fb_mod,
+                            prompt_summary=user_prompt if user_prompt else None,
+                            request_capture=fallback_capture,
+                            raw_response="",
+                            latency_ms=fallback_latency,
+                            status="error",
+                            request_group_id=request_group_id,
+                            attempt_no=next_attempt_no,
+                            attempt_role="fallback",
+                            error_type=fb_err_meta["error_type"],
+                            error_message=fb_err_meta["error_message"],
+                            error_classification=fb_err_meta["error_classification"],
+                            http_status=fb_meta["http_status"],
+                            finish_reason=fb_meta["finish_reason"],
+                            usage=fb_meta["usage"],
+                            diagnostics=fb_diag,
+                            provider_response_payload=fb_err_meta["provider_response_payload"],
+                        )
+                        next_attempt_no += 1
+                        if fb_log_id is not None:
+                            all_fb_log_ids.append(fb_log_id)
+                    last_fb_log_id = fb_log_id
+                    last_fb_err = fb_err
+                    last_fb_err_meta = fb_err_meta
+                    fb_terminal_attempts.append(
+                        _build_ai_attempt(
+                            fb_prov,
+                            fb_mod,
+                            fb_err,
+                            include_context=False,
+                            attempt_role="fallback",
+                        )
+                    )
+                    if will_retry_fb:
+                        logging.warning(
+                            "Fallback provider '%s' failed (%s) on attempt %s; retrying once",
+                            fb_prov,
+                            fb_err_meta["error_classification"],
+                            fb_outer_attempt,
+                        )
+                        continue
+                    break
+
+            if fallback_succeeded:
                 rec_incident = None
                 try:
                     from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success, record_ai_provider_failure
@@ -3078,97 +3362,15 @@ async def get_ai_response(
                         incident_id=rec_incident.id if rec_incident else None,
                         credential_scope=prim_cred_scope,
                         attempt_started_at=primary_started_at,
-                        ai_log_ids=[i for i in (*primary_log_ids, *prior_fb_ids, fb_log_id) if i is not None] or None,
+                        ai_log_ids=[i for i in (*primary_log_ids, *all_fb_log_ids) if i is not None] or None,
                         session_maker=async_session_maker,
                     )
                 except Exception as alert_err:
                     logging.error("[AI Incident Manager] Failed to send AI fallback alert: %s", alert_err, exc_info=True)
-            except Exception as fb_err:
-                fallback_end = time.monotonic()
-                fallback_latency = int((fallback_end - fallback_start) * 1000)
-                fb_prov, fb_mod = extract_effective_provider_and_model(
-                    fallback_capture,
-                    default_provider=fb_provider,
-                    default_model=fb_model,
-                )
-                fb_err_meta = extract_error_metadata(fb_err, provider=fb_prov)
-                fb_waiting_for_retry = is_waiting_for_retry_backoff(fallback_capture)
-                fb_abort_diag = (
-                    build_retry_backoff_abort_diagnostics(
-                        fallback_capture,
-                        total_latency_ms=fallback_latency,
-                        finished_at_monotonic=fallback_end,
-                        error_meta=fb_err_meta,
-                    )
-                    if fb_waiting_for_retry
-                    else None
-                )
-                prior_fb_ids, next_attempt_no = await record_retry_attempt_logs(
-                    session,
-                    request_capture=fallback_capture,
-                    attempt_no_start=next_attempt_no,
-                    attempt_role="fallback",
-                    user_id=user_id,
-                    platform="telegram",
-                    dialogue_id=active_dialogue_id,
-                    topic_id=active_topic_id,
-                    topic_name=active_topic.name if active_topic else None,
-                    request_type=request_type or "chat",
-                    provider=fb_prov,
-                    model=fb_mod,
-                    prompt_summary=user_prompt if user_prompt else None,
-                    request_group_id=request_group_id,
-                    last_attempt_diagnostics=fb_abort_diag,
-                )
-                if fb_waiting_for_retry:
-                    fb_log_id = prior_fb_ids[-1] if prior_fb_ids else None
-                    fb_log_ids = list(prior_fb_ids)
-                else:
-                    fb_retry_count = len(fallback_capture.get("_retry_attempts") or ())
-                    fallback_latency = resolve_final_attempt_latency_ms(
-                        fallback_capture,
-                        fallback_latency,
-                        finished_at_monotonic=fallback_end,
-                    )
-                    fb_meta = extract_attempt_response_metadata(
-                        fallback_capture,
-                        error=fb_err,
-                        error_meta=fb_err_meta,
-                    )
-                    fb_diag = merge_http_attempt_diagnostics(
-                        fb_err_meta["diagnostics"],
-                        http_attempt=(fb_retry_count + 1) if fb_retry_count else None,
-                    )
-                    fb_log_id = await record_ai_attempt_log(
-                        session,
-                        user_id=user_id,
-                        platform="telegram",
-                        dialogue_id=active_dialogue_id,
-                        topic_id=active_topic_id,
-                        topic_name=active_topic.name if active_topic else None,
-                        request_type=request_type or "chat",
-                        provider=fb_prov,
-                        model=fb_mod,
-                        prompt_summary=user_prompt if user_prompt else None,
-                        request_capture=fallback_capture,
-                        raw_response="",
-                        latency_ms=fallback_latency,
-                        status="error",
-                        request_group_id=request_group_id,
-                        attempt_no=next_attempt_no,
-                        attempt_role="fallback",
-                        error_type=fb_err_meta["error_type"],
-                        error_message=fb_err_meta["error_message"],
-                        error_classification=fb_err_meta["error_classification"],
-                        http_status=fb_meta["http_status"],
-                        finish_reason=fb_meta["finish_reason"],
-                        usage=fb_meta["usage"],
-                        diagnostics=fb_diag,
-                        provider_response_payload=fb_err_meta["provider_response_payload"],
-                    )
-                    next_attempt_no += 1
-                    fb_log_ids = [i for i in (*prior_fb_ids, fb_log_id) if i is not None]
-
+            else:
+                fb_err = last_fb_err or AIServiceError(f"Fallback provider {fb_provider} failed")
+                fb_err_meta = last_fb_err_meta or extract_error_metadata(fb_err, provider=fb_prov)
+                fb_log_id = last_fb_log_id
                 inc_primary = None
                 inc_fb = None
                 try:
@@ -3203,16 +3405,10 @@ async def get_ai_response(
                 except Exception as rec_err:
                     logging.warning("Failed to record AI fallback failure: %s", rec_err)
 
-                ai_log_ids = [i for i in (*primary_log_ids, *fb_log_ids) if i is not None]
+                ai_log_ids = [i for i in (*primary_log_ids, *all_fb_log_ids) if i is not None]
                 terminal_attempts = (
                     _build_ai_attempt(primary_prov, primary_mod, primary_err, attempt_role="primary"),
-                    _build_ai_attempt(
-                        fb_prov,
-                        fb_mod,
-                        fb_err,
-                        include_context=False,
-                        attempt_role="fallback",
-                    ),
+                    *fb_terminal_attempts,
                 )
                 await send_terminal_ai_failure_alert(
                     bot=bot,
@@ -3235,15 +3431,6 @@ async def get_ai_response(
                 )
 
                 logging.error(f"Fallback provider '{fb_prov}' also failed: {fb_err}")
-                attempts = (
-                    _build_ai_attempt(primary_prov, primary_mod, primary_err),
-                    _build_ai_attempt(
-                        fb_prov,
-                        fb_mod,
-                        fb_err,
-                        include_context=False,
-                    ),
-                )
                 fallback_classification, _ = classify_external_error(
                     fb_err,
                     provider=fb_prov,
@@ -3252,7 +3439,7 @@ async def get_ai_response(
                 service_err = AIServiceError(
                     f"Основной провайдер ({primary_prov}) и резервный ({fb_prov}) недоступны"
                 )
-                service_err.provider_attempts = attempts
+                service_err.provider_attempts = terminal_attempts
                 service_err.ai_outcome = (
                     "PRIMARY_FAILED + FALLBACK_CONFIGURATION_ERROR"
                     if fallback_classification == "configuration"
