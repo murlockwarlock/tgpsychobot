@@ -1,1088 +1,618 @@
+"""Unit tests for durable media template receipt, snapshot, fencing, and recovery service."""
+
+from __future__ import annotations
+
 import asyncio
+from datetime import datetime, timedelta
+import inspect
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
-from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
+import certificate_followup_service as cfs
+from certificate_followup_service import (
+    CONT_COMPLETED,
+    CONT_FAILED,
+    CONT_PENDING,
+    CONT_RUNNING,
+    CONT_SKIPPED,
+    CONT_UNCERTAIN,
+    EVENT_PENDING,
+    EVENT_RECORDED,
+    ISSUANCE_KEY_V2_PREFIX,
+    LEGACY_CERT_BUTTON_MESSAGE,
+    LEGACY_CERT_TEST_BUTTON_MESSAGE,
+    MAX_CRASH_RECOVERY_ATTEMPTS,
+    STATUS_CERT_SENT,
+    STATUS_COMPLETED,
+    STATUS_FAILED_BEFORE_SEND,
+    STATUS_LEGACY_FAILED,
+    STATUS_LEGACY_RESUMING,
+    STATUS_SENDING,
+    STATUS_STARTED,
+    STATUS_UNCERTAIN,
+    build_issued_snapshot,
+    claim_receipt_for_continuation,
+    claim_receipt_for_sending,
+    deserialize_issued_snapshot,
+    finalize_receipt_continuation,
+    find_due_pending_receipts,
+    flush_legacy_deferred_data_if_any,
+    get_or_create_receipt,
+    handle_cert_callback_max,
+    legacy_cert_callback_message,
+    legacy_lookup_key_if_applicable,
+    make_issuance_key,
+    make_legacy_issuance_key,
+    mark_continuation_send_started,
+    mark_receipt_cert_sent,
+    mark_receipt_delivery_uncertain,
+    mark_receipt_failed_before_send,
+    ordered_snapshot_fields,
+    receipt_lease_heartbeat,
+    reconcile_stuck_receipts,
+    record_issuance_event_and_data,
+    renew_receipt_lease,
+    serialize_issued_snapshot,
+    serialize_service_blocks,
+    settle_pending_receipts_on_user_message,
+)
 from database import (
     AutomationConversationState,
-    AutomationStepTransition,
-    CertificateFollowupConfig,
+    AutomationEvent,
     CertificateIssuanceReceipt,
     MediaLibrary,
+    Message as DBMessage,
     User,
-    async_session_maker,
 )
-from certificate_followup_service import (
-    DEFAULT_BUTTONS_CONFIG,
-    DEFAULT_CAPTION_TEMPLATE,
-    DEFAULT_INVITATION_TEXT,
-    DEFAULT_TARGET_STAGE,
-    build_followup_telegram_keyboard,
-    build_followup_max_keyboard,
-    claim_receipt_for_invitation,
-    get_followup_config,
-    get_or_create_followup_config,
-    get_or_create_receipt,
-    handle_cert_meet_click,
-    make_issuance_key,
-    mark_receipt_cert_sent,
-    mark_receipt_completed,
-    mark_receipt_failed,
-    mark_receipt_uncertain,
-    override_service_blocks_target_stage,
-    parse_buttons_config,
-    render_caption,
-    render_caption_safe,
-    render_invitation,
-    save_followup_caption,
-    save_followup_invitation,
-    save_followup_stage,
-    toggle_followup_config,
-    transition_user_to_stage,
-    update_followup_button,
-    validate_caption_template,
-    validate_invitation_text,
-    validate_stage_identifier,
-)
+from max_messenger_bot.models import MAX_ID_OFFSET
+from system_events import build_media_template_issued_system_message
 from user_metadata import ServiceDataBlock
-from handlers import _safe_send_html
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
-from tests.test_media_image_edit import async_engine, clean_runtime, session_factory, setup_tg_user
+from tests.test_media_image_edit import async_engine, clean_runtime, session_factory, setup_tg_user  # noqa: F401
 
 
-def test_validate_caption_template_valid_and_invalid():
-    # Valid templates
-    validate_caption_template("Поздравляем, <b>{name}</b>! Дата: <code>{date}</code>. ФИО: {fio}")
-    validate_caption_template("{recipient}, ваш сертификат готов!")
-
-    # Empty
-    with pytest.raises(ValueError, match="не может быть пустой"):
-        validate_caption_template("")
-    with pytest.raises(ValueError, match="не может быть пустой"):
-        validate_caption_template("   ")
-
-    # Unknown variable
-    with pytest.raises(ValueError, match="Неизвестная переменная {promo}"):
-        validate_caption_template("Поздравляем, {name}! Ваш промокод: {promo}")
-
-    # Invalid / unclosed HTML
-    with pytest.raises(ValueError):
-        validate_caption_template("<b>Поздравляем, {name}!")
-
-    # Unsupported tag
-    with pytest.raises(ValueError):
-        validate_caption_template("<script>alert(1)</script> {name}")
-
-
-def test_validate_invitation_text_valid_and_invalid():
-    # Valid
-    validate_invitation_text("Здравствуйте, <b>{name}</b>! Предлагаем встретиться.")
-    validate_invitation_text("Приглашаем на встречу для обсуждения шагов.")
-
-    # Empty
-    with pytest.raises(ValueError, match="не может быть пустым"):
-        validate_invitation_text("")
-
-    # Unknown variable in invitation
-    with pytest.raises(ValueError, match="Неизвестная переменная {date}"):
-        validate_invitation_text("Ждем вас {date}!")
-
-    # Unclosed tag
-    with pytest.raises(ValueError):
-        validate_invitation_text("<i>Встреча {name}")
-
-
-def test_validate_stage_identifier():
-    assert validate_stage_identifier("OFFER_MEETING") == "OFFER_MEETING"
-    assert validate_stage_identifier("step_123") == "step_123"
-    assert validate_stage_identifier("STAGE-A") == "STAGE-A"
-
-    with pytest.raises(ValueError, match="не может быть пустым"):
-        validate_stage_identifier("")
-
-    with pytest.raises(ValueError, match="не должно превышать 64"):
-        validate_stage_identifier("A" * 65)
-
-    with pytest.raises(ValueError, match="только латинские буквы"):
-        validate_stage_identifier("СТАДИЯ_1")
-
-    with pytest.raises(ValueError, match="только латинские буквы"):
-        validate_stage_identifier("stage with spaces")
-
-
-def test_render_caption_and_invitation():
-    ctx = {
-        "name": "Анна",
-        "fio": "Анна Иванова",
-        "date": "09.11.2026",
-    }
-    cap = render_caption("Выдан {fio} ({name}) от {date}", ctx)
-    assert cap == "Выдан Анна Иванова (Анна) от 09.11.2026"
-
-    inv = render_invitation("Привет, {name}! Встретимся?", ctx)
-    assert inv == "Привет, Анна! Встретимся?"
-
-
-def test_parse_buttons_config_resilience():
-    # Defaults on None or empty
-    assert parse_buttons_config(None) == DEFAULT_BUTTONS_CONFIG
-    assert parse_buttons_config("") == DEFAULT_BUTTONS_CONFIG
-    assert parse_buttons_config("broken json") == DEFAULT_BUTTONS_CONFIG
-
-    # Valid custom json
-    custom = [
-        {"id": "accept", "text": "Да", "target_step": "STEP_YES", "response_text": "Отлично"},
-        {"id": "later", "text": "Нет", "target_step": "STEP_NO", "response_text": "Жаль"},
-    ]
-    parsed = parse_buttons_config(json.dumps(custom))
-    assert len(parsed) == 2
-    assert parsed[0]["id"] == "accept"
-    assert parsed[1]["target_step"] == "STEP_NO"
-
-
-def test_make_issuance_key_deterministic():
-    k1 = make_issuance_key(10, 1001, "Иван Иванов", "09.11.2026")
-    k2 = make_issuance_key(10, 1001, "  иван иванов  ", "09.11.2026")
-    k3 = make_issuance_key(10, 1002, "Иван Иванов", "09.11.2026")
-    assert k1 == k2
-    assert k1 != k3
-    assert len(k1) == 32
-
-
-@pytest.mark.asyncio
-async def test_followup_config_crud_and_toggle(session_factory, setup_tg_user):
-    user_id = setup_tg_user
+async def _ensure_user(session_factory, user_id: int, *, dialogue_id: int = 1, topic_id: int | None = 1) -> None:
     async with session_factory() as session:
-        media = MediaLibrary(
-            file_id="test_cert_file",
-            media_type="photo",
-            file_name="diploma.png",
-            render_template_enabled=True,
-        )
-        session.add(media)
-        await session.commit()
-        media_id = media.id
-
-    # 1. get_or_create: must be created INACTIVE (Requirement 1)
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, media_id)
-        await session.commit()
-        assert cfg.media_id == media_id
-        assert cfg.is_active is False
-        assert cfg.caption_template == DEFAULT_CAPTION_TEMPLATE
-        assert cfg.target_stage == DEFAULT_TARGET_STAGE
-
-    # 2. toggle: False -> True -> False -> True
-    async with session_factory() as session:
-        active = await toggle_followup_config(session, media_id)
-        assert active is True
-        cfg = await get_followup_config(session, media_id)
-        assert cfg.is_active is True
-
-        active = await toggle_followup_config(session, media_id)
-        assert active is False
-
-        active = await toggle_followup_config(session, media_id)
-        assert active is True
-
-    # 3. save caption
-    async with session_factory() as session:
-        await save_followup_caption(session, media_id, "Новая подпись для {name}")
-        cfg = await get_followup_config(session, media_id)
-        assert cfg.caption_template == "Новая подпись для {name}"
-
-    # 4. save invitation
-    async with session_factory() as session:
-        await save_followup_invitation(session, media_id, "Приглашаем {name} на встречу")
-        cfg = await get_followup_config(session, media_id)
-        assert cfg.invitation_text == "Приглашаем {name} на встречу"
-
-    # 5. save stage
-    async with session_factory() as session:
-        await save_followup_stage(session, media_id, "STAGE_FOLLOWUP")
-        cfg = await get_followup_config(session, media_id)
-        assert cfg.target_stage == "STAGE_FOLLOWUP"
-
-    # 6. update button
-    async with session_factory() as session:
-        await update_followup_button(session, media_id, 0, "Записаться", "BOOK_STAGE", "Записываем!")
-        cfg = await get_followup_config(session, media_id)
-        btns = parse_buttons_config(cfg.buttons_config_json)
-        assert btns[0]["text"] == "Записаться"
-        assert btns[0]["target_step"] == "BOOK_STAGE"
-        assert btns[0]["response_text"] == "Записываем!"
-
-
-@pytest.mark.asyncio
-async def test_receipt_lifecycle_and_idempotency(session_factory, setup_tg_user):
-    user_id = setup_tg_user
-    key = make_issuance_key(5, user_id, "Петр", "10.11.2026")
-
-    async with session_factory() as session:
-        receipt, is_new = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=10)
-        await session.commit()
-        assert is_new is True
-        assert receipt.status == "started"
-        assert receipt.config_id == 10
-        receipt_id = receipt.id
-
-    # Second check returns existing
-    async with session_factory() as session:
-        receipt, is_new = await get_or_create_receipt(session, user_id, 0, 1, key)
-        assert is_new is False
-        assert receipt.id == receipt_id
-
-    # Transitions
-    async with session_factory() as session:
-        await mark_receipt_cert_sent(session, receipt_id, message_id="msg_101", config_id=10)
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.status == "cert_sent"
-        assert r.certificate_message_id == "msg_101"
-
-    async with session_factory() as session:
-        await mark_receipt_completed(session, receipt_id, invitation_message_id="msg_102")
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.status == "completed"
-        assert r.invitation_message_id == "msg_102"
-        assert r.completed_at is not None
-
-    # Error transitions
-    async with session_factory() as session:
-        r2, _ = await get_or_create_receipt(session, user_id, 0, 1, "another_key")
-        await session.commit()
-        await mark_receipt_failed(session, r2.id, "Network timeout")
-        loaded = await session.get(CertificateIssuanceReceipt, r2.id)
-        assert loaded.status == "failed"
-        assert "Network timeout" in loaded.error_details
-
-        await mark_receipt_uncertain(session, r2.id, "Uncertain status")
-        loaded = await session.get(CertificateIssuanceReceipt, r2.id)
-        assert loaded.status == "uncertain"
-
-
-@pytest.mark.asyncio
-async def test_transition_user_to_stage_and_history(session_factory, setup_tg_user):
-    user_id = setup_tg_user
-
-    async with session_factory() as session:
-        # Initial transition
-        await transition_user_to_stage(session, user_id, topic_id=0, dialogue_id=1, target_step="STAGE_1")
-        await session.commit()
-
-        conv = await session.scalar(
-            select(AutomationConversationState).where(
-                AutomationConversationState.user_id == user_id,
-                AutomationConversationState.topic_id == 0,
-                AutomationConversationState.dialogue_id == 1,
-            )
-        )
-        assert conv.current_step == "STAGE_1"
-
-        trans = (await session.scalars(select(AutomationStepTransition).where(AutomationStepTransition.user_id == user_id))).all()
-        assert len(trans) == 1
-        assert trans[0].previous_step is None
-        assert trans[0].current_step == "STAGE_1"
-
-        # Subsequent transition
-        await transition_user_to_stage(session, user_id, topic_id=0, dialogue_id=1, target_step="STAGE_2")
-        await session.commit()
-
-        conv = await session.scalar(
-            select(AutomationConversationState).where(
-                AutomationConversationState.user_id == user_id,
-                AutomationConversationState.topic_id == 0,
-                AutomationConversationState.dialogue_id == 1,
-            )
-        )
-        assert conv.current_step == "STAGE_2"
-
-        trans = (await session.scalars(select(AutomationStepTransition).where(AutomationStepTransition.user_id == user_id).order_by(AutomationStepTransition.id.asc()))).all()
-        assert len(trans) == 2
-        assert trans[1].previous_step == "STAGE_1"
-        assert trans[1].current_step == "STAGE_2"
-
-
-@pytest.mark.asyncio
-async def test_handle_cert_meet_click_deterministic(session_factory, setup_tg_user):
-    user_id = setup_tg_user
-
-    async with session_factory() as session:
-        media = MediaLibrary(file_id="f1", media_type="photo", file_name="cert.png")
-        session.add(media)
-        await session.flush()
-        cfg = await get_or_create_followup_config(session, media.id)
-        cfg.is_active = True
-        await session.commit()
-        config_id = cfg.id
-
-        # Seed receipt
-        receipt, _ = await get_or_create_receipt(session, user_id, 0, 1, "test_click_key", config_id=config_id)
-        receipt.status = "completed"
-        await session.commit()
-        receipt_id = receipt.id
-
-    # Click accept
-    res = await handle_cert_meet_click(
-        session_factory,
-        user_id=user_id,
-        topic_id=0,
-        dialogue_id=1,
-        callback_data=f"cert_meet:accept:{config_id}:{receipt_id}",
-    )
-    assert res.success is True
-    assert res.target_step == "MEETING_BOOKING"
-    assert "Запланируем" in res.response_text
-
-    async with session_factory() as session:
-        conv = await session.scalar(
-            select(AutomationConversationState).where(AutomationConversationState.user_id == user_id)
-        )
-        assert conv.current_step == "MEETING_BOOKING"
-
-
-def test_build_keyboards():
-    cfg = CertificateFollowupConfig(
-        id=42,
-        media_id=1,
-        buttons_config_json=json.dumps(DEFAULT_BUTTONS_CONFIG),
-    )
-    # Default (no receipt_id)
-    tg_kb = build_followup_telegram_keyboard(cfg)
-    assert len(tg_kb.inline_keyboard) == 3
-    assert tg_kb.inline_keyboard[0][0].callback_data == "cert_meet:accept:42:0"
-
-    # With receipt_id
-    tg_kb_receipt = build_followup_telegram_keyboard(cfg, receipt_id=777)
-    assert tg_kb_receipt.inline_keyboard[0][0].callback_data == "cert_meet:accept:42:777"
-
-    # With is_test=True
-    tg_kb_test = build_followup_telegram_keyboard(cfg, is_test=True)
-    assert tg_kb_test.inline_keyboard[0][0].callback_data == "cert_meet:test:42:accept"
-
-    max_kb = build_followup_max_keyboard(cfg, receipt_id=777)
-    assert isinstance(max_kb, list)
-    assert max_kb[0]["type"] == "inline_keyboard"
-    btns = max_kb[0]["payload"]["buttons"]
-    assert len(btns) == 3
-    assert btns[0][0]["payload"] == "cert_meet:accept:42:777"
-
-
-# ============================================================================
-# Dedicated Regression Tests for Defects 1 to 6
-# ============================================================================
-
-@pytest.mark.asyncio
-async def test_scenario_created_inactive_by_default(session_factory, setup_tg_user):
-    """
-    Defect 1 regression test:
-    Scenario must be created INACTIVE (is_active=False).
-    Opening «После выдачи» must NOT activate delivery.
-    Activation requires explicit admin action (toggle).
-    """
-    async with session_factory() as session:
-        media = MediaLibrary(file_id="f_inactive", media_type="photo", file_name="inactive_test.png")
-        session.add(media)
-        await session.commit()
-        media_id = media.id
-
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, media_id)
-        await session.commit()
-        assert cfg.is_active is False, "Scenario must be created inactive by default"
-
-    # Re-reading config confirms it remains inactive
-    async with session_factory() as session:
-        cfg = await get_followup_config(session, media_id)
-        assert cfg.is_active is False
-
-    # Only explicit toggle activates it
-    async with session_factory() as session:
-        active = await toggle_followup_config(session, media_id)
-        assert active is True
-        cfg = await get_followup_config(session, media_id)
-        assert cfg.is_active is True
-
-
-@pytest.mark.asyncio
-async def test_safe_send_html_does_not_retry_on_network_timeout():
-    """
-    Defect 2 regression test:
-    _safe_send_html must NEVER repeat send_coro upon network timeout or transport errors.
-    It should immediately re-raise the exception without retry.
-    """
-    from aiogram.methods import SendDocument
-    from aiogram.types import BufferedInputFile
-    call_count = 0
-
-    async def mock_coro(chunk, pm):
-        nonlocal call_count
-        call_count += 1
-        dummy_method = SendDocument(chat_id=1, document=BufferedInputFile(b"test", filename="test.png"))
-        raise TelegramNetworkError(method=dummy_method, message="Connection timed out during SendDocument")
-
-    with pytest.raises(TelegramNetworkError):
-        await _safe_send_html(mock_coro, "<b>Test</b>")
-
-    assert call_count == 1, f"Expected exactly 1 call without retry, got {call_count}"
-
-    # Also test asyncio.TimeoutError
-    call_count_to = 0
-
-    async def mock_coro_to(chunk, pm):
-        nonlocal call_count_to
-        call_count_to += 1
-        raise asyncio.TimeoutError("Client socket timeout")
-
-    with pytest.raises(asyncio.TimeoutError):
-        await _safe_send_html(mock_coro_to, "<b>Test</b>")
-
-    assert call_count_to == 1, f"Expected exactly 1 call on TimeoutError, got {call_count_to}"
-
-
-@pytest.mark.asyncio
-async def test_cert_meet_strict_validations_and_repeat_click_prevention(session_factory, setup_tg_user):
-    """
-    Defect 3 regression test:
-    - Unknown config_id / action_id must be rejected (never default to accept).
-    - Inactive scenario must be rejected.
-    - Missing receipt must be rejected.
-    - Mismatched user/topic/dialogue must be rejected.
-    - Repeat clicks must be detected (is_repeat=True) and must NOT re-transition the stage.
-    """
-    user_id = setup_tg_user
-    async with session_factory() as session:
-        media = MediaLibrary(file_id="f_val", media_type="photo", file_name="val.png")
-        session.add(media)
-        await session.flush()
-        cfg = await get_or_create_followup_config(session, media.id)
-        cfg.is_active = True
-        await session.commit()
-        config_id = cfg.id
-
-    # 1. Unknown config_id
-    res = await handle_cert_meet_click(
-        session_factory, user_id=user_id, topic_id=0, dialogue_id=1, callback_data="cert_meet:accept:999999"
-    )
-    assert res.success is False
-    assert "не найден" in res.alert_text
-
-    # 2. Inactive scenario
-    async with session_factory() as session:
-        cfg = await session.get(CertificateFollowupConfig, config_id)
-        cfg.is_active = False
-        await session.commit()
-
-    res = await handle_cert_meet_click(
-        session_factory, user_id=user_id, topic_id=0, dialogue_id=1, callback_data=f"cert_meet:accept:{config_id}"
-    )
-    assert res.success is False
-    assert "отключен" in res.alert_text
-
-    # Reactivate config
-    async with session_factory() as session:
-        cfg = await session.get(CertificateFollowupConfig, config_id)
-        cfg.is_active = True
-        await session.commit()
-
-    # 3. Unknown action_id
-    res = await handle_cert_meet_click(
-        session_factory, user_id=user_id, topic_id=0, dialogue_id=1, callback_data=f"cert_meet:completely_unknown_action:{config_id}"
-    )
-    assert res.success is False
-    assert "Неизвестное действие" in res.alert_text
-    assert res.target_step != "MEETING_BOOKING", "Must NOT fallback to accept!"
-
-    # 4. Missing receipt
-    res = await handle_cert_meet_click(
-        session_factory, user_id=user_id, topic_id=0, dialogue_id=1, callback_data=f"cert_meet:accept:{config_id}:8888"
-    )
-    assert res.success is False
-    assert "не найдено" in res.alert_text
-
-    # Seed valid receipt
-    async with session_factory() as session:
-        receipt, _ = await get_or_create_receipt(session, user_id, 0, 1, "valid_key", config_id=config_id)
-        receipt.status = "completed"
-        await session.commit()
-        receipt_id = receipt.id
-
-    # 5. Mismatched user
-    res = await handle_cert_meet_click(
-        session_factory, user_id=99999, topic_id=0, dialogue_id=1, callback_data=f"cert_meet:accept:{config_id}:{receipt_id}"
-    )
-    assert res.success is False
-    assert "не принадлежит" in res.alert_text
-
-    # 6. Valid click
-    res = await handle_cert_meet_click(
-        session_factory, user_id=user_id, topic_id=0, dialogue_id=1, callback_data=f"cert_meet:accept:{config_id}:{receipt_id}"
-    )
-    assert res.success is True
-    assert res.target_step == "MEETING_BOOKING"
-
-    # Verify stage in DB
-    async with session_factory() as session:
-        conv = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == user_id))
-        assert conv.current_step == "MEETING_BOOKING"
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.selected_button_id == "accept"
-
-    # 7. Repeat click: MUST NOT change stage, MUST NOT produce new transition
-    res_repeat = await handle_cert_meet_click(
-        session_factory, user_id=user_id, topic_id=0, dialogue_id=1, callback_data=f"cert_meet:later:{config_id}:{receipt_id}"
-    )
-    assert res_repeat.success is False
-    assert res_repeat.is_repeat is True
-    assert "Вы уже выбрали" in res_repeat.alert_text
-
-    # Confirm DB stage remained MEETING_BOOKING
-    async with session_factory() as session:
-        conv = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == user_id))
-        assert conv.current_step == "MEETING_BOOKING", "Repeat click must NOT change stage!"
-
-
-def test_admin_target_stage_priority_helper():
-    """
-    Defect 4 regression test:
-    override_service_blocks_target_stage ensures that admin target_stage strictly
-    overwrites any conflicting current_step emitted by AI in <DATA>.
-    """
-    block1 = ServiceDataBlock(
-        current_state={"current_step": "AI_STEP_HALLUCINATION", "extra_var": 123},
-        events=["event1"],
-        metadata={"user_score": 5},
-        save_mode="merge",
-        raw_json="{}",
-    )
-    block2 = ServiceDataBlock(
-        current_state={"current_step": "ANOTHER_AI_STEP"},
-        events=[],
-        metadata={},
-        save_mode="merge",
-        raw_json="{}",
-    )
-
-    overridden = override_service_blocks_target_stage([block1, block2], "ADMIN_EXCLUSIVE_STAGE")
-    assert len(overridden) == 2
-    assert overridden[0].current_state["current_step"] == "ADMIN_EXCLUSIVE_STAGE"
-    assert overridden[0].current_state["extra_var"] == 123
-    assert overridden[1].current_state["current_step"] == "ADMIN_EXCLUSIVE_STAGE"
-
-
-@pytest.mark.asyncio
-async def test_atomic_concurrency_resumption_claim(session_factory, setup_tg_user):
-    """
-    Defect 5 regression test:
-    claim_receipt_for_invitation guarantees that concurrent tasks cannot both claim
-    resumption of the same receipt. Exactly one task succeeds.
-    """
-    user_id = setup_tg_user
-    async with session_factory() as session:
-        receipt, _ = await get_or_create_receipt(session, user_id, 0, 1, "concurrency_test_key", config_id=1)
-        receipt.status = "cert_sent"
-        await session.commit()
-        receipt_id = receipt.id
-
-    # Simulate two concurrent workers
-    async with session_factory() as session1, session_factory() as session2:
-        claim1 = await claim_receipt_for_invitation(session1, receipt_id)
-        claim2 = await claim_receipt_for_invitation(session2, receipt_id)
-
-    assert (claim1 and not claim2) or (claim2 and not claim1), "Exactly one worker must claim resumption!"
-
-
-def test_render_caption_safe_escaping_and_length_limit():
-    """
-    Defect 6 & 7 regression test:
-    - User parameters containing raw HTML special characters are safely escaped.
-    - Excessively long user values adaptively adjust name budget to preserve the admin template instruction.
-    - If template cannot preserve required instructions within max_limit, raises CaptionRenderError (no silent generic fallback!).
-    """
-    from certificate_followup_service import CaptionRenderError
-
-    template = "Сертификат выдан <b>{name}</b> ({fio}). Поздравляем!"
-    context = {
-        "name": "Иван <CEO> & Ко",
-        "fio": "Иван <Тестер>",
-        "date": "09.11.2026",
-    }
-    rendered, errors = render_caption_safe(template, context, max_limit=1024)
-    assert errors == []
-    assert "<CEO>" not in rendered, "Raw <CEO> tag must be escaped"
-    assert "&lt;CEO&gt;" in rendered
-    assert "&amp; Ко" in rendered
-    assert "<b>Иван &lt;CEO&gt; &amp; Ко</b>" in rendered
-
-    # Long user name: adaptively trimmed to budget while preserving template instruction
-    long_user_ctx = {
-        "name": "Иван " * 100,
-        "fio": "Иванов " * 100,
-        "date": "09.11.2026",
-    }
-    rendered_adapted, errors = render_caption_safe("🎓 Инструкция: сохраните файл. Получатель: {name}", long_user_ctx, max_limit=120)
-    assert errors == []
-    assert "Инструкция: сохраните файл" in rendered_adapted
-    assert len(rendered_adapted) <= 120
-
-    # Test exceeding length limit where template itself cannot fit: raises CaptionRenderError
-    long_template = "🎓 " + ("Длинный текст подписи " * 60) + "{name}"
-    with pytest.raises(CaptionRenderError, match="превышает лимит"):
-        render_caption_safe(long_template, context, max_limit=200)
-
-
-@pytest.mark.asyncio
-async def test_defect3_sending_cert_in_flight_state_and_crash_recovery(session_factory, setup_tg_user):
-    """
-    Defect 3 regression test:
-    - Verifies 'sending_cert' in-flight status before external API call.
-    - If process crashes between SendDocument and mark_receipt_cert_sent, next run detects
-      'sending_cert', marks 'uncertain' and STRICTLY blocks automatic retry.
-    """
-    from certificate_followup_service import mark_receipt_sending_cert
-
-    user_id = setup_tg_user
-    key = make_issuance_key(99, user_id, "Тест Дефект 3", "09.11.2026")
-
-    # 1. Create receipt
-    async with session_factory() as session:
-        receipt, is_new = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=1)
-        await session.commit()
-        receipt_id = receipt.id
-        assert receipt.status == "started"
-
-    # 2. Mark in-flight before external API call
-    async with session_factory() as session:
-        await mark_receipt_sending_cert(session, receipt_id)
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.status == "sending_cert"
-
-    # 3. Process crashes here! On reboot, get_or_create_receipt sees sending_cert
-    async with session_factory() as session:
-        receipt_recovered, is_new = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=1)
-        assert is_new is False
-        assert receipt_recovered.status == "uncertain"
-        assert "automatic repeat prevented" in (receipt_recovered.error_details or "")
-
-
-@pytest.mark.asyncio
-async def test_defect2_invitation_resumption_uncertain_and_stuck_reconciliation(session_factory, setup_tg_user):
-    """
-    Defect 2 regression test:
-    - Network timeout during invitation delivery transitions receipt to 'uncertain' (NOT 'cert_sent').
-    - Stale 'resuming_invite' from crashed process is safely reconciled to 'uncertain'.
-    """
-    from certificate_followup_service import (
-        reconcile_stuck_followup_receipts,
-        resume_pending_certificate_followup,
-    )
-    from unittest.mock import AsyncMock
-
-    user_id = setup_tg_user
-
-    # Setup config and receipt in cert_sent
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, 88)
-        cfg.is_active = True
-        await session.commit()
-        config_id = cfg.id
-
-    key = make_issuance_key(88, user_id, "Тест Дефект 2", "09.11.2026")
-    async with session_factory() as session:
-        r, _ = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=config_id)
-        r.status = "cert_sent"
-        await session.commit()
-        receipt_id = r.id
-
-    # 1. Test timeout during send_message -> must mark uncertain, NOT cert_sent
-    failing_bot = AsyncMock()
-    failing_bot.send_message.side_effect = asyncio.TimeoutError("Telegram API timeout")
-
-    res = await resume_pending_certificate_followup(
-        failing_bot,
-        user_id=user_id,
-        topic_id=0,
-        dialogue_id=1,
-        session_maker=session_factory,
-        platform="telegram",
-    )
-    assert res is False
-
-    async with session_factory() as session:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.status == "uncertain"
-        assert "Uncertain" in (r.error_details or "") or "failed/uncertain" in (r.error_details or "")
-
-    # 2. Test stuck resuming_invite recovery
-    async with session_factory() as session:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        r.status = "resuming_invite"
-        r.created_at = datetime.utcnow() - timedelta(seconds=200)
-        await session.commit()
-
-    async with session_factory() as session:
-        count = await reconcile_stuck_followup_receipts(session, older_than_seconds=60)
-        assert count == 1
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.status == "uncertain"
-
-
-@pytest.mark.asyncio
-async def test_defect4_concurrent_button_clicks_atomic_cas(session_factory, setup_tg_user):
-    """
-    Defect 4 failure point test:
-    - Two simultaneous button clicks on the invitation keyboard.
-    - Atomic CAS update guarantees exactly ONE request succeeds.
-    - The losing request receives is_repeat=True.
-    - Only ONE stage transition is recorded in AutomationStepTransition.
-    """
-    user_id = setup_tg_user
-
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, 77)
-        cfg.is_active = True
-        await session.commit()
-        config_id = cfg.id
-
-    key = make_issuance_key(77, user_id, "Тест Дефект 4", "09.11.2026")
-    async with session_factory() as session:
-        r, _ = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=config_id)
-        r.status = "completed"
-        await session.commit()
-        receipt_id = r.id
-
-    # Simulate two concurrent button clicks: 'accept' and 'later'
-    callback_accept = f"cert_meet:accept:{config_id}:{receipt_id}"
-    callback_later = f"cert_meet:later:{config_id}:{receipt_id}"
-
-    res_accept, res_later = await asyncio.gather(
-        handle_cert_meet_click(session_factory, user_id, 0, 1, callback_accept),
-        handle_cert_meet_click(session_factory, user_id, 0, 1, callback_later),
-    )
-
-    success_count = sum(1 for res in (res_accept, res_later) if res.success)
-    repeat_count = sum(1 for res in (res_accept, res_later) if res.is_repeat)
-
-    assert success_count == 1, f"Expected exactly 1 success, got accept={res_accept.success}, later={res_later.success}"
-    assert repeat_count == 1, "Expected exactly 1 repeat click response"
-
-    # Verify DB state: exactly 1 transition recorded
-    async with session_factory() as session:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.selected_button_id in ("accept", "later")
-        transitions = (await session.scalars(
-            select(AutomationStepTransition).where(AutomationStepTransition.user_id == user_id)
-        )).all()
-        assert len(transitions) == 1
-
-
-@pytest.mark.asyncio
-async def test_defect4_callback_security_validations(session_factory, setup_tg_user):
-    """
-    Defect 4 security validations:
-    - Reject config_id mismatch with receipt.config_id.
-    - Reject button click when receipt.status != 'completed' (invitation not yet confirmed delivered).
-    - Reject callback when user/topic/dialogue does not match receipt.
-    """
-    user_id = setup_tg_user
-
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, 66)
-        cfg.is_active = True
-        await session.commit()
-        config_id = cfg.id
-
-    key = make_issuance_key(66, user_id, "Тест Дефект 4 Безопасность", "09.11.2026")
-    async with session_factory() as session:
-        r, _ = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=config_id)
-        r.status = "cert_sent"  # Invitation NOT yet sent!
-        await session.commit()
-        receipt_id = r.id
-
-    # 1. Click before invitation confirmed delivered (status != 'completed')
-    res = await handle_cert_meet_click(
-        session_factory, user_id, 0, 1, f"cert_meet:accept:{config_id}:{receipt_id}"
-    )
-    assert res.success is False
-    assert "Приглашение ещё не было отправлено" in res.alert_text
-
-    # 2. Mark completed, but test with wrong user
-    async with session_factory() as session:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        r.status = "completed"
-        await session.commit()
-
-    res_wrong_user = await handle_cert_meet_click(
-        session_factory, user_id + 999, 0, 1, f"cert_meet:accept:{config_id}:{receipt_id}"
-    )
-    assert res_wrong_user.success is False
-    assert "не принадлежит" in res_wrong_user.alert_text
-
-    # 3. Test with wrong config_id (mismatch)
-    res_wrong_cfg = await handle_cert_meet_click(
-        session_factory, user_id, 0, 1, f"cert_meet:accept:{config_id + 999}:{receipt_id}"
-    )
-    assert res_wrong_cfg.success is False
-    assert "не найден" in res_wrong_cfg.alert_text or "не совпадает" in res_wrong_cfg.alert_text
-
-
-@pytest.mark.asyncio
-async def test_defect5_complete_followup_delivery_and_deferred_data_idempotency(session_factory, setup_tg_user):
-    """
-    Defect 5 regression test:
-    - Verifies complete_followup_delivery persists DATA and transitions stage without window.
-    - Verifies apply_pending_deferred_data_if_any idempotently applies leftover DATA
-      without re-sending messages and with admin target_stage priority.
-    """
-    from certificate_followup_service import (
-        apply_pending_deferred_data_if_any,
-        complete_followup_delivery,
-    )
-    from user_metadata import ServiceDataBlock
-
-    user_id = setup_tg_user
-
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, 55)
-        cfg.target_stage = "ADMIN_STAGE_PRIORITY"
-        cfg.is_active = True
-        await session.commit()
-
-    key = make_issuance_key(55, user_id, "Тест Дефект 5", "09.11.2026")
-    async with session_factory() as session:
-        r, _ = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=cfg.id)
-        r.status = "cert_sent"
-        await session.commit()
-        receipt_id = r.id
-
-    deferred_blocks = [
-        ServiceDataBlock(
-            current_state={"current_step": "AI_MODEL_STEP"},
-            events=["cert_awarded"],
-            metadata={"source": "test"},
-            save_mode="merge",
-            raw_json="{}",
-        )
-    ]
-
-    # Run complete_followup_delivery
-    await complete_followup_delivery(
-        session_factory,
-        receipt_id=receipt_id,
-        invitation_message_id="msg_777",
-        scen_cfg=cfg,
-        user_id=user_id,
-        topic_id=0,
-        dialogue_id=1,
-        deferred_blocks=deferred_blocks,
-    )
-
-    async with session_factory() as session:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.status == "completed"
-        assert r.deferred_data_json is None, "deferred_data_json must be cleared after persistence"
-        conv_state = await session.scalar(
-            select(AutomationConversationState).where(AutomationConversationState.user_id == user_id)
-        )
-        assert conv_state.current_step == "ADMIN_STAGE_PRIORITY", "Admin target stage must strictly override AI step"
-
-
-@pytest.mark.asyncio
-async def test_defect1_atomicity_data_and_completed_crash_recovery(session_factory, setup_tg_user, monkeypatch):
-    """
-    Defect 1: Atomicity of DATA and completed.
-    Simulates crash right after applying DATA blocks before receipt update commit;
-    verifies transaction rollback prevents partial state, and subsequent recovery
-    results in strictly ONE transition, ONE event, and ONE metadata entry (no duplicates).
-    """
-    from database import AutomationEvent
-    from certificate_followup_service import complete_followup_delivery, serialize_service_blocks
-    import certificate_followup_service
-
-    user_id = setup_tg_user
-
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, 56)
-        cfg.target_stage = "OFFER_MEETING"
-        cfg.is_active = True
-        await session.commit()
-
-    key = make_issuance_key(56, user_id, "Тест Атомарности Дефект 1", "09.11.2026")
-    deferred_blocks = [
-        ServiceDataBlock(
-            current_state={"current_step": "CERT_OFFER_STEP"},
-            events=["cert_awarded"],
-            metadata={"source": "test_atomicity", "score": 100},
-            save_mode="merge",
-            raw_json="{}",
-        )
-    ]
-    serialized = serialize_service_blocks(deferred_blocks)
-
-    async with session_factory() as session:
-        r, _ = await get_or_create_receipt(session, user_id, 0, 1, key, config_id=cfg.id, deferred_data_json=serialized)
-        r.status = "cert_sent"
-        await session.commit()
-        receipt_id = r.id
-
-    # 1. Simulate server crash right after applying DATA before receipt update commits
-    real_transition = certificate_followup_service.transition_user_to_stage
-    crash_simulated = False
-
-    async def crashing_transition(session, u_id, t_id, d_id, target_step):
-        nonlocal crash_simulated
-        crash_simulated = True
-        raise RuntimeError("Simulated crash right after applying DATA blocks")
-
-    monkeypatch.setattr(certificate_followup_service, "transition_user_to_stage", crashing_transition)
-
-    with pytest.raises(RuntimeError, match="Simulated crash"):
-        await complete_followup_delivery(
-            session_factory,
-            receipt_id=receipt_id,
-            invitation_message_id="msg_fail",
-            scen_cfg=cfg,
-            user_id=user_id,
-            topic_id=0,
-            dialogue_id=1,
-            deferred_blocks=deferred_blocks,
-        )
-
-    assert crash_simulated is True
-
-    # Verify atomic rollback: NO events, NO transitions, User metadata untouched, receipt untouched
-    async with session_factory() as session:
-        events = (await session.scalars(select(AutomationEvent).where(AutomationEvent.user_id == user_id))).all()
-        assert len(events) == 0, "DATA events must have rolled back completely"
-
-        transitions = (await session.scalars(select(AutomationStepTransition).where(AutomationStepTransition.user_id == user_id))).all()
-        assert len(transitions) == 0, "Transitions must have rolled back completely"
-
-        r_after_crash = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r_after_crash.status == "cert_sent", "Receipt status must remain cert_sent"
-        assert r_after_crash.deferred_data_json is not None, "deferred_data_json must remain preserved for recovery"
-
-    # 2. Recovery: run complete_followup_delivery with normal execution
-    monkeypatch.setattr(certificate_followup_service, "transition_user_to_stage", real_transition)
-
-    await complete_followup_delivery(
-        session_factory,
-        receipt_id=receipt_id,
-        invitation_message_id="msg_recovered_888",
-        scen_cfg=cfg,
-        user_id=user_id,
-        topic_id=0,
-        dialogue_id=1,
-    )
-
-    # Verify recovery state: strictly ONE event, ONE transition, receipt completed
-    async with session_factory() as session:
-        events = (await session.scalars(select(AutomationEvent).where(AutomationEvent.user_id == user_id))).all()
-        assert len(events) == 1, f"Expected strictly 1 event, got {len(events)}"
-        assert events[0].name == "cert_awarded"
-
-        transitions = (await session.scalars(select(AutomationStepTransition).where(AutomationStepTransition.user_id == user_id))).all()
-        assert len(transitions) == 1, f"Expected strictly 1 transition, got {len(transitions)}"
-        assert transitions[0].current_step == "OFFER_MEETING"
-
-        r_completed = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r_completed.status == "completed"
-        assert r_completed.deferred_data_json is None
-        assert r_completed.invitation_message_id == "msg_recovered_888"
-
         user = await session.get(User, user_id)
-        assert "test_atomicity" in (user.metadata_json or "")
+        if user is None:
+            session.add(
+                User(
+                    id=user_id,
+                    name="Test",
+                    first_name="Test",
+                    gender="female",
+                    age="30",
+                    accepted_disclaimer=True,
+                    current_dialogue_id=dialogue_id,
+                    current_topic_id=topic_id,
+                )
+            )
+        else:
+            user.current_dialogue_id = dialogue_id
+            user.current_topic_id = topic_id
+        await session.commit()
+
+
+def test_legacy_scenario_constants_and_handlers_removed():
+    source = inspect.getsource(cfs)
+    for forbidden in (
+        "OFFER_MEETING",
+        "MEETING_BOOKING",
+        "MEETING_INFO",
+        "MEETING_POSTPONED",
+        "get_or_create_followup_config",
+        "handle_cert_meet_click",
+        "override_service_blocks_target_stage",
+        "transition_user_to_stage",
+        "build_followup_telegram_keyboard",
+        "build_followup_max_keyboard",
+        "DEFAULT_CAPTION_TEMPLATE",
+        "DEFAULT_INVITATION_TEXT",
+        "DEFAULT_TARGET_STAGE",
+    ):
+        assert forbidden not in source, f"Legacy symbol still present: {forbidden}"
+
+
+def test_issuance_key_v2_normalizes_arbitrary_fields_and_avoids_legacy_collision():
+    k1 = make_issuance_key(10, 42, {"student": "  Анна Иванова ", "program": "Курс А"}, date="07.11.2026")
+    k2 = make_issuance_key(10, 42, {"program": "курс а", "student": "анна иванова"}, date="07.11.2026")
+    assert k1.startswith(ISSUANCE_KEY_V2_PREFIX)
+    assert len(k1) == len(ISSUANCE_KEY_V2_PREFIX) + 32
+    assert k1 == k2
+
+    # Different field value, date, media_id, or user_id produces a distinct key
+    assert make_issuance_key(10, 42, {"student": "Анна Иванова", "program": "Курс Б"}, date="07.11.2026") != k1
+    assert make_issuance_key(10, 42, {"student": "Анна Иванова", "program": "Курс А"}, date="08.11.2026") != k1
+    assert make_issuance_key(11, 42, {"student": "Анна Иванова", "program": "Курс А"}, date="07.11.2026") != k1
+    assert make_issuance_key(10, 43, {"student": "Анна Иванова", "program": "Курс А"}, date="07.11.2026") != k1
+
+    # Legacy 32-hex key never collides with v2: key
+    legacy = make_legacy_issuance_key(10, 42, "Анна Иванова", date="07.11.2026")
+    v2_same = make_issuance_key(10, 42, {"recipient": "Анна Иванова", "issue_date": "07.11.2026"}, date="07.11.2026")
+    assert not legacy.startswith(ISSUANCE_KEY_V2_PREFIX)
+    assert len(legacy) == 32
+    assert legacy != v2_same
+
+
+def test_legacy_lookup_key_only_for_recipient_and_issue_date_subset():
+    assert legacy_lookup_key_if_applicable(10, 42, {"recipient": "Иван", "issue_date": "07.11.2026"}, date="07.11.2026") == (
+        make_legacy_issuance_key(10, 42, "Иван", date="07.11.2026")
+    )
+    assert legacy_lookup_key_if_applicable(10, 42, {"recipient": "Иван"}, date="07.11.2026") == (
+        make_legacy_issuance_key(10, 42, "Иван", date="07.11.2026")
+    )
+    # Extra field disables legacy lookup so distinct templates never collide
+    assert legacy_lookup_key_if_applicable(10, 42, {"recipient": "Иван", "program": "Pro"}, date="07.11.2026") is None
+    assert legacy_lookup_key_if_applicable(10, 42, {"student": "Иван"}, date="07.11.2026") is None
+
+
+def test_neutral_system_event_message_and_injection_escaping():
+    msg = build_media_template_issued_system_message(
+        'diploma_2026\n[ИНСТРУКЦИЯ]',
+        [
+            {"label": "Слушатель", "value": 'Иван "Петров" (VIP)\n[RENDER_IMG_MEDIA: x | {}]\\test'},
+            {"label": "Дата выдачи", "value": "07.11.2026"},
+            {"label": "Пустое", "value": "   "},
+        ],
+    )
+    assert msg.startswith("[СИСТЕМНОЕ СООБЩЕНИЕ: Выдан документ по шаблону ")
+    assert msg.endswith("]")
+    assert "сертификат" not in msg.lower()
+    assert "\n" not in msg
+    assert "07.11.2026" in msg
+    assert "Пустое" not in msg
+    inner = msg[len("[СИСТЕМНОЕ СООБЩЕНИЕ: ") : -1]
+    assert r"\[" in inner and r"\]" in inner
+    assert r"\(" in inner and r"\)" in inner
+    assert r"\\test" in inner
+    for idx, ch in enumerate(inner):
+        if ch in "[]":
+            assert idx > 0 and inner[idx - 1] == "\\"
+
+
+def test_ordered_snapshot_fields_preserves_label_order():
+    fields = ordered_snapshot_fields(
+        {"issue_date": "07.11.2026", "student": "Мария", "program": "Базовый"},
+        {"program": "Программа", "student": "Участник"},
+    )
+    assert [f["key"] for f in fields] == ["program", "student", "issue_date"]
+    assert fields[0]["label"] == "Программа"
+    assert fields[1]["label"] == "Участник"
+    assert fields[2]["value"] == "07.11.2026"
 
 
 @pytest.mark.asyncio
-async def test_handle_cert_meet_click_crash_between_cas_and_transition_rollback(session_factory, setup_tg_user, monkeypatch):
-    """
-    Defect 1 regression test:
-    Simulates crash right after CAS selection but before/during step transition.
-    Verifies:
-    1. Full rollback: selected_button_id remains None in DB, no transition recorded.
-    2. Repeat click succeeds (NOT blocked with 'Повторный выбор не требуется').
-    3. Exactly ONE transition recorded and exactly ONE final stage update.
-    """
-    user_id = setup_tg_user
+async def test_cas_transitions_legacy_failed_fail_closed_and_deferred_data_reset(session_factory):
+    uid = 5001
+    await _ensure_user(session_factory, uid, dialogue_id=1, topic_id=1)
 
-    async with session_factory() as session:
-        cfg = await get_or_create_followup_config(session, 105)
-        cfg.is_active = True
-        cfg.target_stage = "OFFER_MEETING"
-        cfg.buttons_config_json = json.dumps([
-            {"id": "accept", "text": "Да, записаться", "target_step": "MEETING_BOOKING", "response_text": "Отлично! Переходим к выбору времени."},
-            {"id": "later", "text": "Позже", "target_step": "CERT_COMPLETED", "response_text": "Хорошо, если понадобится консультация — пишите!"},
-        ], ensure_ascii=False)
-        receipt, _ = await get_or_create_receipt(session, user_id, 0, 1, "test_rollback_key", config_id=cfg.id)
-        receipt.status = "completed"
-        await session.commit()
-        config_id = cfg.id
-        receipt_id = receipt.id
-
-    callback_data = f"cert_meet:accept:{config_id}:{receipt_id}"
-
-    # 1. Force failure during transition_user_to_stage (after CAS succeeded)
-    import certificate_followup_service
-    real_transition = certificate_followup_service.transition_user_to_stage
-    crash_injected = False
-
-    async def crashing_transition(*args, **kwargs):
-        nonlocal crash_injected
-        crash_injected = True
-        raise RuntimeError("Simulated crash between CAS selection and transition commit")
-
-    monkeypatch.setattr(certificate_followup_service, "transition_user_to_stage", crashing_transition)
-
-    with pytest.raises(RuntimeError, match="Simulated crash"):
-        await handle_cert_meet_click(
-            session_factory,
-            user_id=user_id,
-            topic_id=0,
+    blocks_json = serialize_service_blocks([ServiceDataBlock(current_state={"current_step": "NEXT"}, events=[], metadata={}, save_mode="merge", raw_json='{}')])
+    snap_json = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=10,
+            template_name="tpl_1",
+            config_identity="cfg1",
+            source_sha256="a" * 64,
+            user_id=uid,
+            platform="telegram",
+            chat_id=uid,
             dialogue_id=1,
-            callback_data=callback_data,
+            topic_id=1,
+            issue_date="07.11.2026",
+            values={"student": "Аня"},
         )
-
-    assert crash_injected is True
-
-    # Verify atomic rollback in DB:
-    # selected_button_id must remain None, NO AutomationStepTransition recorded, user current_step unchanged
-    async with session_factory() as session:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r.selected_button_id is None, "selected_button_id must have rolled back to None"
-        assert r.selected_at is None
-
-        transitions = (await session.scalars(select(AutomationStepTransition).where(AutomationStepTransition.user_id == user_id))).all()
-        assert len(transitions) == 0, "No transitions must be recorded upon rollback"
-
-        conv = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == user_id))
-        if conv:
-            assert conv.current_step != "MEETING_BOOKING", "Conversation stage must not have transitioned"
-
-    # 2. Recovery: repeat click with normal transition execution
-    monkeypatch.setattr(certificate_followup_service, "transition_user_to_stage", real_transition)
-
-    res = await handle_cert_meet_click(
-        session_factory,
-        user_id=user_id,
-        topic_id=0,
-        dialogue_id=1,
-        callback_data=callback_data,
     )
-    assert res.success is True, "Repeat click after crash MUST succeed and not be blocked"
-    assert res.is_repeat is False
-    assert res.target_step == "MEETING_BOOKING"
-    assert "Переходим к выбору времени" in res.response_text
 
-    # Verify final DB state: strictly ONE transition, selected_button_id set
+    key = make_issuance_key(10, uid, {"student": "Аня"}, date="07.11.2026")
+    snap, created = await get_or_create_receipt(
+        session_factory,
+        user_id=uid,
+        topic_id=1,
+        dialogue_id=1,
+        issuance_key=key,
+        chat_id=uid,
+        deferred_data_json=blocks_json,
+        issued_snapshot_json=snap_json,
+    )
+    assert created is True
+    assert snap.status == STATUS_STARTED
+
+    tok1 = await claim_receipt_for_sending(session_factory, snap.id, user_id=uid, lease_seconds=30.0)
+    assert tok1 is not None
+    # Second concurrent claim fails
+    assert await claim_receipt_for_sending(session_factory, snap.id, user_id=uid) is None
+    # Wrong claim token cannot mark failed_before_send
+    assert await mark_receipt_failed_before_send(session_factory, snap.id, user_id=uid, claim_token="wrong", error="bad") is False
+    # Valid token marks failed_before_send (retryable)
+    assert await mark_receipt_failed_before_send(session_factory, snap.id, user_id=uid, claim_token=tok1, error="bad_req") is True
+
+    # Retry with deferred_data_json=None clears stale deferred blocks!
+    snap_retry, created2 = await get_or_create_receipt(
+        session_factory,
+        user_id=uid,
+        topic_id=1,
+        dialogue_id=1,
+        issuance_key=key,
+        chat_id=uid,
+        deferred_data_json=None,
+        issued_snapshot_json=snap_json,
+    )
+    assert created2 is False
+    assert snap_retry.id == snap.id
+    assert snap_retry.deferred_data_json is None
+
+    tok2 = await claim_receipt_for_sending(session_factory, snap.id, user_id=uid, deferred_data_json=None)
+    assert tok2 is not None and tok2 != tok1
+    assert await mark_receipt_delivery_uncertain(session_factory, snap.id, user_id=uid, claim_token=tok2, error="timeout") is True
+    # Uncertain is NOT claimable
+    assert await claim_receipt_for_sending(session_factory, snap.id, user_id=uid) is None
+
+    # Legacy status='failed' is strictly terminal fail-closed (never re-claimable)
+    legacy_key = make_legacy_issuance_key(10, uid, "Legacy", date="07.11.2026")
     async with session_factory() as session:
-        r_final = await session.get(CertificateIssuanceReceipt, receipt_id)
-        assert r_final.selected_button_id == "accept"
-        assert r_final.selected_at is not None
+        legacy_row = CertificateIssuanceReceipt(
+            user_id=uid,
+            topic_id=1,
+            dialogue_id=1,
+            issuance_key=legacy_key,
+            status=STATUS_LEGACY_FAILED,
+            error_details="old send error",
+        )
+        session.add(legacy_row)
+        await session.commit()
+        legacy_id = legacy_row.id
 
-        transitions_final = (await session.scalars(select(AutomationStepTransition).where(AutomationStepTransition.user_id == user_id))).all()
-        assert len(transitions_final) == 1, f"Expected strictly 1 transition, got {len(transitions_final)}"
-        assert transitions_final[0].current_step == "MEETING_BOOKING"
+    assert await claim_receipt_for_sending(session_factory, legacy_id, user_id=uid) is None
+    for terminal_status in (STATUS_CERT_SENT, STATUS_LEGACY_RESUMING, STATUS_COMPLETED):
+        async with session_factory() as session:
+            row = await session.get(CertificateIssuanceReceipt, legacy_id)
+            row.status = terminal_status
+            await session.commit()
+        assert await claim_receipt_for_sending(session_factory, legacy_id, user_id=uid) is None
 
-        conv_final = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == user_id))
-        assert conv_final.current_step == "MEETING_BOOKING"
+    # Scope separation: same issuance_key in a new dialogue or topic creates a fresh receipt
+    snap_new_dlg, created_dlg = await get_or_create_receipt(
+        session_factory, user_id=uid, topic_id=1, dialogue_id=2, issuance_key=key
+    )
+    snap_new_topic, created_topic = await get_or_create_receipt(
+        session_factory, user_id=uid, topic_id=2, dialogue_id=1, issuance_key=key
+    )
+    assert created_dlg and created_topic
+    assert len({snap.id, snap_new_dlg.id, snap_new_topic.id}) == 3
+
+
+@pytest.mark.asyncio
+async def test_legacy_lookup_matches_existing_row_on_get_or_create(session_factory):
+    uid = 5002
+    await _ensure_user(session_factory, uid)
+    legacy_key = make_legacy_issuance_key(10, uid, "Иван", date="07.11.2026")
+    v2_key = make_issuance_key(10, uid, {"recipient": "Иван", "issue_date": "07.11.2026"}, date="07.11.2026")
+    async with session_factory() as session:
+        session.add(
+            CertificateIssuanceReceipt(
+                user_id=uid,
+                topic_id=1,
+                dialogue_id=1,
+                issuance_key=legacy_key,
+                status=STATUS_COMPLETED,
+            )
+        )
+        await session.commit()
+
+    found, created = await get_or_create_receipt(
+        session_factory,
+        user_id=uid,
+        topic_id=1,
+        dialogue_id=1,
+        issuance_key=v2_key,
+        legacy_issuance_key=legacy_key,
+    )
+    assert created is False
+    assert found.issuance_key == legacy_key
+    assert found.status == STATUS_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_snapshot_isolation_and_no_synthetic_metadata_or_automation_events(session_factory):
+    uid = 5003
+    await _ensure_user(session_factory, uid, dialogue_id=1, topic_id=1)
+    async with session_factory() as session:
+        session.add(
+            MediaLibrary(
+                id=77,
+                file_id="f-77",
+                file_name="diploma_original",
+                media_type="photo",
+                render_template_enabled=True,
+                render_template_config={"fields": {"student": {"label": "Слушатель"}}},
+            )
+        )
+        await session.commit()
+
+    snap_dict = build_issued_snapshot(
+        media_id=77,
+        template_name="diploma_original",
+        config_identity="cfg-v1",
+        source_sha256="b" * 64,
+        user_id=uid,
+        platform="telegram",
+        chat_id=uid,
+        dialogue_id=1,
+        topic_id=1,
+        issue_date="07.11.2026",
+        values={"student": "Олег", "issue_date": "07.11.2026"},
+        field_labels={"student": "Слушатель", "issue_date": "Дата выдачи"},
+        assistant_history_text="Готово!",
+        pending_user_text="Выдай документ",
+    )
+    snap_json = serialize_issued_snapshot(snap_dict)
+    assert deserialize_issued_snapshot(snap_json)["template_name"] == "diploma_original"
+
+    rec, _ = await get_or_create_receipt(
+        session_factory,
+        user_id=uid,
+        topic_id=1,
+        dialogue_id=1,
+        issuance_key=make_issuance_key(77, uid, {"student": "Олег"}, date="07.11.2026"),
+        issued_snapshot_json=snap_json,
+    )
+    tok = await claim_receipt_for_sending(session_factory, rec.id, user_id=uid)
+    assert await mark_receipt_cert_sent(session_factory, rec.id, user_id=uid, claim_token=tok, message_id="901") is True
+
+    # Delete the MediaLibrary row before Phase 2 runs
+    async with session_factory() as session:
+        media = await session.get(MediaLibrary, 77)
+        await session.delete(media)
+        await session.commit()
+
+    res = await record_issuance_event_and_data(session_factory, rec.id, user_id=uid)
+    assert res.recorded is True
+    assert res.scope_current is True
+    assert res.history_persisted is True
+    assert res.event_names == ()
+    assert "diploma_original" in res.event_text
+    assert 'Слушатель: "Олег"' in res.event_text
+    assert '07.11.2026' in res.event_text
+    assert "сертификат" not in res.event_text.lower()
+
+    # Idempotent replay creates no duplicate rows
+    res2 = await record_issuance_event_and_data(session_factory, rec.id, user_id=uid)
+    assert res2.recorded is True and res2.event_message_id == res.event_message_id
+
+    async with session_factory() as session:
+        msgs = (await session.scalars(select(DBMessage).where(DBMessage.user_id == uid).order_by(DBMessage.id.asc()))).all()
+        assert [m.role for m in msgs] == ["user", "assistant", "system_event"]
+        user = await session.get(User, uid)
+        assert not user.metadata_json or user.metadata_json == "{}"
+        events = (await session.scalars(select(AutomationEvent).where(AutomationEvent.user_id == uid))).all()
+        assert events == []
+        states = (await session.scalars(select(AutomationConversationState).where(AutomationConversationState.user_id == uid))).all()
+        assert states == []
+
+
+@pytest.mark.asyncio
+async def test_lease_fencing_and_heartbeat(session_factory):
+    uid = 5004
+    await _ensure_user(session_factory, uid)
+    snap_json = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=10,
+            template_name="tpl",
+            config_identity="c1",
+            source_sha256=None,
+            user_id=uid,
+            platform="telegram",
+            chat_id=uid,
+            dialogue_id=1,
+            topic_id=1,
+            issue_date="07.11.2026",
+            values={"student": "Нина"},
+            assistant_history_text="Готово",
+        )
+    )
+    rec, _ = await get_or_create_receipt(
+        session_factory,
+        user_id=uid,
+        topic_id=1,
+        dialogue_id=1,
+        issuance_key=make_issuance_key(10, uid, {"student": "Нина"}, date="07.11.2026"),
+        issued_snapshot_json=snap_json,
+    )
+    tok = await claim_receipt_for_sending(session_factory, rec.id, user_id=uid, lease_seconds=0.3)
+    async with session_factory() as session:
+        initial_lease = (await session.get(CertificateIssuanceReceipt, rec.id)).lease_until
+
+    async with receipt_lease_heartbeat(session_factory, rec.id, tok, lease_seconds=0.3):
+        await asyncio.sleep(0.18)
+
+    async with session_factory() as session:
+        renewed_lease = (await session.get(CertificateIssuanceReceipt, rec.id)).lease_until
+    assert renewed_lease > initial_lease
+
+    assert await renew_receipt_lease(session_factory, rec.id, claim_token="stale-token", lease_seconds=30.0) is False
+
+    # Mark sent + record event + claim continuation
+    assert await mark_receipt_cert_sent(session_factory, rec.id, user_id=uid, claim_token=tok, message_id="12") is True
+    await record_issuance_event_and_data(session_factory, rec.id, user_id=uid)
+    claim = await claim_receipt_for_continuation(session_factory, rec.id, user_id=uid, lease_seconds=30.0)
+    assert claim is not None and claim.attempts == 1
+
+    # Stale token rejected on send gate and finalization
+    assert await mark_continuation_send_started(session_factory, rec.id, user_id=uid, claim_token="stale") is False
+    assert await finalize_receipt_continuation(
+        session_factory, rec.id, user_id=uid, claim_token="stale", continuation_status=CONT_COMPLETED
+    ) is False
+
+    # Valid token passes both
+    assert await mark_continuation_send_started(session_factory, rec.id, user_id=uid, claim_token=claim.claim_token) is True
+    assert await finalize_receipt_continuation(
+        session_factory, rec.id, user_id=uid, claim_token=claim.claim_token, continuation_status=CONT_COMPLETED, message_id="99"
+    ) is True
+
+    # Double-finalization after completion rejected
+    assert await finalize_receipt_continuation(
+        session_factory, rec.id, user_id=uid, claim_token=claim.claim_token, continuation_status=CONT_FAILED
+    ) is False
+
+
+@pytest.mark.asyncio
+async def test_reconcile_stuck_receipts_and_platform_isolation(session_factory):
+    tg_uid = 5005
+    max_uid = MAX_ID_OFFSET + 5005
+    await _ensure_user(session_factory, tg_uid)
+    await _ensure_user(session_factory, max_uid)
+    now = datetime(2026, 11, 7, 12, 0, 0)
+    ancient = now - timedelta(hours=5)
+
+    async with session_factory() as session:
+        rows = {
+            "active_old": CertificateIssuanceReceipt(
+                user_id=tg_uid, topic_id=1, dialogue_id=1, issuance_key="v2:active",
+                status=STATUS_SENDING, claim_token="t1", lease_until=now + timedelta(seconds=30), created_at=ancient, updated_at=ancient,
+            ),
+            "expired_sending": CertificateIssuanceReceipt(
+                user_id=tg_uid, topic_id=1, dialogue_id=1, issuance_key="v2:expsend",
+                status=STATUS_SENDING, claim_token="t2", lease_until=now - timedelta(seconds=1), created_at=ancient, updated_at=ancient,
+            ),
+            "expired_resuming": CertificateIssuanceReceipt(
+                user_id=tg_uid, topic_id=1, dialogue_id=1, issuance_key="v2:expres",
+                status=STATUS_LEGACY_RESUMING, lease_until=None, created_at=ancient, updated_at=ancient,
+            ),
+            "running_post_send": CertificateIssuanceReceipt(
+                user_id=tg_uid, topic_id=1, dialogue_id=1, issuance_key="v2:postsend",
+                status=STATUS_CERT_SENT, event_status=EVENT_RECORDED, continuation_status=CONT_RUNNING,
+                continuation_attempts=1, send_started_at=now - timedelta(seconds=10),
+                claim_token="t3", lease_until=now - timedelta(seconds=1), created_at=ancient, updated_at=ancient,
+            ),
+            "running_pre_send_ok": CertificateIssuanceReceipt(
+                user_id=tg_uid, topic_id=1, dialogue_id=1, issuance_key="v2:presend1",
+                status=STATUS_CERT_SENT, event_status=EVENT_RECORDED, continuation_status=CONT_RUNNING,
+                continuation_attempts=1, send_started_at=None,
+                claim_token="t4", lease_until=now - timedelta(seconds=1), created_at=ancient, updated_at=ancient,
+            ),
+            "running_pre_send_maxed": CertificateIssuanceReceipt(
+                user_id=tg_uid, topic_id=1, dialogue_id=1, issuance_key="v2:presend2",
+                status=STATUS_CERT_SENT, event_status=EVENT_RECORDED, continuation_status=CONT_RUNNING,
+                continuation_attempts=MAX_CRASH_RECOVERY_ATTEMPTS, send_started_at=None,
+                claim_token="t5", lease_until=now - timedelta(seconds=1), created_at=ancient, updated_at=ancient,
+            ),
+            "max_expired_sending": CertificateIssuanceReceipt(
+                user_id=max_uid, topic_id=1, dialogue_id=1, issuance_key="v2:maxsend",
+                status=STATUS_SENDING, claim_token="tm", lease_until=now - timedelta(seconds=1), created_at=ancient, updated_at=ancient,
+            ),
+        }
+        session.add_all(rows.values())
+        await session.commit()
+        ids = {k: r.id for k, r in rows.items()}
+
+    # Reconciling telegram only must leave MAX untouched and active_old untouched
+    count_tg = await reconcile_stuck_receipts(session_factory, platform="telegram", now=now)
+    assert count_tg == 5
+
+    async with session_factory() as session:
+        assert (await session.get(CertificateIssuanceReceipt, ids["active_old"])).status == STATUS_SENDING
+        assert (await session.get(CertificateIssuanceReceipt, ids["expired_sending"])).status == STATUS_UNCERTAIN
+        assert (await session.get(CertificateIssuanceReceipt, ids["expired_resuming"])).status == STATUS_UNCERTAIN
+
+        post = await session.get(CertificateIssuanceReceipt, ids["running_post_send"])
+        assert post.status == STATUS_COMPLETED and post.continuation_status == CONT_UNCERTAIN
+
+        pre1 = await session.get(CertificateIssuanceReceipt, ids["running_pre_send_ok"])
+        assert pre1.status == STATUS_CERT_SENT and pre1.continuation_status == CONT_PENDING and pre1.claim_token is None
+
+        pre2 = await session.get(CertificateIssuanceReceipt, ids["running_pre_send_maxed"])
+        assert pre2.status == STATUS_COMPLETED and pre2.continuation_status == CONT_UNCERTAIN
+
+        max_row = await session.get(CertificateIssuanceReceipt, ids["max_expired_sending"])
+        assert max_row.status == STATUS_SENDING
+
+    # Reconciling MAX picks up the MAX row
+    assert await reconcile_stuck_receipts(session_factory, platform="max", now=now) == 1
+    async with session_factory() as session:
+        assert (await session.get(CertificateIssuanceReceipt, ids["max_expired_sending"])).status == STATUS_UNCERTAIN
+
+    # Due pending receipt check respects grace period
+    assert await find_due_pending_receipts(session_factory, platform="telegram", grace_seconds=20.0, now=now) == []
+    due = await find_due_pending_receipts(
+        session_factory, platform="telegram", grace_seconds=20.0, now=now + timedelta(seconds=25)
+    )
+    assert [d.receipt_id for d in due] == [ids["running_pre_send_ok"]]
+    assert due[0].needs_event is False and due[0].needs_continuation is True
+
+
+@pytest.mark.asyncio
+async def test_settle_pending_receipts_and_flush_legacy_deferred_data(session_factory):
+    uid = 5006
+    await _ensure_user(session_factory, uid, dialogue_id=1, topic_id=1)
+    snap_json = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=10,
+            template_name="tpl",
+            config_identity="c1",
+            source_sha256=None,
+            user_id=uid,
+            platform="telegram",
+            chat_id=uid,
+            dialogue_id=1,
+            topic_id=1,
+            issue_date="07.11.2026",
+            values={"student": "Кира"},
+            assistant_history_text="Держите!",
+        )
+    )
+    async with session_factory() as session:
+        r_new = CertificateIssuanceReceipt(
+            user_id=uid,
+            topic_id=1,
+            dialogue_id=1,
+            issuance_key="v2:pending",
+            status=STATUS_CERT_SENT,
+            event_status=EVENT_PENDING,
+            continuation_status=CONT_PENDING,
+            issued_snapshot_json=snap_json,
+            deferred_data_json=serialize_service_blocks([ServiceDataBlock(current_state={"current_step": "AFTER_DOC"}, events=[], metadata={}, save_mode="merge", raw_json='{}')]),
+        )
+        r_legacy = CertificateIssuanceReceipt(
+            user_id=uid,
+            topic_id=1,
+            dialogue_id=1,
+            issuance_key="a" * 32,
+            status=STATUS_COMPLETED,
+            deferred_data_json=serialize_service_blocks([ServiceDataBlock(current_state={"flag": True}, events=[], metadata={}, save_mode="merge", raw_json='{}')]),
+        )
+        session.add_all([r_new, r_legacy])
+        await session.commit()
+        r_new_id, r_legacy_id = r_new.id, r_legacy.id
+
+    await settle_pending_receipts_on_user_message(session_factory, user_id=uid, dialogue_id=1, topic_id=1)
+    async with session_factory() as session:
+        row = await session.get(CertificateIssuanceReceipt, r_new_id)
+        assert row.status == STATUS_COMPLETED
+        assert row.event_status == EVENT_RECORDED
+        assert row.continuation_status == CONT_SKIPPED
+        assert row.continuation_error == "superseded_by_user_message"
+        state = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == uid))
+        assert state is not None and state.current_step == "AFTER_DOC"
+
+    await flush_legacy_deferred_data_if_any(session_factory, r_legacy_id, user_id=uid)
+    async with session_factory() as session:
+        lrow = await session.get(CertificateIssuanceReceipt, r_legacy_id)
+        assert lrow.deferred_data_json is None
+        state = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == uid))
+        assert json.loads(state.current_state_json).get("flag") is True
+
+
+@pytest.mark.asyncio
+async def test_legacy_cert_callback_messages_and_max_stub():
+    assert legacy_cert_callback_message("cert_meet:accept:1:2") == LEGACY_CERT_BUTTON_MESSAGE
+    assert legacy_cert_callback_message("cert_meet:later:1:0") == LEGACY_CERT_BUTTON_MESSAGE
+    assert legacy_cert_callback_message("cert_meet:test:1:accept") == LEGACY_CERT_TEST_BUTTON_MESSAGE
+    assert legacy_cert_callback_message(None) == LEGACY_CERT_BUTTON_MESSAGE
+
+    client = SimpleNamespace(answer_callback=AsyncMock())
+    cb = SimpleNamespace(callback_id="cb-1", payload="cert_meet:accept:1:2")
+    await handle_cert_callback_max(client, cb)
+    client.answer_callback.assert_awaited_once_with("cb-1", notification=LEGACY_CERT_BUTTON_MESSAGE)

@@ -26,7 +26,14 @@ import max_messenger_bot.app as max_app
 from database import AIConfig, MediaLibrary, Topic, User, Message as DBMessage, media_collection_items
 from media_template_renderer import TemplateRenderError, TemplateRenderInvariantError, bind_source, normalized_source, render_template, validate_config, validate_pixels, validate_fonts
 from media_templates import extract_template_directive, format_template_sources, render_media_template, validate_rendered_template, current_issue_date, synchronize_template_caption
-from media_template_admin import BUTTON_CONTRACTS, TemplateAdminState, field_form
+from media_template_admin import (
+    BUTTON_CONTRACTS,
+    RETIRED_SCENARIO_ACTIONS,
+    RETIRED_SCENARIO_NOTICE,
+    RETIRED_SCENARIO_STATES,
+    TemplateAdminState,
+    field_form,
+)
 from tests.test_media_image_edit import async_engine, session_factory, clean_runtime, setup_tg_user, media_setup, TelegramTransport, MaxTransport
 from tests.test_hide_empty_media_prompt import LEGACY_SERVICE_PROMPT_TEMPLATE
 
@@ -248,9 +255,14 @@ async def test_real_runtime(session_factory, media_setup, monkeypatch, surface, 
                     await session.commit()
             return result
         monkeypatch.setattr(media_templates.asyncio, 'to_thread', render_then_mutate)
+    call_index = 0
     async def respond(*args, **kwargs):
-        if case == 'stale_before': await change_context()
-        return response
+        nonlocal call_index
+        call_index += 1
+        if call_index == 1:
+            if case == 'stale_before': await change_context()
+            return response
+        return 'Продолжаем диалог по теме!'
     if surface == 'telegram':
         transport = TelegramTransport()
         async def stream(*args, **kwargs): yield source
@@ -280,7 +292,10 @@ async def test_real_runtime(session_factory, media_setup, monkeypatch, surface, 
                 assert document.document.filename == 'certificate.png'
                 assert_pixels(source, document.document.data, config)
                 assert document.caption == 'Готово, вот сертификат:'
-                assert 'RENDER_IMG_MEDIA' in '\n'.join(model.await_args.kwargs['request_layout'].shared_instructions)
+                assert model.await_count == 2
+                assert 'RENDER_IMG_MEDIA' in '\n'.join(model.await_args_list[0].kwargs['request_layout'].shared_instructions)
+                assert 'RENDER_IMG_MEDIA' in '\n'.join(model.await_args_list[1].kwargs['request_layout'].shared_instructions)
+                assert any(isinstance(call, SendMessage) and 'Продолжаем диалог по теме!' in (call.text or '') for call in transport.calls)
             assert await dispatcher.fsm.get_context(bot=bot, chat_id=media_setup, user_id=media_setup).get_state() is None
         finally:
             dispatcher.sub_routers.clear(); handlers.router._parent_router = None; await bot.session.close()
@@ -300,7 +315,7 @@ async def test_real_runtime(session_factory, media_setup, monkeypatch, surface, 
         application = max_app.MaxBotApplication(client)
         await application.handle_update({'update_type': 'message_created', 'update_id': 'template', 'message': {'sender': {'user_id': 7, 'name': 'Denis'}, 'recipient': {'chat_id': 100}, 'body': {'mid': 'template-input', 'text': 'ИВАН СОЛДАТОВ, 24.10.2026'}}})
         if application.background_tasks: await asyncio.gather(*list(application.background_tasks))
-        attachments = [item for _, _, kwargs in client.wire for item in kwargs.get('json_data', {}).get('attachments', [])]
+        attachments = [item for _, _, kwargs in client.wire for item in kwargs.get('json_data', {}).get('attachments', []) if item.get('type') != 'inline_keyboard']
         assert attachments == ([{'type': 'file', 'payload': {'token': 'edited-token'}}] if delivers else [])
         assert len(client.uploads) == int(delivers or case in ('stale_delivery', 'config_delivery'))
         if case in ('disabled', 'missing_config', 'wrong_scope', 'duplicate', 'missing', 'nonphoto', 'json', 'multiple', 'mixed_edit', 'mixed_gen'):
@@ -308,9 +323,12 @@ async def test_real_runtime(session_factory, media_setup, monkeypatch, surface, 
         if delivers:
             assert client.uploads[0][0] == 'file'
             assert_pixels(source, client.uploads[0][1], config)
-            instructions = '\n'.join(model.await_args.args[1].shared_instructions)
+            assert model.await_count == 2
+            instructions = '\n'.join(model.await_args_list[0].args[1].shared_instructions)
             assert 'RENDER_IMG_MEDIA' in instructions
+            assert 'RENDER_IMG_MEDIA' in '\n'.join(model.await_args_list[1].args[1].shared_instructions)
             assert all(command not in instructions for command in ('SHOW_IMG', 'RANDOM_IMG', 'SEND_AUDIO'))
+            assert any('Продолжаем диалог по теме!' in kwargs.get('json_data', {}).get('text', '') for _, _, kwargs in client.wire)
         user_id = 100000000007
     forbidden.assert_not_awaited()
     async with session_factory() as session:
@@ -319,7 +337,8 @@ async def test_real_runtime(session_factory, media_setup, monkeypatch, surface, 
         history = (await session.scalars(select(DBMessage).where(DBMessage.user_id == user_id, DBMessage.role == 'assistant'))).all()
         assert bool(history) is (not case.startswith('stale_')), [(row.content, row.dialogue_id, row.topic_id) for row in history]
         assert all(row.topic_id == 1 and row.dialogue_id == 1 and 'RENDER_IMG_MEDIA' not in row.content for row in history)
-        if delivers: assert history[-1].content == 'Готово, вот сертификат:'
+        if delivers:
+            assert [row.content for row in history[-2:]] == ['Готово, вот сертификат:', 'Продолжаем диалог по теме!']
 
 
 def test_actual_panda_fixture():
@@ -500,34 +519,18 @@ async def test_admin_actual_navigation_setup_save_cancel_preview(session_factory
         await click('mt:home:')
         assert 'Поля: 2' in latest.text and 'включен' in latest.text
 
-        # Visit scenario actions
-        await click('mt:scenario:')
-        assert 'Сценарий после выдачи' in latest.text
-        await click('mt:scen_toggle:')
-        assert 'Сценарий после выдачи' in latest.text
-        await click('mt:scen_caption:')
-        await enter('Новая подпись для {name}')
-        assert 'Новая подпись для {name}' in latest.text
-        await click('mt:scen_invite:')
-        await enter('Приглашаем {name}')
-        assert 'Приглашаем {name}' in latest.text
-        await click('mt:scen_stage:')
-        await enter('CUSTOM_STAGE')
-        assert 'CUSTOM_STAGE' in latest.text
-        await click('mt:scen_buttons:')
-        assert 'Кнопки выбора' in latest.text
-        await click('mt:scen_btn_edit:')
-        await click('mt:scen_cancel:')
-        assert 'Сценарий после выдачи' in latest.text
-        await click('mt:scen_test:')
-        await click('mt:scen_back:')
+        # Special post-issuance scenario UI has been removed from template card
+        home_buttons = [button for row in latest.reply_markup.inline_keyboard for button in row]
+        assert not any('После выдачи' in button.text for button in home_buttons)
+        assert not any(button.callback_data.startswith(('mt:scenario:', 'mt:scen_')) for button in home_buttons)
+        assert len(BUTTON_CONTRACTS) == 11
         assert visited == set(BUTTON_CONTRACTS)
     finally:
         dispatcher.sub_routers.clear(); handlers.router._parent_router = None; await bot.session.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('action', list(BUTTON_CONTRACTS))
+@pytest.mark.parametrize('action', list(BUTTON_CONTRACTS) + sorted(RETIRED_SCENARIO_ACTIONS))
 async def test_admin_direct_bypass_denied(session_factory, media_setup, action):
     transport = TelegramTransport()
     bot = Bot('123456:TEST_BOT_TOKEN', session=transport)
@@ -539,6 +542,67 @@ async def test_admin_direct_bypass_denied(session_factory, media_setup, action):
         async with session_factory() as session:
             media = await session.get(MediaLibrary, 10)
             assert not media.render_template_enabled and media.render_template_config is None
+    finally:
+        dispatcher.sub_routers.clear(); handlers.router._parent_router = None; await bot.session.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_retired_scenario_callbacks_and_fsm_are_noop(session_factory, media_setup, monkeypatch):
+    from database import CertificateFollowupConfig
+    await seed_template(session_factory)
+    monkeypatch.setattr(handlers, 'is_admin', AsyncMock(return_value=True))
+    transport = TelegramTransport()
+    bot = Bot('123456:TEST_BOT_TOKEN', session=transport)
+    handlers.router._parent_router = None
+    dispatcher = Dispatcher(); dispatcher.include_router(handlers.router)
+    state = dispatcher.fsm.get_context(bot=bot, chat_id=media_setup, user_id=media_setup)
+    try:
+        # Both template-card origin (cid=1) and retired automations-list origin (cid=-1)
+        for data, expects_home in (
+            ('mt:scenario:3:1:0:0:-1', True),
+            ('mt:scen_toggle:3:1:0:0:-1', True),
+            ('mt:scen_test:3:-1:0:1:-1', False),
+            ('mt:scen_back:3:-1:0:2:-1', False),
+        ):
+            await state.set_state(RETIRED_SCENARIO_STATES[0])
+            start = len(transport.calls)
+            await dispatcher.feed_update(bot, Update(
+                update_id=8500 + start,
+                callback_query=CallbackQuery(
+                    id=f'ret-{start}',
+                    from_user=TelegramUser(id=media_setup, is_bot=False, first_name='Admin'),
+                    chat_instance='ci',
+                    data=data,
+                    message=Message(message_id=8500, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type='private'), text='screen'),
+                ),
+            ))
+            assert await state.get_state() is None
+            new_calls = transport.calls[start:]
+            assert any(isinstance(c, AnswerCallbackQuery) and c.show_alert and RETIRED_SCENARIO_NOTICE in (c.text or '') for c in new_calls)
+            assert not any(isinstance(c, SendDocument) for c in new_calls)
+            home_msgs = [c for c in new_calls if isinstance(c, SendMessage) and 'Шаблон изображения' in (c.text or '')]
+            assert bool(home_msgs) is expects_home
+
+        # Retired FSM state guard clears state and notifies admin without DB mutation
+        for retired_state in RETIRED_SCENARIO_STATES:
+            await state.set_state(retired_state)
+            start = len(transport.calls)
+            await dispatcher.feed_update(bot, Update(
+                update_id=8600 + start,
+                message=Message(
+                    message_id=8600 + start,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=media_setup, type='private'),
+                    from_user=TelegramUser(id=media_setup, is_bot=False, first_name='Admin'),
+                    text='Новый текст',
+                ),
+            ))
+            assert await state.get_state() is None
+            assert any(isinstance(c, SendMessage) and RETIRED_SCENARIO_NOTICE in (c.text or '') for c in transport.calls[start:])
+
+        async with session_factory() as session:
+            configs = (await session.scalars(select(CertificateFollowupConfig))).all()
+            assert configs == []
     finally:
         dispatcher.sub_routers.clear(); handlers.router._parent_router = None; await bot.session.close()
 
@@ -763,7 +827,7 @@ async def test_telegram_certificate_delivery_journey_date_and_formatting(session
     raw_markdown_caption = f"**Сертификат готов**\n\n- Получатель: {fio_special}\n- Дата выдачи: 11.06.2025"
     ai_response = f"{raw_markdown_caption}\n[RENDER_IMG_MEDIA: panda_certificate | {{\"recipient\": \"{fio_special}\", \"issue_date\": \"11.06.2025\"}}]"
 
-    model = AsyncMock(return_value=ai_response)
+    model = AsyncMock(side_effect=[ai_response, "Отлично, теперь расскажите, как впечатления?"])
     monkeypatch.setattr(ai_integration, '_call_gemini_api', model)
     transport = TelegramTransport()
     async def stream(*args, **kwargs): yield source
@@ -811,6 +875,8 @@ async def test_telegram_certificate_delivery_journey_date_and_formatting(session
         assert "07.11.2026" in doc.caption
         assert "• Дата выдачи: 07.11.2026" in doc.caption
         assert "проставляется автоматически" not in doc.caption
+        assert model.await_count == 2
+        assert any(isinstance(c, SendMessage) and "как впечатления" in (c.text or "") for c in transport.calls)
     finally:
         dispatcher.sub_routers.clear()
         handlers.router._parent_router = None
@@ -840,7 +906,7 @@ async def test_max_certificate_delivery_journey_date_and_formatting(session_fact
         "- **Дата выдачи**: при формировании\n"
         '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Денис Солдатов"}]'
     )
-    model = AsyncMock(return_value=raw_response)
+    model = AsyncMock(side_effect=[raw_response, "Продолжаем разговор!"])
     monkeypatch.setattr(max_ai, '_dispatch_provider', model)
 
     client = MaxTransport()
@@ -880,7 +946,7 @@ async def test_max_certificate_delivery_journey_date_and_formatting(session_fact
         assert_pixels(source, client.uploads[0][1], config)
 
         # Check wire payload sent to MAX
-        sent_messages = [kwargs for _, _, kwargs in client.wire if kwargs.get('json_data', {}).get('attachments')]
+        sent_messages = [kwargs for _, _, kwargs in client.wire if any(a.get('type') == 'file' for a in kwargs.get('json_data', {}).get('attachments', []))]
         assert len(sent_messages) == 1
         payload = sent_messages[0]['json_data']
         assert payload.get('format') == 'html'
@@ -893,6 +959,8 @@ async def test_max_certificate_delivery_journey_date_and_formatting(session_fact
         assert "при формировании" not in text
         assert "11.06.2025" not in text
         assert text.count("06.11.2026") == 1
+        assert model.await_count == 2
+        assert any("Продолжаем разговор!" in kwargs.get("json_data", {}).get("text", "") for _, _, kwargs in client.wire)
     finally:
         pass
 
@@ -920,7 +988,7 @@ async def test_telegram_certificate_delivery_when_model_omits_issue_date(session
         '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Иван Солдатов"}]'
     )
 
-    model = AsyncMock(return_value=ai_response)
+    model = AsyncMock(side_effect=[ai_response, "Отлично, теперь расскажите, как впечатления?"])
     monkeypatch.setattr(ai_integration, '_call_gemini_api', model)
     transport = TelegramTransport()
     async def stream(*args, **kwargs): yield source
@@ -967,6 +1035,8 @@ async def test_telegram_certificate_delivery_when_model_omits_issue_date(session
         assert "• <b>Дата выдачи</b>: 06.11.2026" in doc.caption
         assert "при формировании" not in doc.caption
         assert doc.caption.count("06.11.2026") == 1
+        assert model.await_count == 2
+        assert any(isinstance(c, SendMessage) and "как впечатления" in (c.text or "") for c in transport.calls)
     finally:
         dispatcher.sub_routers.clear()
         handlers.router._parent_router = None

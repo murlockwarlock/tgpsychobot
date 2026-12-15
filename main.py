@@ -161,6 +161,17 @@ def setup_scheduler(
     from ai_incident_manager import process_ai_incident_notifications
     scheduler.add_job(process_ai_incident_notifications, 'interval', seconds=15, args=(bot,), max_instances=1, coalesce=True)
     scheduler.add_job(process_pending_events, 'interval', minutes=1, args=(bot,), max_instances=1)
+    from handlers import process_pending_telegram_certificate_continuations
+    scheduler.add_job(
+        process_pending_telegram_certificate_continuations,
+        'interval',
+        seconds=30,
+        args=(bot,),
+        max_instances=1,
+        coalesce=True,
+        id="certificate_continuation_recovery",
+        name="certificate_continuation_recovery",
+    )
     scheduler.add_job(process_due_followups, 'interval', minutes=1, args=(followup_transports,), max_instances=1)
     scheduler.add_job(
         run_event_delivery_worker_cycle,

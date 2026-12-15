@@ -5,6 +5,7 @@ import html
 import re
 import tempfile
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from ..ai import AIServiceError, generate_image, get_ai_response, edit_image
 from ..api import MaxApiClient
+from ..identity import raw_max_user_id
 from ..models import extract_sent_message_id
 from ..formatting import markdown_to_html, split_text
 from ..keyboards import callback_button, disclaimer_keyboard, inline_keyboard, link_button, main_menu_row, response_buttons_keyboard
@@ -32,26 +34,35 @@ from ..legacy import (
 )
 from automation_engine import apply_service_data_blocks, persist_service_data_blocks
 from certificate_followup_service import (
-    CaptionRenderError,
-    apply_pending_deferred_data_if_any,
-    build_followup_max_keyboard,
-    claim_receipt_for_invitation,
-    complete_followup_delivery,
-    get_followup_config,
+    CLAIMABLE_SEND_STATUSES,
+    CONT_COMPLETED,
+    CONT_FAILED,
+    CONT_PENDING,
+    CONT_SKIPPED,
+    CONT_UNCERTAIN,
+    CONTINUATION_FAILED_USER_MESSAGE,
+    DEFAULT_LEASE_SECONDS,
+    EVENT_RECORDED,
+    PendingReceiptWork,
+    STATUS_CERT_SENT,
+    STATUS_COMPLETED,
+    build_issued_snapshot,
+    claim_receipt_for_continuation,
+    claim_receipt_for_sending,
+    finalize_receipt_continuation,
+    flush_legacy_deferred_data_if_any,
     get_or_create_receipt,
+    legacy_lookup_key_if_applicable,
     make_issuance_key,
+    mark_continuation_send_started,
     mark_receipt_cert_sent,
-    mark_receipt_completed,
-    mark_receipt_failed,
-    mark_receipt_sending_cert,
-    mark_receipt_uncertain,
-    override_service_blocks_target_stage,
-    render_caption,
-    render_caption_safe,
-    render_invitation,
-    resume_pending_certificate_followup,
+    mark_receipt_delivery_uncertain,
+    mark_receipt_failed_before_send,
+    receipt_lease_heartbeat,
+    record_issuance_event_and_data,
+    serialize_issued_snapshot,
     serialize_service_blocks,
-    transition_user_to_stage,
+    settle_pending_receipts_on_user_message,
 )
 from ..storage import MaxContentMedia, StateStore
 from ..time_utils import utc_now
@@ -141,10 +152,13 @@ def _response_buttons_keyboard(response_buttons: list[list[ResponseButton]] | No
 
 async def _send_ai_text(
     client: MaxApiClient,
-    chat_id: int,
+    chat_id: int | None,
     thinking_message_id: str | None,
     chunks: list[str],
     response_buttons: list[list[ResponseButton]] | None = None,
+    *,
+    user_id: int | None = None,
+    raise_on_error: bool = False,
 ) -> tuple[str | None, bool]:
     main_menu_kb = _response_buttons_keyboard(response_buttons)
     chunks = [c for c in chunks if c.strip()]
@@ -155,6 +169,8 @@ async def _send_ai_text(
             except Exception:
                 pass
         return None, False
+
+    send_target: dict = {"chat_id": chat_id} if chat_id is not None else {"user_id": raw_max_user_id(user_id)} if user_id is not None else {"chat_id": chat_id}
 
     if len(chunks) == 1:
         if thinking_message_id:
@@ -167,13 +183,17 @@ async def _send_ai_text(
                 return None, bool(response_buttons)
             except Exception as exc:
                 log.warning("Failed to edit thinking message %s into text: %s", thinking_message_id, exc)
+                if raise_on_error:
+                    raise
                 return thinking_message_id, False
         else:
             try:
-                await client.send_message(chat_id=chat_id, text=chunks[0], attachments=main_menu_kb)
+                await client.send_message(text=chunks[0], attachments=main_menu_kb, **send_target)
                 return None, bool(response_buttons)
             except Exception as exc:
                 log.warning("Failed to send text chunk: %s", exc)
+                if raise_on_error:
+                    raise
                 return None, False
 
     if thinking_message_id:
@@ -186,6 +206,8 @@ async def _send_ai_text(
             thinking_message_id = None
         except Exception as exc:
             log.warning("Failed to edit thinking message %s into first chunk: %s", thinking_message_id, exc)
+            if raise_on_error:
+                raise
             return thinking_message_id, False
         remaining_chunks = chunks[1:]
     else:
@@ -196,9 +218,11 @@ async def _send_ai_text(
         is_last = (i == len(remaining_chunks) - 1)
         kb = main_menu_kb if is_last else None
         try:
-            await client.send_message(chat_id=chat_id, text=chunk, attachments=kb)
+            await client.send_message(text=chunk, attachments=kb, **send_target)
         except Exception as exc:
             log.warning("Failed to send chunk %s: %s", i + 1, exc)
+            if raise_on_error:
+                raise
             all_sent = False
             break
 
@@ -1000,235 +1024,418 @@ async def _transition_localized_image_progress_status(
     return await _transition_image_progress_status(client, chat_id, status_text, reusable_mid=reusable_mid)
 
 
-async def _deliver_media_template(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=None):
+@dataclass(frozen=True)
+class MaxMediaDelivery:
+    continuation_receipt_id: int | None = None
+
+
+@dataclass(frozen=True)
+class MaxKickoffOutcome:
+    status: str  # 'delivered', 'scope_changed', 'suppressed_template', 'lease_lost', 'failed_before_send', 'failed_uncertain'
+    message_id: str | None = None
+    error: str | None = None
+
+
+async def _settle_max_pending_receipts(user_id: int, dialogue_id: int | None = None, topic_id: int | None = None) -> None:
+    try:
+        eff_dialogue_id = dialogue_id
+        eff_topic_id = topic_id
+        if eff_dialogue_id is None:
+            async with async_session_maker() as session:
+                user = await session.get(User, user_id)
+                if not user:
+                    return
+                eff_dialogue_id = user.current_dialogue_id
+                eff_topic_id = user.current_topic_id
+        if eff_dialogue_id is None:
+            return
+        await settle_pending_receipts_on_user_message(
+            async_session_maker,
+            user_id=user_id,
+            dialogue_id=eff_dialogue_id,
+            topic_id=eff_topic_id,
+        )
+    except Exception as settle_err:
+        log.debug("settle_pending_receipts_on_user_message error ignored on MAX: %s", settle_err)
+
+
+async def _resolve_max_delivery_chat_id(user_id: int, chat_id: int | None) -> int | None:
+    if chat_id is not None:
+        return chat_id
+    from ..storage import MaxState
+    try:
+        async with async_session_maker() as session:
+            row = await session.get(MaxState, user_id)
+            if row is not None and row.chat_id is not None:
+                return int(row.chat_id)
+    except Exception:
+        pass
+    return None
+
+
+async def _run_max_certificate_continuation(
+    client: MaxApiClient,
+    chat_id: int | None,
+    user_id: int,
+    receipt_id: int,
+    states: StateStore | None = None,
+    *,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
+) -> str:
+    """Claim and execute a single canonical hidden AI continuation turn on MAX."""
+    claim = await claim_receipt_for_continuation(
+        async_session_maker,
+        receipt_id,
+        user_id=user_id,
+        lease_seconds=lease_seconds,
+    )
+    if claim is None:
+        return "skipped"
+
+    effective_chat_id = await _resolve_max_delivery_chat_id(user_id, chat_id if chat_id is not None else claim.chat_id)
+
+    send_gated = False
+
+    async def _gate_send() -> bool:
+        nonlocal send_gated
+        ok = await mark_continuation_send_started(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+        )
+        if ok:
+            send_gated = True
+        return ok
+
+    try:
+        async with receipt_lease_heartbeat(
+            async_session_maker,
+            claim.receipt_id,
+            claim.claim_token,
+            lease_seconds=lease_seconds,
+        ):
+            outcome = await run_hidden_ai_kickoff(
+                client,
+                effective_chat_id,
+                user_id,
+                claim.event_text,
+                expected_dialogue_id=claim.dialogue_id,
+                expected_topic_id=claim.topic_id,
+                states=states,
+                exclude_message_id=claim.event_message_id,
+                allow_media_template_render=False,
+                track_user_activity=False,
+                suppress_error_message=True,
+                before_send_hook=_gate_send,
+            )
+    except Exception as exc:
+        log.exception("MAX continuation execution raised user_id=%s receipt_id=%s", user_id, receipt_id)
+        outcome = MaxKickoffOutcome("failed_uncertain" if send_gated else "failed_before_send", error=str(exc))
+
+    status = (
+        outcome.status
+        if isinstance(outcome, MaxKickoffOutcome)
+        else ("failed_uncertain" if send_gated else "failed_before_send")
+    )
+    msg_id = outcome.message_id if isinstance(outcome, MaxKickoffOutcome) else None
+    err = outcome.error if isinstance(outcome, MaxKickoffOutcome) else "Unexpected kickoff return"
+
+    if status == "delivered":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_COMPLETED,
+            message_id=msg_id,
+        )
+        return "delivered"
+    if status == "scope_changed":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_SKIPPED,
+            error="skipped_scope_changed",
+        )
+        return "skipped"
+    if status == "suppressed_template":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_SKIPPED,
+            error=err or "suppressed_template_directive",
+        )
+        return "skipped"
+    if status == "lease_lost":
+        log.warning("MAX continuation lost lease before send user_id=%s receipt_id=%s", user_id, receipt_id)
+        return "lease_lost"
+    if status == "failed_uncertain":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_UNCERTAIN,
+            error=err,
+        )
+        return "uncertain"
+
+    finalized = await finalize_receipt_continuation(
+        async_session_maker,
+        claim.receipt_id,
+        user_id=user_id,
+        claim_token=claim.claim_token,
+        continuation_status=CONT_FAILED,
+        error=err,
+    )
+    if finalized and await media_edit_context_is_current(async_session_maker, user_id, claim.dialogue_id, claim.topic_id):
+        try:
+            target = {"chat_id": effective_chat_id} if effective_chat_id is not None else {"user_id": raw_max_user_id(user_id)}
+            await client.send_message(text=CONTINUATION_FAILED_USER_MESSAGE, **target)
+        except Exception as notify_err:
+            log.warning("Could not send MAX continuation failure notice user_id=%s: %s", user_id, notify_err)
+    return "failed"
+
+
+async def recover_max_certificate_receipt(
+    client: MaxApiClient,
+    item: PendingReceiptWork,
+    states: StateStore | None = None,
+) -> None:
+    """Recover pending Phase 2 event/DATA and/or Phase 3 continuation for one MAX receipt."""
+    if item.needs_event:
+        ev_res = await record_issuance_event_and_data(
+            async_session_maker,
+            item.receipt_id,
+            user_id=item.user_id,
+        )
+        if not ev_res.recorded or not ev_res.scope_current:
+            return
+    if item.needs_continuation:
+        await _run_max_certificate_continuation(
+            client,
+            item.chat_id,
+            item.user_id,
+            item.receipt_id,
+            states=states,
+        )
+
+
+async def _deliver_media_template(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=None) -> MaxMediaDelivery:
     async def current():
         return await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id)
     if not await current():
-        return True
+        return MaxMediaDelivery()
     directive, clean = extract_template_directive(response)
     try:
         if directive is None:
             raise TemplateRenderError('Не удалось распознать запрос на заполнение шаблона.')
-        rendered = await render_media_template(directive, session_factory=async_session_maker, user_id=user_id, dialogue_id=dialogue_id, topic_id=topic_id, max_client=client)
+        rendered = await render_media_template(
+            directive,
+            session_factory=async_session_maker,
+            user_id=user_id,
+            dialogue_id=dialogue_id,
+            topic_id=topic_id,
+            max_client=client,
+        )
         if not rendered or not await current():
-            return True
+            return MaxMediaDelivery()
         await validate_rendered_template(async_session_maker, rendered, topic_id)
 
-        # Check if CertificateFollowupConfig is active for this template
-        async with async_session_maker() as session:
-            scen_cfg = await get_followup_config(session, rendered.media_id)
-
-        if scen_cfg is not None and scen_cfg.is_active:
-            from event_service import get_user_tx_lock
-            async with get_user_tx_lock(user_id):
-                recipient_str = str((rendered.values or {}).get("recipient") or "")
-                issuance_key = make_issuance_key(rendered.media_id, user_id, recipient_str, rendered.actual_issue_date)
-
-                serialized_deferred = serialize_service_blocks(deferred_service_blocks)
-                async with async_session_maker() as session:
-                    receipt, is_new = await get_or_create_receipt(
-                        session,
-                        user_id,
-                        topic_id or 0,
-                        dialogue_id,
-                        issuance_key,
-                        config_id=scen_cfg.id,
-                        deferred_data_json=serialized_deferred,
-                    )
-                    receipt_status = receipt.status
-                    receipt_id = receipt.id
-                    await session.commit()
-
-                if receipt_status == "completed":
-                    log.info("MAX certificate already delivered and completed for user %s, key %s", user_id, issuance_key)
-                    await apply_pending_deferred_data_if_any(
-                        async_session_maker,
-                        receipt_id,
-                        scen_cfg,
-                        user_id,
-                        topic_id or 0,
-                        dialogue_id,
-                    )
-                    return True
-                if receipt_status in ("uncertain", "sending_cert"):
-                    log.warning("MAX certificate issuance receipt is %s for user_id=%s, skipping blind retry.", receipt_status, user_id)
-                    if receipt_status == "sending_cert":
-                        async with async_session_maker() as session:
-                            await mark_receipt_uncertain(session, receipt_id, "Previous process interrupted during sending_cert; automatic repeat prevented.")
-                    return True
-
-                async with async_session_maker() as session:
-                    user = await session.get(User, user_id)
-                user_context = {
-                    'name': (user.name if user else None) or recipient_str or '',
-                    'fio': recipient_str or (user.name if user else '') or '',
-                    'date': rendered.actual_issue_date or '',
-                }
-
-                if receipt_status == "cert_sent":
-                    # Requirement 4: Atomic CAS claim for invitation delivery
-                    async with async_session_maker() as session:
-                        claimed = await claim_receipt_for_invitation(session, receipt_id, user_id=user_id)
-                    if not claimed:
-                        log.info("MAX invitation claimed concurrently for receipt %s", receipt_id)
-                        return True
-
-                    invite_text = render_invitation(scen_cfg.invitation_text, user_context)
-                    max_kb = build_followup_max_keyboard(scen_cfg, receipt_id=receipt_id)
-                    try:
-                        sent_invite = await client.send_message(chat_id=chat_id, text=invite_text, attachments=max_kb)
-                    except Exception as inv_err:
-                        async with async_session_maker() as session:
-                            await mark_receipt_uncertain(session, receipt_id, str(inv_err))
-                        raise
-
-                    inv_msg_id = extract_sent_message_id(sent_invite) or (
-                        str(sent_invite) if sent_invite and not isinstance(sent_invite, (dict, list)) else None
-                    )
-                    await complete_followup_delivery(
-                        async_session_maker,
-                        receipt_id=receipt_id,
-                        invitation_message_id=inv_msg_id,
-                        scen_cfg=scen_cfg,
-                        user_id=user_id,
-                        topic_id=topic_id or 0,
-                        dialogue_id=dialogue_id,
-                        deferred_blocks=deferred_service_blocks,
-                    )
-                    await save_ai_message(user_id, invite_text, dialogue_id=dialogue_id, topic_id=topic_id, require_current_scope=True)
-                    return True
-
-                # Phase 1: Upload and deliver certificate (safe caption rendering without silent slicing)
-                # Requirement 7: Explicit caption validation before sending; reject if instructions cannot be preserved
-                try:
-                    caption_text, _ = render_caption_safe(scen_cfg.caption_template, user_context, max_limit=1024)
-                except CaptionRenderError as c_err:
-                    log.error("MAX certificate caption validation failed for user %s: %s", user_id, c_err)
-                    async with async_session_maker() as session:
-                        await mark_receipt_failed(session, receipt_id, str(c_err))
-                    raise TemplateRenderError(f"Ошибка подписи сертификата: {c_err}") from c_err
-
-                # Requirement 3 & Defect 2: Set persistent in-flight state 'sending_cert' via atomic CAS BEFORE external API call
-                async with async_session_maker() as session:
-                    claimed = await mark_receipt_sending_cert(session, receipt_id, user_id=user_id)
-                if not claimed:
-                    log.info("MAX certificate sending already claimed concurrently for receipt %s", receipt_id)
-                    return True
-
-                try:
-                    with tempfile.NamedTemporaryFile(suffix='.png') as temporary:
-                        temporary.write(rendered.image_bytes)
-                        temporary.flush()
-                        upload = await client.upload_file('file', temporary.name)
-                    token = upload.get('token') or upload.get('fileId') or upload.get('id')
-                    if not isinstance(token, str) or not token:
-                        raise TemplateRenderError('Не удалось отправить заполненный шаблон.')
-                    sent_cert = await client.send_media_attachment(chat_id=chat_id, media_type='file', token=token, caption=caption_text)
-                except (asyncio.TimeoutError, TimeoutError) as to_err:
-                    async with async_session_maker() as session:
-                        await mark_receipt_uncertain(session, receipt_id, str(to_err))
-                    raise
-                except Exception as send_err:
-                    async with async_session_maker() as session:
-                        await mark_receipt_uncertain(session, receipt_id, str(send_err))
-                    raise
-
-                if not await current():
-                    return True
-
-                cert_msg_id = extract_sent_message_id(sent_cert) or (
-                    str(sent_cert) if sent_cert and not isinstance(sent_cert, (dict, list)) else None
-                )
-                async with async_session_maker() as session:
-                    await mark_receipt_cert_sent(
-                        session,
-                        receipt_id,
-                        message_id=cert_msg_id,
-                        config_id=scen_cfg.id,
-                        deferred_data_json=serialized_deferred,
-                    )
-
-                # Phase 2: Deliver Message 2 (Invitation + MAX buttons)
-                # Requirement 4: Atomic CAS claim for Phase 2 invitation
-                async with async_session_maker() as session:
-                    claimed = await claim_receipt_for_invitation(session, receipt_id, user_id=user_id)
-                if not claimed:
-                    log.info("MAX Phase 2 invitation claimed concurrently for receipt %s", receipt_id)
-                    await save_ai_message(user_id, caption_text, dialogue_id=dialogue_id, topic_id=topic_id, require_current_scope=True)
-                    return True
-
-                invite_text = render_invitation(scen_cfg.invitation_text, user_context)
-                max_kb = build_followup_max_keyboard(scen_cfg, receipt_id=receipt_id)
-                try:
-                    sent_invite = await client.send_message(chat_id=chat_id, text=invite_text, attachments=max_kb)
-                except Exception as inv_err:
-                    log.error("MAX certificate delivered, but invitation failed user_id=%s: %s", user_id, inv_err)
-                    async with async_session_maker() as session:
-                        await mark_receipt_uncertain(session, receipt_id, str(inv_err))
-                    await save_ai_message(user_id, caption_text, dialogue_id=dialogue_id, topic_id=topic_id, require_current_scope=True)
-                    return True
-
-                inv_msg_id = extract_sent_message_id(sent_invite) or (
-                    str(sent_invite) if sent_invite and not isinstance(sent_invite, (dict, list)) else None
-                )
-                # Requirement 5: Complete delivery and persist DATA without window
-                await complete_followup_delivery(
-                    async_session_maker,
-                    receipt_id=receipt_id,
-                    invitation_message_id=inv_msg_id,
-                    scen_cfg=scen_cfg,
-                    user_id=user_id,
-                    topic_id=topic_id or 0,
-                    dialogue_id=dialogue_id,
-                    deferred_blocks=deferred_service_blocks,
-                )
-
-                await save_ai_message(user_id, f"{caption_text}\n\n{invite_text}", dialogue_id=dialogue_id, topic_id=topic_id, require_current_scope=True)
-                return True
-
-        # Legacy fallback delivery
-        with tempfile.NamedTemporaryFile(suffix='.png') as temporary:
-            temporary.write(rendered.image_bytes)
-            temporary.flush()
-            upload = await client.upload_file('file', temporary.name)
-        token = upload.get('token') or upload.get('fileId') or upload.get('id')
-        if not isinstance(token, str) or not token:
-            raise TemplateRenderError('Не удалось отправить заполненный шаблон.')
-        if not await current():
-            return True
-        await validate_rendered_template(async_session_maker, rendered, topic_id)
-        if not await current():
-            return True
-        clean, buttons = extract_response_buttons(clean)
+        clean, _buttons = extract_response_buttons(clean)
         clean = synchronize_template_caption(clean, rendered.actual_issue_date)
         max_caption = markdown_to_html(clean) if clean else ""
         if max_caption:
             max_caption = split_text(max_caption, 1024)[0]
-        await client.send_media_attachment(chat_id=chat_id, media_type='file', token=token, caption=max_caption or 'certificate.png')
-        if deferred_service_blocks:
-            await persist_service_data_blocks(
-                async_session_maker,
+        assistant_history_text = clean or '[Шаблон изображения]'
+
+        issuance_key = make_issuance_key(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+        legacy_key = legacy_lookup_key_if_applicable(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+        serialized_deferred = serialize_service_blocks(deferred_service_blocks)
+        serialized_snapshot = serialize_issued_snapshot(
+            build_issued_snapshot(
+                media_id=rendered.media_id,
+                template_name=rendered.file_name,
+                config_identity=rendered.config_identity,
+                source_sha256=rendered.source_sha256,
                 user_id=user_id,
+                platform="max",
+                chat_id=chat_id,
                 dialogue_id=dialogue_id,
                 topic_id=topic_id,
-                blocks=deferred_service_blocks,
-                apply_fn=apply_service_data_blocks,
+                issue_date=rendered.actual_issue_date,
+                values=rendered.values,
+                field_labels=rendered.field_labels,
+                assistant_history_text=assistant_history_text,
             )
-        await save_ai_message(user_id, clean or '[Шаблон изображения]', dialogue_id=dialogue_id, topic_id=topic_id, require_current_scope=True)
+        )
+
+        receipt, _ = await get_or_create_receipt(
+            async_session_maker,
+            user_id=user_id,
+            topic_id=topic_id,
+            dialogue_id=dialogue_id,
+            issuance_key=issuance_key,
+            legacy_issuance_key=legacy_key,
+            chat_id=chat_id,
+            deferred_data_json=serialized_deferred,
+            issued_snapshot_json=serialized_snapshot,
+        )
+
+        if receipt.status == STATUS_COMPLETED:
+            log.info("MAX template document already delivered and completed for user %s, key %s", user_id, issuance_key)
+            await flush_legacy_deferred_data_if_any(async_session_maker, receipt.id, user_id=user_id)
+            return MaxMediaDelivery()
+
+        if receipt.status == STATUS_CERT_SENT:
+            log.info("MAX template document already delivered (cert_sent) for user %s, receipt=%s", user_id, receipt.id)
+            scope_ok = True
+            if receipt.event_status != EVENT_RECORDED:
+                try:
+                    ev_res = await record_issuance_event_and_data(async_session_maker, receipt.id, user_id=user_id)
+                    scope_ok = bool(ev_res.recorded and ev_res.scope_current)
+                except Exception as ev_err:
+                    log.exception(
+                        "Failed to record event/DATA for already-sent MAX receipt=%s user_id=%s; recovery will retry: %s",
+                        receipt.id,
+                        user_id,
+                        ev_err,
+                    )
+                    scope_ok = False
+            cont_id = receipt.id if scope_ok and receipt.continuation_status in (None, CONT_PENDING) else None
+            return MaxMediaDelivery(continuation_receipt_id=cont_id)
+
+        if receipt.status not in CLAIMABLE_SEND_STATUSES:
+            log.warning(
+                "MAX template issuance receipt %s is in non-claimable status=%s for user_id=%s; skipping repeat send.",
+                receipt.id,
+                receipt.status,
+                user_id,
+            )
+            return MaxMediaDelivery()
+
+        # Upload and re-validate BEFORE claiming sending_cert (upload does not deliver to chat)
+        try:
+            with tempfile.NamedTemporaryFile(suffix='.png') as temporary:
+                temporary.write(rendered.image_bytes)
+                temporary.flush()
+                upload = await client.upload_file('file', temporary.name)
+            token = upload.get('token') or upload.get('fileId') or upload.get('id')
+            if not isinstance(token, str) or not token:
+                raise TemplateRenderError('Не удалось отправить заполненный шаблон.')
+            if not await current():
+                await mark_receipt_failed_before_send(
+                    async_session_maker,
+                    receipt.id,
+                    user_id=user_id,
+                    claim_token=None,
+                    error="Scope changed before MAX attachment delivery.",
+                )
+                return MaxMediaDelivery()
+            await validate_rendered_template(async_session_maker, rendered, topic_id)
+            if not await current():
+                await mark_receipt_failed_before_send(
+                    async_session_maker,
+                    receipt.id,
+                    user_id=user_id,
+                    claim_token=None,
+                    error="Scope changed after MAX template re-validation.",
+                )
+                return MaxMediaDelivery()
+        except Exception as prep_err:
+            await mark_receipt_failed_before_send(
+                async_session_maker,
+                receipt.id,
+                user_id=user_id,
+                claim_token=None,
+                error=str(prep_err),
+            )
+            raise
+
+        claim_token = await claim_receipt_for_sending(
+            async_session_maker,
+            receipt.id,
+            user_id=user_id,
+            chat_id=chat_id,
+            deferred_data_json=serialized_deferred,
+            issued_snapshot_json=serialized_snapshot,
+        )
+        if not claim_token:
+            log.info("MAX template sending already claimed concurrently for receipt %s", receipt.id)
+            return MaxMediaDelivery()
+
+        try:
+            async with receipt_lease_heartbeat(async_session_maker, receipt.id, claim_token):
+                sent_cert = await client.send_media_attachment(
+                    chat_id=chat_id,
+                    media_type='file',
+                    token=token,
+                    caption=max_caption or 'certificate.png',
+                )
+        except Exception as send_err:
+            await mark_receipt_delivery_uncertain(
+                async_session_maker,
+                receipt.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                error=str(send_err),
+            )
+            raise
+
+        cert_msg_id = extract_sent_message_id(sent_cert) or (
+            str(sent_cert) if sent_cert and not isinstance(sent_cert, (dict, list)) else None
+        )
+        try:
+            await mark_receipt_cert_sent(
+                async_session_maker,
+                receipt.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                message_id=cert_msg_id,
+                chat_id=chat_id,
+            )
+        except Exception as mark_err:
+            log.exception(
+                "MAX template document delivered (receipt=%s, user_id=%s, message_id=%s), "
+                "but mark_receipt_cert_sent failed; leaving fail-closed for lease expiry: %s",
+                receipt.id,
+                user_id,
+                cert_msg_id,
+                mark_err,
+            )
+            return MaxMediaDelivery()
+
+        try:
+            ev_res = await record_issuance_event_and_data(async_session_maker, receipt.id, user_id=user_id)
+        except Exception as ev_err:
+            log.exception(
+                "MAX template document delivered (receipt=%s, user_id=%s), but recording event/DATA failed; recovery will retry: %s",
+                receipt.id,
+                user_id,
+                ev_err,
+            )
+            return MaxMediaDelivery()
+
+        return MaxMediaDelivery(continuation_receipt_id=receipt.id if ev_res.scope_current else None)
     except Exception as exc:
         if await current():
             text = str(exc) if isinstance(exc, (TemplateRenderError, MediaSourceError)) else 'Не удалось заполнить шаблон изображения.'
             await client.send_message(chat_id=chat_id, text=text)
             await save_ai_message(user_id, text, dialogue_id=dialogue_id, topic_id=topic_id, require_current_scope=True)
-    return True
+        return MaxMediaDelivery()
 
 
-async def _deliver_media_edit(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=None):
+async def _deliver_media_edit(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=None) -> MaxMediaDelivery | None:
     if re.search(r'\bRENDER_IMG_MEDIA\b', response, re.I):
         return await _deliver_media_template(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=deferred_service_blocks)
     directive, clean_text = extract_media_edit_directive(response)
     if directive is None and clean_text == response.strip():
-        return False
+        return None
 
     async def current():
         return await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id)
@@ -1309,19 +1516,7 @@ async def _execute_ai_dialogue_turn(
     if topic_phrase:
         final_prompt = f"{prompt_text}\n\nКонтекст для ответа: {topic_phrase}"
 
-    # Requirement 1: Pass actual chat_id from incoming message
-    try:
-        await resume_pending_certificate_followup(
-            client,
-            user_id=user_id,
-            topic_id=request_topic_id or 0,
-            dialogue_id=request_dialogue_id or 1,
-            session_maker=async_session_maker,
-            platform="max",
-            chat_id=chat_id,
-        )
-    except Exception as resume_err:
-        log.debug("resume_pending_certificate_followup error ignored on MAX: %s", resume_err)
+    await _settle_max_pending_receipts(user_id, request_dialogue_id, request_topic_id)
 
     try:
         resp_capture = {}
@@ -1334,7 +1529,7 @@ async def _execute_ai_dialogue_turn(
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ")
 
-        if await _deliver_media_edit(
+        media_delivery = await _deliver_media_edit(
             client,
             chat_id,
             user_id,
@@ -1342,9 +1537,19 @@ async def _execute_ai_dialogue_turn(
             request_dialogue_id,
             request_topic_id,
             deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
-        ):
+        )
+        if media_delivery:
             if thinking_message_id:
                 await client.delete_message(thinking_message_id)
+                thinking_message_id = None
+            if isinstance(media_delivery, MaxMediaDelivery) and media_delivery.continuation_receipt_id is not None:
+                await _run_max_certificate_continuation(
+                    client,
+                    chat_id,
+                    user_id,
+                    media_delivery.continuation_receipt_id,
+                    states=states,
+                )
             return
 
         should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
@@ -1516,6 +1721,7 @@ async def _execute_ai_dialogue_turn(
 
 async def run_ai_dialogue(client: MaxApiClient, chat_id: int, user_id: int, prompt_text: str, states: StateStore | None = None) -> None:
     log.info("AI dialogue requested user_id=%s chat_id=%s", user_id, chat_id)
+    await _settle_max_pending_receipts(user_id)
     user_msg = await save_user_message(user_id, prompt_text)
     exclude_message_id = user_msg.id if user_msg else None
     await _execute_ai_dialogue_turn(
@@ -1564,14 +1770,19 @@ async def retry_ai_dialogue(
 
 async def run_hidden_ai_kickoff(
     client: MaxApiClient,
-    chat_id: int,
+    chat_id: int | None,
     user_id: int,
     synthetic_prompt: str,
     expected_dialogue_id: int | None = None,
     expected_topic_id: int | None = None,
     states: StateStore | None = None,
     exclude_message_id: int | None = None,
-) -> None:
+    *,
+    allow_media_template_render: bool = True,
+    track_user_activity: bool = True,
+    suppress_error_message: bool = False,
+    before_send_hook: object = None,
+) -> MaxKickoffOutcome:
     log.info(
         "Hidden AI kickoff requested user_id=%s chat_id=%s expected_d=%s expected_t=%s",
         user_id,
@@ -1579,26 +1790,43 @@ async def run_hidden_ai_kickoff(
         expected_dialogue_id,
         expected_topic_id,
     )
+    send_target: dict = {"chat_id": chat_id} if chat_id is not None else {"user_id": raw_max_user_id(user_id)}
+    is_continuation_turn = not allow_media_template_render
+    send_started = False
+
+    async def _enter_send_gate() -> bool:
+        nonlocal send_started
+        if send_started:
+            return True
+        if callable(before_send_hook):
+            if not await before_send_hook():
+                return False
+        send_started = True
+        return True
+
     # Pre-call validation
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
         if not user:
-            return
+            return MaxKickoffOutcome("scope_changed")
         if expected_dialogue_id is not None and user.current_dialogue_id != expected_dialogue_id:
             log.info("Pre-call drop: dialogue_id mismatch (user=%s, expected=%s)", user.current_dialogue_id, expected_dialogue_id)
-            return
+            return MaxKickoffOutcome("scope_changed")
         if expected_topic_id is not None and user.current_topic_id != expected_topic_id:
             log.info("Pre-call drop: topic_id mismatch (user=%s, expected=%s)", user.current_topic_id, expected_topic_id)
-            return
+            return MaxKickoffOutcome("scope_changed")
         if expected_topic_id is None and user.current_topic_id is not None:
             log.info("Pre-call drop: expected main (None) but user.current_topic_id=%s", user.current_topic_id)
-            return
+            return MaxKickoffOutcome("scope_changed")
 
-    thinking = await client.send_message(
-        chat_id=chat_id,
-        text=await localized_system_text(user_id, "ui.ai.thinking", "🤖 Думаю..."),
-    )
-    thinking_message_id = extract_sent_message_id(thinking)
+    # Avoid emitting a persistent thinking message before before_send_hook fencing on continuation turns.
+    thinking_message_id = None
+    if not is_continuation_turn:
+        thinking = await client.send_message(
+            text=await localized_system_text(user_id, "ui.ai.thinking", "🤖 Думаю..."),
+            **send_target,
+        )
+        thinking_message_id = extract_sent_message_id(thinking)
 
     topic_phrase = None
     if expected_topic_id:
@@ -1614,6 +1842,7 @@ async def run_hidden_ai_kickoff(
             final_prompt,
             exclude_message_id=exclude_message_id,
             response_capture=resp_capture,
+            track_user_activity=track_user_activity,
         )
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ")
@@ -1622,7 +1851,7 @@ async def run_hidden_ai_kickoff(
         async with async_session_maker() as session:
             db_user = await session.get(User, user_id)
             if not db_user:
-                return
+                return MaxKickoffOutcome("scope_changed")
             if expected_dialogue_id is not None and db_user.current_dialogue_id != expected_dialogue_id:
                 log.info("Post-call drop: dialogue_id mismatch (user=%s, expected=%s)", db_user.current_dialogue_id, expected_dialogue_id)
                 if thinking_message_id:
@@ -1630,7 +1859,7 @@ async def run_hidden_ai_kickoff(
                         await client.delete_message(thinking_message_id)
                     except Exception:
                         pass
-                return
+                return MaxKickoffOutcome("scope_changed")
             if expected_topic_id is not None and db_user.current_topic_id != expected_topic_id:
                 log.info("Post-call drop: topic_id mismatch (user=%s, expected=%s)", db_user.current_topic_id, expected_topic_id)
                 if thinking_message_id:
@@ -1638,7 +1867,7 @@ async def run_hidden_ai_kickoff(
                         await client.delete_message(thinking_message_id)
                     except Exception:
                         pass
-                return
+                return MaxKickoffOutcome("scope_changed")
             if expected_topic_id is None and db_user.current_topic_id is not None:
                 log.info("Post-call drop: expected main (None) but user.current_topic_id=%s", db_user.current_topic_id)
                 if thinking_message_id:
@@ -1646,41 +1875,95 @@ async def run_hidden_ai_kickoff(
                         await client.delete_message(thinking_message_id)
                     except Exception:
                         pass
-                return
+                return MaxKickoffOutcome("scope_changed")
 
-        if await _deliver_media_edit(
-            client,
-            chat_id,
-            user_id,
-            response_text,
-            expected_dialogue_id,
-            expected_topic_id,
-            deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
-        ):
+        if is_continuation_turn and re.search(r'\bRENDER_IMG_MEDIA\b', response_text, re.I):
             if thinking_message_id:
-                await client.delete_message(thinking_message_id)
-            return
+                try:
+                    await client.delete_message(thinking_message_id)
+                except Exception:
+                    pass
+                thinking_message_id = None
+            log.warning(
+                "Suppressed unexpected RENDER_IMG_MEDIA directive during MAX continuation turn "
+                "user_id=%s dialogue_id=%s topic_id=%s",
+                user_id,
+                expected_dialogue_id,
+                expected_topic_id,
+            )
+            return MaxKickoffOutcome(
+                "suppressed_template",
+                error="Suppressed unexpected RENDER_IMG_MEDIA directive during continuation turn",
+            )
+
+        if is_continuation_turn and re.search(r'\bEDIT_IMG_MEDIA\b', response_text, re.I):
+            if chat_id is None or not await _enter_send_gate():
+                if thinking_message_id:
+                    try:
+                        await client.delete_message(thinking_message_id)
+                    except Exception:
+                        pass
+                return MaxKickoffOutcome("lease_lost" if chat_id is not None else "failed_before_send", error="MAX chat_id unavailable for EDIT_IMG_MEDIA" if chat_id is None else None)
+
+        if chat_id is not None:
+            media_delivery = await _deliver_media_edit(
+                client,
+                chat_id,
+                user_id,
+                response_text,
+                expected_dialogue_id,
+                expected_topic_id,
+                deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
+            )
+            if media_delivery:
+                if thinking_message_id:
+                    try:
+                        await client.delete_message(thinking_message_id)
+                    except Exception:
+                        pass
+                    thinking_message_id = None
+                if isinstance(media_delivery, MaxMediaDelivery) and media_delivery.continuation_receipt_id is not None:
+                    await _run_max_certificate_continuation(
+                        client,
+                        chat_id,
+                        user_id,
+                        media_delivery.continuation_receipt_id,
+                        states=states,
+                    )
+                return MaxKickoffOutcome("delivered")
+
+        if not await _enter_send_gate():
+            if thinking_message_id:
+                try:
+                    await client.delete_message(thinking_message_id)
+                except Exception:
+                    pass
+            return MaxKickoffOutcome("lease_lost")
+
         should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
         await save_ai_message(user_id, response_without_test_directive, dialogue_id=expected_dialogue_id, topic_id=expected_topic_id)
 
         if should_start_test:
             clean_text = (response_without_test_directive or "").strip()
             text_to_send = markdown_to_html(clean_text) if clean_text else "Запускаю тест."
+            sent_mid = thinking_message_id
             if thinking_message_id:
                 await client.edit_message(thinking_message_id, text=text_to_send)
                 thinking_message_id = None
             else:
-                await client.send_message(chat_id=chat_id, text=text_to_send)
-            from .tests import start_test
+                sent = await client.send_message(text=text_to_send, **send_target)
+                sent_mid = extract_sent_message_id(sent)
+            if chat_id is not None:
+                from .tests import start_test
 
-            await start_test(client, chat_id, user_id, states)
-            return
+                await start_test(client, chat_id, user_id, states)
+            return MaxKickoffOutcome("delivered", message_id=sent_mid)
 
         clean_response_text, response_buttons = extract_response_buttons(response_without_test_directive)
 
         # Check for image generation directive GEN_IMG: [...] or [IMG: ...]
         img_match = re.search(r"GEN_IMG:\s*\[(.*?)\]|\[IMG:\s*(.*?)\]", clean_response_text, re.DOTALL)
-        if img_match:
+        if img_match and chat_id is not None:
             img_prompt = (img_match.group(1) or img_match.group(2) or "").strip()
             clean_text = re.sub(r"GEN_IMG:\s*\[.*?\]|\[IMG:\s*.*?\]", "", clean_response_text, flags=re.DOTALL).strip()
             buttons_sent = False
@@ -1773,13 +2056,22 @@ async def run_hidden_ai_kickoff(
                     )
                 except Exception as exc:
                     log.warning("Failed to deliver kickoff fallback response buttons: %s", exc)
-            return
+            return MaxKickoffOutcome("delivered")
 
         if not clean_response_text and response_buttons:
             clean_response_text = await localized_system_text(user_id, "ui.ai.choose_action", "Выберите действие:")
         html_text = markdown_to_html(clean_response_text)
         chunks = split_text(html_text)
-        thinking_message_id, _ = await _send_ai_text(client, chat_id, thinking_message_id, chunks, response_buttons)
+        used_mid = thinking_message_id
+        thinking_message_id, _ = await _send_ai_text(
+            client,
+            chat_id,
+            thinking_message_id,
+            chunks,
+            response_buttons,
+            user_id=user_id,
+            raise_on_error=is_continuation_turn,
+        )
         if thinking_message_id:
             try:
                 await client.delete_message(thinking_message_id)
@@ -1787,8 +2079,16 @@ async def run_hidden_ai_kickoff(
                 pass
             thinking_message_id = None
         log.info("Hidden AI kickoff completed user_id=%s chat_id=%s chunks=%s", user_id, chat_id, len(chunks))
+        return MaxKickoffOutcome("delivered", message_id=used_mid)
     except AIServiceError as exc:
         log.exception("AIServiceError: %s", exc)
+        if suppress_error_message:
+            if thinking_message_id:
+                try:
+                    await client.delete_message(thinking_message_id)
+                except Exception:
+                    pass
+            return MaxKickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(exc))
         error_text = await localized_system_text(
             user_id,
             "ui.ai.service_unavailable.max",
@@ -1798,9 +2098,17 @@ async def run_hidden_ai_kickoff(
             await client.edit_message(thinking_message_id, text=error_text)
             thinking_message_id = None
         else:
-            await client.send_message(chat_id=chat_id, text=error_text)
-    except Exception:
+            await client.send_message(text=error_text, **send_target)
+        return MaxKickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(exc))
+    except Exception as exc:
         log.exception("Unexpected bot dialogue failure user_id=%s chat_id=%s", user_id, chat_id)
+        if suppress_error_message:
+            if thinking_message_id:
+                try:
+                    await client.delete_message(thinking_message_id)
+                except Exception:
+                    pass
+            return MaxKickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(exc))
         error_text = await localized_system_text(
             user_id,
             "ui.ai.internal_failed",
@@ -1810,7 +2118,8 @@ async def run_hidden_ai_kickoff(
             await client.edit_message(thinking_message_id, text=error_text)
             thinking_message_id = None
         else:
-            await client.send_message(chat_id=chat_id, text=error_text)
+            await client.send_message(text=error_text, **send_target)
+        return MaxKickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(exc))
 
 
 def _extract_ai_directive_payload(text: str, directive: str) -> tuple[str | None, str]:
@@ -1831,6 +2140,7 @@ async def run_ai_dialogue_with_image(client: MaxApiClient, chat_id: int, user_id
 
     log.info("AI vision requested user_id=%s chat_id=%s", user_id, chat_id)
     prompt = caption or "Опиши это изображение подробно."
+    await _settle_max_pending_receipts(user_id)
     user_msg = await save_user_message(user_id, f"[Изображение] {prompt}")
     user_msg_id = getattr(user_msg, "id", None) if user_msg else None
     request_dialogue_id = getattr(user_msg, 'dialogue_id', None)
@@ -1850,19 +2160,38 @@ async def run_ai_dialogue_with_image(client: MaxApiClient, chat_id: int, user_id
     )
 
     try:
+        resp_capture = {}
         response_text = await analyze_image(
             user_id,
             image_bytes,
             prompt,
             exclude_message_id=user_msg_id,
             execution_context=execution_context,
+            response_capture=resp_capture,
         )
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ при анализе изображения")
 
-        if await _deliver_media_edit(client, chat_id, user_id, response_text, request_dialogue_id, request_topic_id):
+        media_delivery = await _deliver_media_edit(
+            client,
+            chat_id,
+            user_id,
+            response_text,
+            request_dialogue_id,
+            request_topic_id,
+            deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
+        )
+        if media_delivery:
             if thinking_message_id:
                 await client.delete_message(thinking_message_id)
+                thinking_message_id = None
+            if isinstance(media_delivery, MaxMediaDelivery) and media_delivery.continuation_receipt_id is not None:
+                await _run_max_certificate_continuation(
+                    client,
+                    chat_id,
+                    user_id,
+                    media_delivery.continuation_receipt_id,
+                )
             return
         edit_prompt, clean_text = _extract_ai_directive_payload(response_text, "EDIT_IMG")
         gen_prompt, clean_text = _extract_ai_directive_payload(clean_text, "GEN_IMG")

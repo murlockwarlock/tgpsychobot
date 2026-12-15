@@ -3607,6 +3607,7 @@ async def analyze_image(
     activity_tracker: ActivityTracker | None = None,
     exclude_message_id: int | None = None,
     execution_context: VisionExecutionContext | None = None,
+    response_capture: dict | None = None,
 ) -> str:
     """Analyze image with the configured vision provider."""
     async with async_session_maker() as session:
@@ -4749,7 +4750,10 @@ async def analyze_image(
     invalid_data_blocks = extraction.invalid_count
     if invalid_data_blocks:
         log.warning("Vision AI returned %s invalid DATA block(s) for user %s", invalid_data_blocks, user_id)
-    if service_blocks:
+    has_media_template = bool(re.search(r'\bRENDER_IMG_MEDIA\b', visible_text, re.I))
+    if has_media_template and response_capture is not None:
+        response_capture["deferred_service_blocks"] = service_blocks
+    if service_blocks and (not has_media_template or response_capture is None):
         try:
             await persist_service_data_blocks(
                 async_session_maker,

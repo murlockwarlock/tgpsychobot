@@ -1643,15 +1643,45 @@ def _migrate_certificate_followup(sync_conn):
     CertificateIssuanceReceipt.__table__.create(sync_conn, checkfirst=True)
     inspector = inspect(sync_conn)
     if inspector.has_table('certificate_issuance_receipts'):
+        ts_type = 'TIMESTAMP' if getattr(sync_conn.dialect, 'name', '') == 'postgresql' else 'DATETIME'
         cols = {column['name'] for column in inspector.get_columns('certificate_issuance_receipts')}
-        if 'config_id' not in cols:
-            sync_conn.execute(text('ALTER TABLE certificate_issuance_receipts ADD COLUMN config_id INTEGER'))
-        if 'deferred_data_json' not in cols:
-            sync_conn.execute(text('ALTER TABLE certificate_issuance_receipts ADD COLUMN deferred_data_json TEXT'))
-        if 'selected_button_id' not in cols:
-            sync_conn.execute(text('ALTER TABLE certificate_issuance_receipts ADD COLUMN selected_button_id VARCHAR(64)'))
-        if 'selected_at' not in cols:
-            sync_conn.execute(text('ALTER TABLE certificate_issuance_receipts ADD COLUMN selected_at DATETIME'))
+        additive_columns = (
+            ('config_id', 'INTEGER'),
+            ('deferred_data_json', 'TEXT'),
+            ('selected_button_id', 'VARCHAR(64)'),
+            ('selected_at', ts_type),
+            ('chat_id', 'BIGINT'),
+            ('issued_snapshot_json', 'TEXT'),
+            ('event_status', 'VARCHAR(32)'),
+            ('event_message_id', 'INTEGER'),
+            ('event_recorded_at', ts_type),
+            ('continuation_status', 'VARCHAR(32)'),
+            ('continuation_message_id', 'VARCHAR(64)'),
+            ('continuation_attempts', 'INTEGER NOT NULL DEFAULT 0'),
+            ('continuation_error', 'TEXT'),
+            ('claim_token', 'VARCHAR(64)'),
+            ('lease_until', ts_type),
+            ('send_started_at', ts_type),
+            ('updated_at', ts_type),
+        )
+        added_updated_at = 'updated_at' not in cols
+        for col_name, col_type in additive_columns:
+            if col_name not in cols:
+                sync_conn.execute(text(f'ALTER TABLE certificate_issuance_receipts ADD COLUMN {col_name} {col_type}'))
+        if added_updated_at:
+            sync_conn.execute(
+                text(
+                    'UPDATE certificate_issuance_receipts '
+                    'SET updated_at = COALESCE(completed_at, created_at) '
+                    'WHERE updated_at IS NULL'
+                )
+            )
+        sync_conn.execute(
+            text(
+                'CREATE INDEX IF NOT EXISTS idx_cert_receipt_lease '
+                'ON certificate_issuance_receipts (status, lease_until)'
+            )
+        )
 
 
 def _migrate_bot_system_messages(sync_conn):
@@ -3073,7 +3103,7 @@ class AIIncidentNotificationModel(Base):
 # ============================================================================
 
 class CertificateFollowupConfig(Base):
-    """Configuration for post-certificate 2-message dialogue continuation."""
+    """Deprecated legacy table retained for FK compatibility and safe rollback."""
     __tablename__ = 'certificate_followup_configs'
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -3090,13 +3120,16 @@ class CertificateFollowupConfig(Base):
 
 class CertificateIssuanceReceipt(Base):
     """
-    Receipt for certificate delivery & followup scenario execution.
-    Guarantees idempotency and two-phase commit safety.
+    Durable receipt for deterministic media template issuance.
+    Separates three phases: document delivery (status), server event & deferred DATA
+    recording (event_status), and automatic AI continuation (continuation_status),
+    guarded by claim_token / lease_until / send_started_at fencing.
     """
     __tablename__ = 'certificate_issuance_receipts'
     __table_args__ = (
         UniqueConstraint('user_id', 'topic_id', 'dialogue_id', 'issuance_key', name='uq_cert_issuance_receipt'),
         Index('idx_cert_receipt_status', 'user_id', 'status'),
+        Index('idx_cert_receipt_lease', 'status', 'lease_until'),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -3104,15 +3137,30 @@ class CertificateIssuanceReceipt(Base):
     topic_id = Column(Integer, nullable=False, default=0)
     dialogue_id = Column(Integer, nullable=False)
     issuance_key = Column(String(128), nullable=False)
-    status = Column(String(32), default='started', nullable=False)  # 'started', 'sending_cert', 'cert_sent', 'resuming_invite', 'completed', 'failed', 'uncertain'
+    # Delivery phase: 'started', 'sending_cert', 'failed_before_send', 'failed' (legacy, non-retryable),
+    # 'uncertain' (document delivery uncertain), 'cert_sent', 'resuming_invite' (legacy), 'completed'
+    status = Column(String(32), default='started', nullable=False)
     config_id = Column(Integer, ForeignKey('certificate_followup_configs.id', ondelete='SET NULL'), nullable=True)
+    chat_id = Column(BigInteger, nullable=True)
     certificate_message_id = Column(String(64), nullable=True)
-    invitation_message_id = Column(String(64), nullable=True)
+    invitation_message_id = Column(String(64), nullable=True)  # legacy
     deferred_data_json = Column(Text, nullable=True)
-    selected_button_id = Column(String(64), nullable=True)
-    selected_at = Column(DateTime, nullable=True)
+    issued_snapshot_json = Column(Text, nullable=True)
+    event_status = Column(String(32), nullable=True)  # None, 'pending', 'recorded'
+    event_message_id = Column(Integer, nullable=True)
+    event_recorded_at = Column(DateTime, nullable=True)
+    continuation_status = Column(String(32), nullable=True)  # None, 'pending', 'running', 'completed', 'failed', 'uncertain', 'skipped'
+    continuation_message_id = Column(String(64), nullable=True)
+    continuation_attempts = Column(Integer, default=0, server_default=text('0'), nullable=False)
+    continuation_error = Column(Text, nullable=True)
+    claim_token = Column(String(64), nullable=True)
+    lease_until = Column(DateTime, nullable=True)
+    send_started_at = Column(DateTime, nullable=True)
+    selected_button_id = Column(String(64), nullable=True)  # legacy
+    selected_at = Column(DateTime, nullable=True)  # legacy
     error_details = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
     completed_at = Column(DateTime, nullable=True)
 
 
