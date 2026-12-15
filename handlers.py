@@ -675,7 +675,10 @@ async def handle_compact_model_callback(callback: CallbackQuery, state: FSMConte
 
     await callback.answer(f"✅ Модель изменена на {normalized_model}")
     if channel == "chat" and getattr(callback, "message", None):
-        await _render_provider_model_settings(callback, provider)
+        if picker_return == "admin_ai_main_chat":
+            await open_main_chat_settings(callback, answer=False)
+        else:
+            await _render_provider_model_settings(callback, provider)
     elif channel == "fallback" and getattr(callback, "message", None):
         await _render_text_fallback(callback)
     elif channel == "vision_fallback" and getattr(callback, "message", None):
@@ -7147,7 +7150,14 @@ async def open_vision_fallback_model_picker(callback: CallbackQuery):
 
 
 @router.callback_query(F.data == "admin_ai_main_chat")
-async def open_main_chat_settings(callback: CallbackQuery):
+async def open_main_chat_settings(
+    callback: CallbackQuery,
+    state: FSMContext | None = None,
+    *,
+    answer: bool = True,
+):
+    if state is not None and (await state.get_data()).get("model_picker_return"):
+        await state.update_data(model_picker_return=None)
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
     provider, model = _active_chat_model_scope(config) if config else (PROVIDER_GEMINI, get_default_model(PROVIDER_GEMINI))
@@ -7162,7 +7172,8 @@ async def open_main_chat_settings(callback: CallbackQuery):
         reply_markup=builder.as_markup(),
         parse_mode="HTML",
     )
-    await callback.answer()
+    if answer:
+        await callback.answer()
 
 
 @router.callback_query(F.data == "admin_ai_main_chat_provider")
@@ -7196,24 +7207,102 @@ async def set_main_chat_provider(callback: CallbackQuery):
 
 
 @router.callback_query(F.data == "admin_ai_main_chat_model")
-async def open_main_chat_model_picker(callback: CallbackQuery):
+async def open_main_chat_model_picker(callback: CallbackQuery, state: FSMContext | None = None):
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
     if not config:
         await callback.answer("Ошибка: конфигурация ИИ не найдена.", show_alert=True)
         return
     provider, current = _active_chat_model_scope(config)
+    if provider == PROVIDER_PERPLEXITY:
+        await callback.message.edit_text(
+            "Выберите модель основного чата (Perplexity).\n"
+            "Выберите категорию: пресеты поиска или прямые модели.",
+            reply_markup=kb.perplexity_category_keyboard(
+                channel="chat",
+                back_callback="admin_ai_main_chat",
+                presets_callback="ai_ppx_mc_presets",
+                models_callback="ai_ppx_mc_models:0",
+            ),
+        )
+        if state is not None:
+            await state.update_data(model_picker_return="admin_ai_main_chat")
+        await callback.answer()
+        return
+
     models = get_selectable_models(provider, channel="chat")
     info = MODELS_INFO.get(provider, {})
-    builder = InlineKeyboardBuilder()
-    for model in models:
-        builder.button(text=info.get(model, {"name": model})["name"], callback_data=f"admin_ai_main_chat_set_model_{provider}_{model}")
-    builder.button(text="⬅️ Назад", callback_data="admin_ai_main_chat")
-    builder.adjust(1)
     await callback.message.edit_text(
         f"Выберите модель основного чата ({provider}):",
-        reply_markup=builder.as_markup(),
+        reply_markup=kb.model_selection_keyboard(
+            provider,
+            {model: info.get(model, {"name": model, "desc": "Доступная модель."}) for model in models},
+            channel="chat",
+            back_callback="admin_ai_main_chat",
+            current_model=current,
+        ),
     )
+    if state is not None:
+        await state.update_data(model_picker_return="admin_ai_main_chat")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ai_ppx_mc_presets")
+async def show_perplexity_main_chat_presets(callback: CallbackQuery, state: FSMContext | None = None):
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    current_model = _provider_model_scope(config, PROVIDER_PERPLEXITY, channel="chat")[1] if config else None
+    heading = (
+        "⚡ <b>Пресеты поиска Perplexity для основного чата</b>:\n"
+        "Выберите желаемый уровень детализации поиска:\n"
+    )
+    for mode in PERPLEXITY_MODES:
+        info = PERPLEXITY_MODE_INFO.get(mode, {})
+        heading += f"▪️ <b>{info.get('name', mode)}</b>: {info.get('desc', '')}\n"
+    await callback.message.edit_text(
+        heading,
+        reply_markup=kb.perplexity_presets_keyboard(
+            current_model=current_model,
+            channel="chat",
+            back_callback="admin_ai_main_chat_model",
+        ),
+    )
+    if state is not None:
+        await state.update_data(model_picker_return="admin_ai_main_chat")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ai_ppx_mc_models:"))
+async def show_perplexity_main_chat_models(callback: CallbackQuery, state: FSMContext | None = None):
+    page_str = callback.data.split(":", 1)[1]
+    try:
+        page = int(page_str)
+    except ValueError:
+        page = 0
+
+    await refresh_perplexity_catalog()
+    catalog_state = get_perplexity_catalog_state()
+    models = list(catalog_state.models)
+
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    current_model = _provider_model_scope(config, PROVIDER_PERPLEXITY, channel="chat")[1] if config else None
+
+    heading = "🤖 <b>Прямые модели Perplexity для основного чата:</b>"
+    await callback.message.edit_text(
+        heading,
+        reply_markup=kb.perplexity_models_keyboard(
+            current_model=current_model,
+            models=models,
+            page=page,
+            page_size=10,
+            channel="chat",
+            back_callback="admin_ai_main_chat_model",
+            callback_prefix="ai_ppx_mc_models:",
+        ),
+    )
+    if state is not None:
+        await state.update_data(model_picker_return="admin_ai_main_chat")
     await callback.answer()
 
 
@@ -7239,7 +7328,7 @@ async def set_main_chat_model(callback: CallbackQuery):
         setattr(config, field, normalized)
         await session.commit()
     await callback.answer(f"✅ Модель: {normalized}")
-    await open_main_chat_settings(callback)
+    await open_main_chat_settings(callback, answer=False)
 
 
 @router.callback_query(F.data == "admin_ai_common")
@@ -8091,9 +8180,11 @@ def _provider_pricing_footer(provider: str, provider_models: dict) -> str:
 
 
 @router.callback_query(F.data.startswith("view_models_"))
-async def view_models_by_provider(callback: CallbackQuery):
+async def view_models_by_provider(callback: CallbackQuery, state: FSMContext | None = None):
     provider = canonical_provider_name(callback.data.replace("view_models_", "", 1))
     channel = "transcription" if provider == PROVIDER_DEEPGRAM else "chat"
+    if state is not None and (await state.get_data()).get("model_picker_return"):
+        await state.update_data(model_picker_return=None)
     await _render_provider_model_settings(callback, provider, channel=channel)
     await callback.answer()
 
