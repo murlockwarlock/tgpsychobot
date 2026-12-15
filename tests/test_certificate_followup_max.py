@@ -21,6 +21,8 @@ from certificate_followup_service import (
     CONT_SKIPPED,
     CONT_UNCERTAIN,
     CONTINUATION_FAILED_USER_MESSAGE,
+    DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE,
+    DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE,
     EVENT_PENDING,
     EVENT_RECORDED,
     LEGACY_CERT_BUTTON_MESSAGE,
@@ -33,10 +35,15 @@ from certificate_followup_service import (
 )
 import database
 from database import (
+    AIConfig,
     AutomationConversationState,
     CertificateIssuanceReceipt,
     MediaLibrary,
     Message as DBMessage,
+    TestConfig,
+    TestQuestion,
+    TestSession,
+    Topic,
     User,
 )
 import handlers
@@ -53,7 +60,7 @@ from tests.test_media_image_edit import (  # noqa: F401
     session_factory,
     setup_tg_user,
 )
-from tests.test_media_templates import VALUES, seed_template
+from tests.test_media_templates import VALUES, assert_pixels, seed_template
 
 MAX_RAW_UID = 7
 MAX_UID = 100000000007
@@ -61,7 +68,9 @@ MAX_UID = 100000000007
 
 @pytest_asyncio.fixture(autouse=True)
 async def patch_session_makers(session_factory, monkeypatch):
-    for mod in (database, handlers, ai_integration, automation_admin, automation_events, common, max_ai, max_app, max_storage):
+    from max_messenger_bot import legacy as max_legacy
+    from max_messenger_bot.services import tests as max_tests
+    for mod in (database, handlers, ai_integration, automation_admin, automation_events, common, max_ai, max_app, max_storage, max_tests, max_legacy):
         if hasattr(mod, "async_session_maker"):
             monkeypatch.setattr(mod, "async_session_maker", session_factory)
 
@@ -91,7 +100,7 @@ async def _wait_tasks(application: max_app.MaxBotApplication):
 
 @pytest.mark.asyncio
 async def test_max_full_delivery_and_inline_continuation(session_factory, media_setup, monkeypatch):
-    source, _ = await _seed_max_template(session_factory)
+    source, config = await _seed_max_template(session_factory)
     monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
 
     client = MaxTransport()
@@ -120,6 +129,7 @@ async def test_max_full_delivery_and_inline_continuation(session_factory, media_
     await _wait_tasks(application)
 
     assert len(client.uploads) == 1
+    assert_pixels(source, client.uploads[0][1], config)
     assert model.await_count == 2
     assert any(continuation in kwargs.get("json_data", {}).get("text", "") for _, _, kwargs in client.wire)
     assert not any("cert_meet:" in json.dumps(kwargs, ensure_ascii=False) for _, _, kwargs in client.wire)
@@ -621,11 +631,229 @@ async def test_max_fences_continuation_data_preserves_user_messages_and_kill_swi
     monkeypatch.setattr(max_ai, "_dispatch_provider", model)
     await common.run_ai_dialogue(client, 100, MAX_UID, "Первое MAX")
     assert len(client.uploads) == 1 and model.await_count == 1
+    w_before = len(client.wire)
     await common.run_ai_dialogue(client, 100, MAX_UID, "Второе MAX после completed")
-    assert len(client.uploads) == 1
+    assert len(client.uploads) == 1 and model.await_count == 2
+    assert any(DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE in (kw.get("json_data") or {}).get("text", "") for _, _, kw in client.wire[w_before:])
     async with session_factory() as session:
         texts = [m.content for m in (await session.scalars(select(DBMessage).where(DBMessage.user_id == MAX_UID, DBMessage.role == "user"))).all()]
         assert "Второе MAX после completed" in texts
         k = make_issuance_key(40, MAX_UID, {**VALUES, "issue_date": "07.11.2026"}, date="07.11.2026")
         rec = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k))
         assert rec.continuation_status == CONT_SKIPPED and rec.continuation_error == "disabled_by_config"
+
+
+@pytest.mark.asyncio
+async def test_max_duplicate_issuance_new_turn_vs_same_event_and_retry(session_factory, media_setup, monkeypatch):
+    """MAX: new user turn replies on completed/uncertain; exact mid replay (post-restart), retry of original msg, and hidden kickoff stay silent."""
+    from certificate_followup_service import make_issuance_key
+
+    source, _ = await _seed_max_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    client = MaxTransport()
+    monkeypatch.setattr(client, "download_attachment_url", AsyncMock(return_value=source))
+    issuance = f'Ложный повтор!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]\n<DATA>{{"current_state": {{"dup": true}}}}</DATA>'
+
+    # 1. Initial issuance via MaxBotApplication with body.mid='mid-orig'
+    model = AsyncMock(side_effect=[
+        f'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]',
+        "Первое MAX продолжение!",
+    ])
+    monkeypatch.setattr(max_ai, "_dispatch_provider", model)
+    app1 = max_app.MaxBotApplication(client)
+    await app1.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-dup-1",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-orig", "text": "Иван"}},
+    })
+    await _wait_tasks(app1)
+    assert len(client.uploads) == 1
+    async with session_factory() as session:
+        orig_msg = await session.scalar(select(DBMessage).where(DBMessage.user_id == MAX_UID, DBMessage.role == "user").order_by(DBMessage.id.asc()))
+        orig_msg_id = orig_msg.id
+
+    # 2. New real user message (mid-new-2) -> AI repeats directive -> canonical re-turn answers cleanly, no 2nd upload, no false text, no DATA
+    model.reset_mock(side_effect=True)
+    model.side_effect = [issuance, "Отвечаю на новый вопрос в MAX!"]
+    w2 = len(client.wire)
+    await app1.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-dup-2",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-new-2", "text": "Когда встреча?"}},
+    })
+    await _wait_tasks(app1)
+    assert len(client.uploads) == 1
+    sent2 = [(kw.get("json_data") or {}).get("text", "") for m, p, kw in client.wire[w2:] if m == "POST" and p == "/messages"]
+    assert any("Отвечаю на новый вопрос в MAX!" in t for t in sent2), sent2
+    assert not any("Ложный повтор!" in t for t in sent2)
+    async with session_factory() as session:
+        assert await session.scalar(select(AutomationConversationState)) is None
+
+    # 3. Post-restart exact replay (fresh MaxBotApplication, new update_id, SAME body.mid='mid-orig') -> 0 upload, 0 reply
+    model.reset_mock(side_effect=True)
+    model.side_effect = [issuance]
+    w3 = len(client.wire)
+    app2 = max_app.MaxBotApplication(client)
+    await app2.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-dup-1-restarted",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-orig", "text": "Иван"}},
+    })
+    await _wait_tasks(app2)
+    assert len(client.uploads) == 1 and model.await_count == 1
+    sent3 = [t for m, p, kw in client.wire[w3:] if m == "POST" and p == "/messages" for t in [(kw.get("json_data") or {}).get("text", "")] if "Думаю" not in t]
+    assert sent3 == [], sent3
+
+    # 4. retry_ai_dialogue on ORIGINAL message_id -> silent; retry on LATER message_id -> gets fallback when AI repeats twice
+    model.reset_mock(side_effect=True)
+    model.side_effect = [issuance]
+    w4 = len(client.wire)
+    await common.retry_ai_dialogue(client, 100, MAX_UID, orig_msg_id)
+    sent4 = [t for m, p, kw in client.wire[w4:] if m == "POST" and p == "/messages" for t in [(kw.get("json_data") or {}).get("text", "")] if "Думаю" not in t]
+    assert sent4 == [], sent4
+
+    async with session_factory() as session:
+        later_msg = DBMessage(user_id=MAX_UID, role="user", content="Поздний вопрос", dialogue_id=1, topic_id=1)
+        session.add(later_msg)
+        await session.commit()
+        later_id = later_msg.id
+    model.reset_mock(side_effect=True)
+    model.side_effect = [issuance, issuance]
+    w5 = len(client.wire)
+    await common.retry_ai_dialogue(client, 100, MAX_UID, later_id)
+    sent5 = [(kw.get("json_data") or {}).get("text", "") for m, p, kw in client.wire[w5:] if m == "POST" and p == "/messages"]
+    assert any(DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE in t for t in sent5), sent5
+
+    # 5. STATUS_UNCERTAIN -> honest uncertain notice
+    vals_u = {"recipient": "Неопределённый", "issue_date": "07.11.2026"}
+    async with session_factory() as session:
+        session.add(CertificateIssuanceReceipt(
+            user_id=MAX_UID, topic_id=1, dialogue_id=1,
+            issuance_key=make_issuance_key(40, MAX_UID, vals_u, date="07.11.2026"),
+            status=STATUS_UNCERTAIN,
+        ))
+        await session.commit()
+    model.reset_mock(side_effect=True)
+    model.side_effect = [f'[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(vals_u, ensure_ascii=False)}]']
+    w6 = len(client.wire)
+    await common.run_ai_dialogue(client, 100, MAX_UID, "Повтори неопределённый")
+    sent6 = [(kw.get("json_data") or {}).get("text", "") for m, p, kw in client.wire[w6:] if m == "POST" and p == "/messages"]
+    assert any(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE in t for t in sent6), sent6
+
+
+@pytest.mark.asyncio
+async def test_max_general_dialogue_entry_points_continuation_shapes_and_fallback(session_factory, media_setup, monkeypatch):
+    """MAX: topic_id=None, AI button issuance & continuation click, successful DATA, long/empty/RUN_TEST/altered repeat, fallback, cert_meet:test."""
+    source, _ = await _seed_max_template(session_factory)
+    clock = {"now": datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: clock["now"])
+    async with session_factory() as session:
+        cfg = await session.get(AIConfig, 1)
+        cfg.allow_fallback = True
+        cfg.fallback_provider = "Deepseek"
+        cfg.fallback_model = "deepseek-flash"
+        cfg.deepseek_api_key = "ds-key"
+        session.add(TestConfig(id=1, is_enabled=True, show_progress=True))
+        session.add(TestQuestion(text="MAX вопрос 1?", category="c", sort_order=0))
+        (await session.get(User, MAX_UID)).current_topic_id = None  # General dialogue
+        await session.commit()
+
+    client = MaxTransport()
+    monkeypatch.setattr(client, "download_attachment_url", AsyncMock(return_value=source))
+    monkeypatch.setattr(client, "download_attachment", AsyncMock(return_value=source))
+    application = max_app.MaxBotApplication(client)
+
+    # 1. General dialogue (topic_id=None) + successful continuation <DATA> + AI button + click rendered button
+    model = AsyncMock(side_effect=[
+        '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Общий Чат"}]',
+        'Поздравляю в MAX!\n[Далее](btn:mx_next)\n<DATA>{"current_state": {"mx_cont_ok": true}}</DATA>',
+        "Дальше по кнопке!",
+    ])
+    monkeypatch.setattr(max_ai, "_dispatch_provider", model)
+    w1 = len(client.wire)
+    await application.handle_update({
+        "update_type": "message_callback",
+        "update_id": "mx-btn-issue",
+        "callback": {"callback_id": "cb-m1", "payload": "ai_btn:start_cert", "user": {"user_id": MAX_RAW_UID, "name": "U"}},
+        "message": {"sender": {"user_id": 1, "name": "Bot"}, "recipient": {"chat_id": 100}, "body": {"mid": "m-b", "text": "go"}},
+    })
+    await _wait_tasks(application)
+    assert len(client.uploads) == 1
+    # Find rendered ai_btn:mx_next payload in wire
+    wire_dump = json.dumps(client.wire[w1:], ensure_ascii=False)
+    assert "mx_next" in wire_dump
+    async with session_factory() as session:
+        conv = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == MAX_UID))
+        assert conv is not None and json.loads(conv.current_state_json).get("mx_cont_ok") is True
+
+    # 2. Click rendered button -> follow-up reply
+    w2 = len(client.wire)
+    await application.handle_update({
+        "update_type": "message_callback",
+        "update_id": "mx-btn-next",
+        "callback": {"callback_id": "cb-m2", "payload": "ai_btn:mx_next", "user": {"user_id": MAX_RAW_UID, "name": "U"}},
+        "message": {"sender": {"user_id": 1, "name": "Bot"}, "recipient": {"chat_id": 100}, "body": {"mid": "m-b2", "text": "next"}},
+    })
+    await _wait_tasks(application)
+    assert any("Дальше по кнопке!" in (kw.get("json_data") or {}).get("text", "") for _, _, kw in client.wire[w2:])
+
+    # 3. Altered repeated directive during continuation -> suppressed
+    model.reset_mock(side_effect=True)
+    model.side_effect = [
+        '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Альт Один"}]',
+        'Ложь!\n[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Альт Два"}]',
+    ]
+    w3 = len(client.wire)
+    await common.run_hidden_ai_kickoff(client, 100, MAX_UID, "[start]", expected_dialogue_id=1, expected_topic_id=None)
+    assert len(client.uploads) == 2
+    assert not any("Ложь!" in (kw.get("json_data") or {}).get("text", "") for _, _, kw in client.wire[w3:])
+
+    # 4. Real fallback on continuation (Gemini primary fails -> Deepseek fallback succeeds via max_ai._call_deepseek) + long reply (>4500)
+    model.reset_mock(side_effect=True)
+    long_text = "**MAX** " + ("Слово " * 800)
+    model.side_effect = [
+        '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Фоллбек Макс"}]',
+        TimeoutError("primary down"),
+    ]
+    monkeypatch.setattr(max_ai, "_call_deepseek", AsyncMock(return_value=long_text))
+    w4 = len(client.wire)
+    await common.run_ai_dialogue(client, 100, MAX_UID, "Длинный фоллбек")
+    assert len(client.uploads) == 3
+    long_posts = [c for m, p, c in client.wire[w4:] if m == "POST" and p == "/messages" and "Слово" in (c.get("json_data") or {}).get("text", "")]
+    assert len(long_posts) >= 2
+
+    # Empty (<DATA>-only) continuation rejected before gate
+    model.reset_mock(side_effect=True)
+    model.side_effect = [
+        '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Пустой Макс"}]',
+        '<DATA>{"current_state": {"mx_blank": true}}</DATA>',
+    ]
+    w5 = len(client.wire)
+    await common.run_ai_dialogue(client, 100, MAX_UID, "Пустой")
+    assert any(CONTINUATION_FAILED_USER_MESSAGE in (kw.get("json_data") or {}).get("text", "") for _, _, kw in client.wire[w5:])
+    async with session_factory() as session:
+        conv = await session.scalar(select(AutomationConversationState).where(AutomationConversationState.user_id == MAX_UID))
+        assert "mx_blank" not in json.loads(conv.current_state_json)
+
+    # Date rollover + RUN_TEST
+    clock["now"] = datetime(2026, 11, 7, 21, 5, 0, tzinfo=timezone.utc)
+    model.reset_mock(side_effect=True)
+    model.side_effect = [
+        '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Общий Чат"}]',
+        "Стартуем тест!\n[START_TEST]",
+    ]
+    w6 = len(client.wire)
+    await common.run_ai_dialogue(client, 100, MAX_UID, "На завтра с тестом", states=application.states)
+    assert len(client.uploads) == 5
+    assert any("MAX вопрос 1?" in (kw.get("json_data") or {}).get("text", "") for _, _, kw in client.wire[w6:])
+
+    # cert_meet:test:* callback via MaxBotApplication
+    from certificate_followup_service import LEGACY_CERT_TEST_BUTTON_MESSAGE
+    client.answer_callback = AsyncMock()
+    await application.handle_update({
+        "update_type": "message_callback",
+        "update_id": "mx-cb-test",
+        "callback": {"callback_id": "cb-t9", "payload": "cert_meet:test:1:accept", "user": {"user_id": MAX_RAW_UID, "name": "U"}},
+        "message": {"sender": {"user_id": 1, "name": "Bot"}, "recipient": {"chat_id": 100}, "body": {"mid": "m-t9", "text": "old"}},
+    })
+    client.answer_callback.assert_awaited_once_with("cb-t9", notification=LEGACY_CERT_TEST_BUTTON_MESSAGE)

@@ -120,6 +120,7 @@ async def session_factory(async_engine):
 async def clean_runtime():
     clear_retry_claims()
     handlers.user_message_buffers.clear()
+    handlers.user_message_buffer_event_ids.clear()
     handlers.user_processing_tasks.clear()
     handlers._ai_button_claims.clear()
     handlers.user_message_buffer_leases.clear()
@@ -133,6 +134,7 @@ async def clean_runtime():
     yield
     clear_retry_claims()
     handlers.user_message_buffers.clear()
+    handlers.user_message_buffer_event_ids.clear()
     handlers.user_processing_tasks.clear()
     handlers._ai_button_claims.clear()
     handlers.user_message_buffer_leases.clear()

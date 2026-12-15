@@ -42,6 +42,8 @@ from certificate_followup_service import (
     CONT_UNCERTAIN,
     CONTINUATION_FAILED_USER_MESSAGE,
     DEFAULT_LEASE_SECONDS,
+    DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE,
+    DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE,
     EVENT_RECORDED,
     PendingReceiptWork,
     STATUS_CERT_SENT,
@@ -49,15 +51,20 @@ from certificate_followup_service import (
     build_issued_snapshot,
     claim_receipt_for_continuation,
     claim_receipt_for_sending,
+    classify_existing_receipt_reply,
+    commit_scoped_service_data_blocks,
     finalize_receipt_continuation,
     flush_legacy_deferred_data_if_any,
     get_or_create_receipt,
+    is_post_issuance_continuation_enabled,
+    is_same_source_event,
     legacy_lookup_key_if_applicable,
     make_issuance_key,
     mark_continuation_send_started,
     mark_receipt_cert_sent,
     mark_receipt_delivery_uncertain,
     mark_receipt_failed_before_send,
+    ordered_snapshot_fields,
     receipt_lease_heartbeat,
     record_issuance_event_and_data,
     serialize_issued_snapshot,
@@ -1027,6 +1034,9 @@ async def _transition_localized_image_progress_status(
 @dataclass(frozen=True)
 class MaxMediaDelivery:
     continuation_receipt_id: int | None = None
+    duplicate_reply_kind: str | None = None
+    duplicate_template_name: str | None = None
+    duplicate_fields: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1071,6 +1081,101 @@ async def _resolve_max_delivery_chat_id(user_id: int, chat_id: int | None) -> in
     except Exception:
         pass
     return None
+
+
+async def _reply_after_suppressed_duplicate_template(
+    client: MaxApiClient,
+    chat_id: int,
+    user_id: int,
+    dialogue_id: int | None,
+    topic_id: int | None,
+    delivery: MaxMediaDelivery,
+    *,
+    user_text: str | None = None,
+    exclude_user_message_id: int | None = None,
+    states: StateStore | None = None,
+) -> None:
+    """Ensure a new MAX user turn never ends silently when a duplicate RENDER_IMG_MEDIA is suppressed."""
+    kind = delivery.duplicate_reply_kind
+    if not kind:
+        return
+    if not await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id):
+        return
+
+    async def _send_fallback(text: str) -> None:
+        if not await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id):
+            return
+        await client.send_message(chat_id=chat_id, text=text)
+        await save_ai_message(user_id, text, dialogue_id=dialogue_id, topic_id=topic_id, require_current_scope=True)
+
+    if kind == "uncertain":
+        await _send_fallback(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE)
+        return
+    if kind == "pending_continuation":
+        await _send_fallback(CONTINUATION_FAILED_USER_MESSAGE)
+        return
+
+    if is_post_issuance_continuation_enabled() and dialogue_id is not None:
+        from system_events import build_media_template_suppressed_system_message
+
+        note = build_media_template_suppressed_system_message(
+            delivery.duplicate_template_name,
+            delivery.duplicate_fields,
+        )
+        if user_text and exclude_user_message_id is not None:
+            synthetic_prompt = f"{user_text}\n\n{note}"
+            excl_id: int | None = exclude_user_message_id
+        else:
+            synthetic_prompt = note
+            excl_id = None
+
+        send_gated = False
+
+        async def _gate_duplicate_reply(
+            *,
+            deferred_service_blocks=None,
+            service_scope=None,
+            reason_out=None,
+        ) -> bool:
+            nonlocal send_gated
+            ok = await commit_scoped_service_data_blocks(
+                async_session_maker,
+                user_id=user_id,
+                dialogue_id=dialogue_id,
+                topic_id=topic_id,
+                deferred_service_blocks=deferred_service_blocks,
+                service_scope=service_scope,
+                reason_out=reason_out,
+            )
+            if ok:
+                send_gated = True
+            return ok
+
+        try:
+            outcome = await run_hidden_ai_kickoff(
+                client,
+                chat_id,
+                user_id,
+                synthetic_prompt,
+                expected_dialogue_id=dialogue_id,
+                expected_topic_id=topic_id,
+                states=states,
+                exclude_message_id=excl_id,
+                allow_media_template_render=False,
+                track_user_activity=False,
+                suppress_error_message=True,
+                before_send_hook=_gate_duplicate_reply,
+            )
+        except Exception:
+            log.exception("MAX duplicate-template reply turn failed user_id=%s", user_id)
+            outcome = MaxKickoffOutcome("failed_uncertain" if send_gated else "failed_before_send")
+        status = outcome.status if isinstance(outcome, MaxKickoffOutcome) else (
+            "failed_uncertain" if send_gated else "failed_before_send"
+        )
+        if status in ("delivered", "scope_changed", "failed_uncertain"):
+            return
+
+    await _send_fallback(DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE)
 
 
 async def _run_max_certificate_continuation(
@@ -1235,7 +1340,19 @@ async def recover_max_certificate_receipt(
         )
 
 
-async def _deliver_media_template(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=None) -> MaxMediaDelivery:
+async def _deliver_media_template(
+    client,
+    chat_id,
+    user_id,
+    response,
+    dialogue_id,
+    topic_id,
+    deferred_service_blocks=None,
+    *,
+    is_hidden_turn: bool = False,
+    source_event_ids: tuple[str, ...] | list[str] = (),
+    source_db_message_id: int | None = None,
+) -> MaxMediaDelivery:
     async def current():
         return await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id)
     if not await current():
@@ -1281,6 +1398,8 @@ async def _deliver_media_template(client, chat_id, user_id, response, dialogue_i
                 values=rendered.values,
                 field_labels=rendered.field_labels,
                 assistant_history_text=assistant_history_text,
+                source_event_ids=source_event_ids,
+                source_db_message_id=source_db_message_id,
             )
         )
 
@@ -1296,14 +1415,31 @@ async def _deliver_media_template(client, chat_id, user_id, response, dialogue_i
             issued_snapshot_json=serialized_snapshot,
         )
 
+        same_event = is_same_source_event(
+            receipt.issued_snapshot_json,
+            event_ids=source_event_ids,
+            db_message_id=source_db_message_id,
+        )
+        dup_fields = tuple(ordered_snapshot_fields(rendered.values, rendered.field_labels))
+
         if receipt.status == STATUS_COMPLETED:
             log.info("MAX template document already delivered and completed for user %s, key %s", user_id, issuance_key)
             await flush_legacy_deferred_data_if_any(async_session_maker, receipt.id, user_id=user_id)
-            return MaxMediaDelivery()
+            reply_kind = classify_existing_receipt_reply(
+                receipt,
+                is_hidden_turn=is_hidden_turn,
+                same_source_event=same_event,
+            )
+            return MaxMediaDelivery(
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
 
         if receipt.status == STATUS_CERT_SENT:
             log.info("MAX template document already delivered (cert_sent) for user %s, receipt=%s", user_id, receipt.id)
             scope_ok = True
+            event_record_failed = False
             if receipt.event_status != EVENT_RECORDED:
                 try:
                     ev_res = await record_issuance_event_and_data(async_session_maker, receipt.id, user_id=user_id)
@@ -1315,9 +1451,30 @@ async def _deliver_media_template(client, chat_id, user_id, response, dialogue_i
                         user_id,
                         ev_err,
                     )
-                    scope_ok = False
-            cont_id = receipt.id if scope_ok and receipt.continuation_status in (None, CONT_PENDING) else None
-            return MaxMediaDelivery(continuation_receipt_id=cont_id)
+                    event_record_failed = True
+            cont_id = (
+                receipt.id
+                if scope_ok
+                and not event_record_failed
+                and receipt.continuation_status in (None, CONT_PENDING)
+                and is_post_issuance_continuation_enabled()
+                else None
+            )
+            reply_kind = None
+            if cont_id is None:
+                reply_kind = classify_existing_receipt_reply(
+                    receipt,
+                    is_hidden_turn=is_hidden_turn,
+                    same_source_event=same_event,
+                    event_record_failed=event_record_failed,
+                    scope_ok=scope_ok,
+                )
+            return MaxMediaDelivery(
+                continuation_receipt_id=cont_id,
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
 
         if receipt.status not in CLAIMABLE_SEND_STATUSES:
             log.warning(
@@ -1326,7 +1483,16 @@ async def _deliver_media_template(client, chat_id, user_id, response, dialogue_i
                 receipt.status,
                 user_id,
             )
-            return MaxMediaDelivery()
+            reply_kind = classify_existing_receipt_reply(
+                receipt,
+                is_hidden_turn=is_hidden_turn,
+                same_source_event=same_event,
+            )
+            return MaxMediaDelivery(
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
 
         # Upload and re-validate BEFORE claiming sending_cert (upload does not deliver to chat)
         try:
@@ -1448,9 +1614,32 @@ async def _deliver_media_template(client, chat_id, user_id, response, dialogue_i
         return MaxMediaDelivery()
 
 
-async def _deliver_media_edit(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=None) -> MaxMediaDelivery | None:
+async def _deliver_media_edit(
+    client,
+    chat_id,
+    user_id,
+    response,
+    dialogue_id,
+    topic_id,
+    deferred_service_blocks=None,
+    *,
+    is_hidden_turn: bool = False,
+    source_event_ids: tuple[str, ...] | list[str] = (),
+    source_db_message_id: int | None = None,
+) -> MaxMediaDelivery | None:
     if re.search(r'\bRENDER_IMG_MEDIA\b', response, re.I):
-        return await _deliver_media_template(client, chat_id, user_id, response, dialogue_id, topic_id, deferred_service_blocks=deferred_service_blocks)
+        return await _deliver_media_template(
+            client,
+            chat_id,
+            user_id,
+            response,
+            dialogue_id,
+            topic_id,
+            deferred_service_blocks=deferred_service_blocks,
+            is_hidden_turn=is_hidden_turn,
+            source_event_ids=source_event_ids,
+            source_db_message_id=source_db_message_id,
+        )
     directive, clean_text = extract_media_edit_directive(response)
     if directive is None and clean_text == response.strip():
         return None
@@ -1516,6 +1705,7 @@ async def _execute_ai_dialogue_turn(
     exclude_message_id: int | None = None,
     original_message_id: int | None = None,
     states: StateStore | None = None,
+    source_event_ids: tuple[str, ...] = (),
 ) -> None:
     thinking = await client.send_message(
         chat_id=chat_id,
@@ -1555,6 +1745,8 @@ async def _execute_ai_dialogue_turn(
             request_dialogue_id,
             request_topic_id,
             deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
+            source_event_ids=source_event_ids,
+            source_db_message_id=original_message_id,
         )
         if media_delivery:
             if thinking_message_id:
@@ -1566,6 +1758,18 @@ async def _execute_ai_dialogue_turn(
                     chat_id,
                     user_id,
                     media_delivery.continuation_receipt_id,
+                    states=states,
+                )
+            elif isinstance(media_delivery, MaxMediaDelivery) and media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    client,
+                    chat_id,
+                    user_id,
+                    request_dialogue_id,
+                    request_topic_id,
+                    media_delivery,
+                    user_text=prompt_text,
+                    exclude_user_message_id=exclude_message_id,
                     states=states,
                 )
             return
@@ -1737,11 +1941,20 @@ async def _execute_ai_dialogue_turn(
             await client.send_message(chat_id=chat_id, text=error_text)
 
 
-async def run_ai_dialogue(client: MaxApiClient, chat_id: int, user_id: int, prompt_text: str, states: StateStore | None = None) -> None:
+async def run_ai_dialogue(
+    client: MaxApiClient,
+    chat_id: int,
+    user_id: int,
+    prompt_text: str,
+    states: StateStore | None = None,
+    *,
+    source_message_id: str | None = None,
+) -> None:
     log.info("AI dialogue requested user_id=%s chat_id=%s", user_id, chat_id)
     await _settle_max_pending_receipts(user_id)
     user_msg = await save_user_message(user_id, prompt_text)
     exclude_message_id = user_msg.id if user_msg else None
+    event_ids = (f"max_mid:{source_message_id}",) if source_message_id else ()
     await _execute_ai_dialogue_turn(
         client,
         chat_id,
@@ -1750,6 +1963,7 @@ async def run_ai_dialogue(client: MaxApiClient, chat_id: int, user_id: int, prom
         exclude_message_id=exclude_message_id,
         original_message_id=exclude_message_id,
         states=states,
+        source_event_ids=event_ids,
     )
 
 
@@ -1948,6 +2162,7 @@ async def run_hidden_ai_kickoff(
                 expected_dialogue_id,
                 expected_topic_id,
                 deferred_service_blocks=None if is_continuation_turn else resp_capture.get("deferred_service_blocks"),
+                is_hidden_turn=True,
             )
             if media_delivery:
                 if thinking_message_id:
@@ -1966,6 +2181,11 @@ async def run_hidden_ai_kickoff(
                     )
                 return MaxKickoffOutcome("delivered")
 
+        should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
+        clean_response_text, response_buttons = extract_response_buttons(response_without_test_directive)
+        if is_continuation_turn and not should_start_test and not (clean_response_text or "").strip() and not response_buttons:
+            raise AIServiceError("ИИ вернул пустой ответ")
+
         if not await _enter_send_gate():
             if thinking_message_id:
                 try:
@@ -1974,7 +2194,6 @@ async def run_hidden_ai_kickoff(
                     pass
             return MaxKickoffOutcome(last_gate_fail_status)
 
-        should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
         await save_ai_message(user_id, response_without_test_directive, dialogue_id=expected_dialogue_id, topic_id=expected_topic_id)
 
         if should_start_test:
@@ -1992,8 +2211,6 @@ async def run_hidden_ai_kickoff(
 
                 await start_test(client, chat_id, user_id, states)
             return MaxKickoffOutcome("delivered", message_id=sent_mid)
-
-        clean_response_text, response_buttons = extract_response_buttons(response_without_test_directive)
 
         # Check for image generation directive GEN_IMG: [...] or [IMG: ...]
         img_match = re.search(r"GEN_IMG:\s*\[(.*?)\]|\[IMG:\s*(.*?)\]", clean_response_text, re.DOTALL)
@@ -2167,7 +2384,15 @@ def _extract_ai_directive_payload(text: str, directive: str) -> tuple[str | None
     return payload, clean_text
 
 
-async def run_ai_dialogue_with_image(client: MaxApiClient, chat_id: int, user_id: int, image_bytes: bytes, caption: str) -> None:
+async def run_ai_dialogue_with_image(
+    client: MaxApiClient,
+    chat_id: int,
+    user_id: int,
+    image_bytes: bytes,
+    caption: str,
+    *,
+    source_message_id: str | None = None,
+) -> None:
     """Run AI vision analysis on the provided image bytes."""
     from ..ai import analyze_image
     from vision_reliability import VisionExecutionContext
@@ -2214,6 +2439,8 @@ async def run_ai_dialogue_with_image(client: MaxApiClient, chat_id: int, user_id
             request_dialogue_id,
             request_topic_id,
             deferred_service_blocks=resp_capture.get("deferred_service_blocks"),
+            source_event_ids=(f"max_mid:{source_message_id}",) if source_message_id else (),
+            source_db_message_id=user_msg_id,
         )
         if media_delivery:
             if thinking_message_id:
@@ -2225,6 +2452,17 @@ async def run_ai_dialogue_with_image(client: MaxApiClient, chat_id: int, user_id
                     chat_id,
                     user_id,
                     media_delivery.continuation_receipt_id,
+                )
+            elif isinstance(media_delivery, MaxMediaDelivery) and media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    client,
+                    chat_id,
+                    user_id,
+                    request_dialogue_id,
+                    request_topic_id,
+                    media_delivery,
+                    user_text=f"[Изображение] {prompt}",
+                    exclude_user_message_id=user_msg_id,
                 )
             return
         edit_prompt, clean_text = _extract_ai_directive_payload(response_text, "EDIT_IMG")

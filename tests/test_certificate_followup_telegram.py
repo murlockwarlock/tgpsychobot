@@ -21,6 +21,7 @@ from aiogram.methods import (
     GetFile,
     SendDocument,
     SendMessage,
+    SendPhoto,
 )
 from aiogram.types import (
     CallbackQuery,
@@ -53,6 +54,8 @@ from certificate_followup_service import (
     CONT_SKIPPED,
     CONT_UNCERTAIN,
     CONTINUATION_FAILED_USER_MESSAGE,
+    DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE,
+    DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE,
     EVENT_PENDING,
     EVENT_RECORDED,
     LEGACY_CERT_BUTTON_MESSAGE,
@@ -71,15 +74,23 @@ from certificate_followup_service import (
 import database
 from database import (
     AIConfig,
+    AILog,
+    AutomationAction,
+    AutomationCondition,
     AutomationConversationState,
     AutomationEvent,
+    AutomationHandler,
     AutomationStepTransition,
     CertificateFollowupConfig,
     CertificateIssuanceReceipt,
     MediaLibrary,
     Message as DBMessage,
+    TestConfig,
+    TestQuestion,
+    TestSession,
     Topic,
     User,
+    media_collection_items,
 )
 import handlers
 import media_templates
@@ -96,7 +107,7 @@ from tests.test_media_image_edit import (  # noqa: F401
     session_factory,
     setup_tg_user,
 )
-from tests.test_media_templates import VALUES, seed_template, source_png
+from tests.test_media_templates import VALUES, assert_pixels, seed_template, source_png
 
 
 class ValidatingCertTelegramTransport(TelegramTransport):
@@ -198,7 +209,7 @@ async def _send_user_text(dp: Dispatcher, bot: Bot, user_id: int, text: str, upd
 
 @pytest.mark.asyncio
 async def test_telegram_full_journey_custom_template_payload_and_continuation(session_factory, media_setup, monkeypatch):
-    source, _ = await _seed_custom_diploma(session_factory)
+    source, diploma_cfg = await _seed_custom_diploma(session_factory)
     # 21:05 UTC on Nov 6 == 07.11.2026 MSK
     monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 6, 21, 5, 0, tzinfo=timezone.utc))
 
@@ -224,6 +235,7 @@ async def test_telegram_full_journey_custom_template_payload_and_continuation(se
         docs = [c for c in transport.calls if isinstance(c, SendDocument)]
         assert len(docs) == 1
         assert docs[0].document.filename == "certificate.png"
+        assert_pixels(source, docs[0].document.data, diploma_cfg)
         assert "Ваш документ готов!" in (docs[0].caption or "")
         assert model.await_count == 2
         assert any(isinstance(c, SendMessage) and continuation_reply in (c.text or "") for c in transport.calls)
@@ -349,6 +361,12 @@ async def test_telegram_general_prompt_empty_caption_and_memory_modes(session_fa
         await _send_user_text(dp, bot, media_setup, "Теперь в теме 1", update_id=2102)
         assert model.await_count == 2
         assert any(isinstance(c, SendMessage) and "Ответ в теме 1!" in (c.text or "") for c in transport.calls)
+        topic_layout = model.await_args_list[1].kwargs["request_layout"]
+        assert "TOPIC_1_PROMPT_MARKER" in topic_layout.provider_stable_prefix
+        assert "GENERAL_SYSTEM_PROMPT_MARKER" not in topic_layout.provider_stable_prefix
+        topic_wire = json.dumps(build_openai_chat_messages(topic_layout), ensure_ascii=False)
+        assert "Нужен документ" not in topic_wire
+        assert "Продолжаем в общем чате!" not in topic_wire
     finally:
         await _close_dispatcher(bot, dp)
 
@@ -464,10 +482,14 @@ async def test_telegram_delivery_errors_bad_request_vs_network_timeout(session_f
         assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == docs_before + 1
         assert model.await_count == 1
 
-        # Second attempt with same recipient must NOT re-send document
+        # Second attempt with same recipient must NOT re-send document, and must send honest uncertain notice
         mode["fail"] = None
+        msgs_before_rep = len(transport.calls)
         await _send_user_text(dp, bot, media_setup, "Повтори второй", update_id=2304)
         assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == docs_before + 1
+        rep_texts = [c.text or "" for c in transport.calls[msgs_before_rep:] if isinstance(c, SendMessage)]
+        assert any(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE in t for t in rep_texts), rep_texts
+        assert not any("Документ 2" in t for t in rep_texts)
         async with session_factory() as session:
             key2 = make_issuance_key(3, media_setup, vals2, date="07.11.2026")
             rec2 = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == key2))
@@ -630,6 +652,11 @@ async def test_telegram_user_message_supersedes_pending_recovery(session_factory
     try:
         await _send_user_text(dp, bot, media_setup, "Спасибо!", update_id=2601)
         assert model.await_count == 1
+        assert any(isinstance(c, SendMessage) and "Отвечаю на твоё спасибо!" in (c.text or "") for c in transport.calls)
+        sup_layout = model.await_args_list[0].kwargs["request_layout"]
+        sup_msgs = [str(m["content"]) for m in build_openai_chat_messages(sup_layout) if m["role"] != "system"]
+        assert any("Выдан документ по шаблону" in m for m in sup_msgs[:-1])
+        assert "Спасибо!" in sup_msgs[-1]
         async with session_factory() as session:
             rec = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == "v2:supersede"))
             assert rec.status == STATUS_COMPLETED
@@ -1092,6 +1119,14 @@ async def test_telegram_incoming_user_message_never_lost_on_existing_or_blocked_
                 )
             ).all()
             assert all(m.content != "[Шаблон изображения]" for m in asst_msgs), [m.content for m in asst_msgs]
+        sent_texts = [c.text or "" for c in transport.calls if isinstance(c, SendMessage)]
+        assert not any("Повтор:" in t for t in sent_texts)
+        if blocked_status == STATUS_COMPLETED:
+            # Mock returned repeated RENDER_IMG_MEDIA -> suppressed and falls back to DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE
+            assert any(DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE in t for t in sent_texts), sent_texts
+        elif blocked_status in (STATUS_UNCERTAIN, "sending_cert", STATUS_LEGACY_FAILED):
+            # sending_cert here has lease_until=None (expired/stale) -> honest uncertain reply
+            assert any(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE in t for t in sent_texts), sent_texts
     finally:
         await _close_dispatcher(bot, dp)
 
@@ -1368,9 +1403,15 @@ async def test_telegram_non_certificate_template_without_issue_date_and_kill_swi
         await _send_user_text(dp, bot, media_setup, "Бейдж для Олега", update_id=3602)
         assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
         assert model2.await_count == 1  # No continuation AI call
-        # Repeat does NOT re-send (v2 dedup preserved!) and still preserves the user message
+        # Repeat does NOT re-send (v2 dedup preserved!), preserves user message, and replies without extra AI call
+        ks_before = len(transport.calls)
         await _send_user_text(dp, bot, media_setup, "Повтори бейдж Олега", update_id=3603)
         assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+        assert model2.await_count == 2
+        assert any(
+            isinstance(c, SendMessage) and DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE in (c.text or "")
+            for c in transport.calls[ks_before:]
+        )
         async with session_factory() as session:
             k2 = make_issuance_key(3, media_setup, {"guest": "Олег", "role": "Участник"})
             rec2 = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k2))
@@ -1382,5 +1423,466 @@ async def test_telegram_non_certificate_template_without_issue_date_and_kill_swi
             assert json.loads(conv.current_state_json).get("badge2") is True
             user_texts = [m.content for m in (await session.scalars(select(DBMessage).where(DBMessage.role == "user"))).all()]
             assert "Повтори бейдж Олега" in user_texts
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_duplicate_issuance_new_turn_vs_same_event_and_active_lease(session_factory, media_setup, monkeypatch):
+    """Distinguish new real user turn (gets useful reply) from exact replay, hidden kickoff, and active concurrent lease."""
+    source, _ = await seed_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    issuance = f'Вот новый сертификат!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]\n<DATA>{{"current_state": {{"dup_flag": true}}}}</DATA>'
+    transport = ValidatingCertTelegramTransport()
+    async def stream(*args, **kwargs):
+        yield source
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport, include_automation=True)
+    try:
+        # Initial issuance (update_id / message_id = 5001)
+        model = AsyncMock(side_effect=[
+            f'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]',
+            "Первое продолжение!",
+        ])
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", model)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=5001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+
+        # 1. New user turn (5002): AI mistakenly emits RENDER_IMG_MEDIA + false claim + DATA -> canonical re-turn answers question cleanly
+        model.reset_mock(side_effect=True)
+        model.side_effect = [issuance, "Встреча в пятницу в 15:00!"]
+        s1 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Спасибо, а когда встреча?", update_id=5002)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        t1 = [c.text or "" for c in transport.calls[s1:] if isinstance(c, SendMessage)]
+        assert any("Встреча в пятницу в 15:00!" in t for t in t1), t1
+        assert not any("Вот новый сертификат!" in t for t in t1)
+        # Verify strict user -> assistant -> user alternation on the canonical re-turn
+        re_layout = model.await_args_list[1].kwargs["request_layout"]
+        non_sys = [m["role"] for m in build_openai_chat_messages(re_layout) if m["role"] != "system"]
+        assert non_sys[-3:] == ["user", "assistant", "user"], non_sys
+        assert [c["role"] for c in build_gemini_contents(re_layout)[-3:]] == ["user", "model", "user"]
+        async with session_factory() as session:
+            assert await session.scalar(select(AutomationConversationState)) is None
+
+        # 2. Exact same-event replay (message_id = 5001) -> 0 doc, 0 reply, 0 extra AI re-turn, 0 duplicate user row
+        async with session_factory() as session:
+            u_before = len((await session.scalars(select(DBMessage).where(DBMessage.user_id == media_setup, DBMessage.role == "user"))).all())
+        model.reset_mock(side_effect=True)
+        model.side_effect = [issuance]
+        s2 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=5001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        assert [c for c in transport.calls[s2:] if isinstance(c, SendMessage)] == []
+        assert model.await_count == 1
+        async with session_factory() as session:
+            u_after = len((await session.scalars(select(DBMessage).where(DBMessage.user_id == media_setup, DBMessage.role == "user"))).all())
+            assert u_after == u_before
+
+        # 3. Hidden kickoff on completed receipt -> silent (no extra reply)
+        model.reset_mock(side_effect=True)
+        model.side_effect = [issuance]
+        s3 = len(transport.calls)
+        kickoff = handlers.ScopedAIKickoff(user_id=media_setup, expected_dialogue_id=1, expected_topic_id=1, synthetic_prompt="[hidden]", is_hidden=True)
+        await handlers.process_buffered_messages(media_setup, bot, None, scoped_kickoff=kickoff)
+        assert [c for c in transport.calls[s3:] if isinstance(c, SendMessage)] == []
+
+        # 4. New turn where canonical re-turn fails (AIServiceError) -> fallback notice
+        orig_gen = ai_integration.generate_response
+        calls_n = {"n": 0}
+        async def fail_second(*args, **kwargs):
+            calls_n["n"] += 1
+            if calls_n["n"] == 2:
+                raise AIServiceError("boom")
+            return issuance
+        monkeypatch.setattr(ai_integration, "generate_response", fail_second)
+        s4 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Повтори ещё раз", update_id=5004)
+        assert any(isinstance(c, SendMessage) and DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE in (c.text or "") for c in transport.calls[s4:])
+        monkeypatch.setattr(ai_integration, "generate_response", orig_gen)
+
+        # 5. process_user_prompt & handle_photo_message on completed receipt -> both get replies
+        model.reset_mock(side_effect=True)
+        model.side_effect = [issuance, "Ответ из prompt!"]
+        s5 = len(transport.calls)
+        fake_msg = Message(message_id=5005, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"), from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"), text="btn").as_(bot)
+        await handlers.process_user_prompt(fake_msg, media_setup, "кнопка", bot, state=None)
+        assert any(isinstance(c, SendMessage) and "Ответ из prompt!" in (c.text or "") for c in transport.calls[s5:])
+
+        monkeypatch.setattr(ai_integration, "analyze_image_content", AsyncMock(return_value=issuance))
+        model.reset_mock(side_effect=True)
+        model.side_effect = ["Ответ на фото!"]
+        s6 = len(transport.calls)
+        await dp.feed_update(bot, Update(update_id=5006, message=Message(
+            message_id=5006, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"),
+            from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"), caption="ещё раз",
+            photo=[PhotoSize(file_id="telegram-source", file_unique_id="u", width=100, height=100)],
+        )))
+        assert any(isinstance(c, SendMessage) and "Ответ на фото!" in (c.text or "") for c in transport.calls[s6:])
+
+        # 6. Active concurrent lease on STATUS_SENDING -> silent (0 SendMessage), user message saved
+        vals_act = {"recipient": "Активный Лизинг", "issue_date": "07.11.2026"}
+        async with session_factory() as session:
+            session.add(CertificateIssuanceReceipt(
+                user_id=media_setup, topic_id=1, dialogue_id=1,
+                issuance_key=make_issuance_key(3, media_setup, vals_act, date="07.11.2026"),
+                status="sending_cert", claim_token="tok-act",
+                lease_until=datetime.utcnow() + timedelta(seconds=60),
+            ))
+            await session.commit()
+        model.reset_mock(side_effect=True)
+        model.side_effect = [f'[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(vals_act, ensure_ascii=False)}]']
+        s7 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Пока идёт отправка", update_id=5007)
+        assert [c for c in transport.calls[s7:] if isinstance(c, SendMessage)] == []
+        async with session_factory() as session:
+            assert any(m.content == "Пока идёт отправка" for m in (await session.scalars(select(DBMessage).where(DBMessage.role == "user"))).all())
+
+        # 7. STATUS_CERT_SENT with kill-switch OFF (stale snapshot guard) & transient Phase 2 failure
+        monkeypatch.setenv("POST_ISSUANCE_CONTINUATION_ENABLED", "false")
+        vals_cs = {"recipient": "Через CertSent", "issue_date": "07.11.2026"}
+        snap_cs = serialize_issued_snapshot(build_issued_snapshot(
+            media_id=3, template_name="panda_certificate", config_identity="c1", source_sha256=None,
+            user_id=media_setup, platform="telegram", chat_id=media_setup, dialogue_id=1, topic_id=1,
+            issue_date="07.11.2026", values=vals_cs, assistant_history_text="ok",
+        ))
+        async with session_factory() as session:
+            session.add(CertificateIssuanceReceipt(
+                user_id=media_setup, topic_id=1, dialogue_id=1,
+                issuance_key=make_issuance_key(3, media_setup, vals_cs, date="07.11.2026"),
+                status=STATUS_CERT_SENT, event_status=EVENT_PENDING, continuation_status=CONT_PENDING,
+                issued_snapshot_json=snap_cs, certificate_message_id="88",
+            ))
+            await session.commit()
+        monkeypatch.setattr(handlers, "settle_pending_receipts_on_user_message", AsyncMock(return_value=()))
+        model.reset_mock(side_effect=True)
+        model.side_effect = [f'[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(vals_cs, ensure_ascii=False)}]']
+        s8 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Повтор при cert_sent", update_id=5008)
+        assert any(isinstance(c, SendMessage) and DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE in (c.text or "") for c in transport.calls[s8:])
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_entry_points_ai_button_photo_kickoff_and_retry(session_factory, media_setup, monkeypatch):
+    """Real Dispatcher routing for AI-button callback, photo message, hidden kickoff, and ai_retry callback."""
+    source, _ = await seed_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    transport = ValidatingCertTelegramTransport()
+    async def stream(*args, **kwargs):
+        yield source
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport, include_automation=True)
+    try:
+        # 1. AI-button callback (ai_btn:get_cert) via Dispatcher
+        from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+        kb_markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Получить", callback_data="ai_btn:get_cert")]])
+        model = AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Кнопка Тест"}]',
+            "После кнопки!",
+        ])
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", model)
+        await dp.feed_update(bot, Update(update_id=5101, callback_query=CallbackQuery(
+            id="cb-btn-1", from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"),
+            chat_instance="ci", data="ai_btn:get_cert",
+            message=Message(message_id=5101, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"), text="Выбери", reply_markup=kb_markup),
+        )))
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        assert any(isinstance(c, SendMessage) and "После кнопки!" in (c.text or "") for c in transport.calls)
+
+        # 2. Photo message through real Dispatcher.feed_update
+        monkeypatch.setattr(ai_integration, "analyze_image_content", AsyncMock(return_value='[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Фото Диспатчер"}]'))
+        model.reset_mock(side_effect=True)
+        model.side_effect = ["После фото!"]
+        await dp.feed_update(bot, Update(update_id=5102, message=Message(
+            message_id=5102, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"),
+            from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"), caption="сделай",
+            photo=[PhotoSize(file_id="telegram-source", file_unique_id="u2", width=100, height=100)],
+        )))
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+        assert any(isinstance(c, SendMessage) and "После фото!" in (c.text or "") for c in transport.calls)
+
+        # 3. Hidden kickoff via _start_telegram_hidden_kickoff
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Скрытый Кикофф"}]',
+            "После кикоффа!",
+        ]
+        await handlers._start_telegram_hidden_kickoff(media_setup, bot, None, "[СИСТЕМНОЕ СООБЩЕНИЕ: старт]", dialogue_id=1, topic_id=1)
+        task = handlers.user_processing_tasks.get(media_setup)
+        if task:
+            await task
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 3
+        assert any(isinstance(c, SendMessage) and "После кикоффа!" in (c.text or "") for c in transport.calls)
+
+        # 4. Terminal AI failure -> real ai_retry:<log_id> callback via Dispatcher -> succeeds with doc + continuation
+        model.reset_mock(side_effect=True)
+        model.side_effect = TimeoutError("primary down")
+        s_fail = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Попробуй выдать ретраем", update_id=5104)
+        retry_btn = None
+        retry_msg_id = 5105
+        for c in transport.calls[s_fail:]:
+            if isinstance(c, SendMessage) and c.reply_markup:
+                for row in c.reply_markup.inline_keyboard:
+                    for b in row:
+                        if (b.callback_data or "").startswith("ai_retry:"):
+                            retry_btn = b
+        assert retry_btn is not None, [getattr(c, "reply_markup", None) for c in transport.calls[s_fail:] if isinstance(c, SendMessage)]
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Ретрай Успех"}]',
+            "После ретрая!",
+        ]
+        await dp.feed_update(bot, Update(update_id=5106, callback_query=CallbackQuery(
+            id="cb-retry-1", from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"),
+            chat_instance="ci", data=retry_btn.callback_data,
+            message=Message(message_id=retry_msg_id, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"), text="err",
+                            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[retry_btn]])),
+        )))
+        task = handlers.user_processing_tasks.get(media_setup)
+        if task:
+            await task
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 4
+        assert any(isinstance(c, SendMessage) and "После ретрая!" in (c.text or "") for c in transport.calls)
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_real_ai_fallback_retry_and_terminal_without_mocking_generate_response(session_factory, media_setup, monkeypatch):
+    """Exercise real ai_integration.generate_response primary/fallback/retry paths on issuance and continuation."""
+    source, _ = await seed_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    async with session_factory() as session:
+        cfg = await session.get(AIConfig, 1)
+        cfg.provider = "Deepseek"
+        cfg.deepseek_model = "deepseek-v4-flash"
+        cfg.deepseek_api_key = "ds-test-key"
+        cfg.fallback_provider = "Gemini"
+        cfg.fallback_model = "gemini-2.5-flash"
+        cfg.gemini_api_key = "gm-test-key"
+        cfg.allow_fallback = True
+        cfg.primary_timeout = 5
+        cfg.fallback_timeout = 5
+        await session.commit()
+
+    transport = ValidatingCertTelegramTransport()
+    async def stream(*args, **kwargs):
+        yield source
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport, include_automation=True)
+    try:
+        # 1. Primary fails on issuance -> fallback succeeds; primary fails on continuation -> fallback fails once (TimeoutError) then retry succeeds
+        ds_mock = AsyncMock(side_effect=[TimeoutError("ds issue"), TimeoutError("ds cont")])
+        gm_mock = AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Фоллбек Ретрай"}]',
+            TimeoutError("gm cont transient"),
+            "Продолжение после ретрая fallback!",
+        ])
+        monkeypatch.setattr(ai_integration, "_call_deepseek_api", ds_mock)
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", gm_mock)
+        await _send_user_text(dp, bot, media_setup, "Сделай с fallback", update_id=5201)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        assert any(isinstance(c, SendMessage) and "Продолжение после ретрая fallback!" in (c.text or "") for c in transport.calls)
+        assert ds_mock.await_count == 2
+        assert gm_mock.await_count == 3
+
+        # 2. Primary + fallback both fail on continuation -> terminal AIServiceError -> notice, 0 extra outer retries
+        ds_mock2 = AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Оба Упали"}]',
+            TimeoutError("ds down"),
+        ])
+        gm_mock2 = AsyncMock(side_effect=TimeoutError("gm down"))
+        monkeypatch.setattr(ai_integration, "_call_deepseek_api", ds_mock2)
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", gm_mock2)
+        s2 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Второй с падением", update_id=5202)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+        assert any(isinstance(c, SendMessage) and CONTINUATION_FAILED_USER_MESSAGE in (c.text or "") for c in transport.calls[s2:])
+        async with session_factory() as session:
+            k = make_issuance_key(3, media_setup, {"recipient": "Оба Упали", "issue_date": "07.11.2026"}, date="07.11.2026")
+            rec = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k))
+            assert rec.status == STATUS_COMPLETED and rec.continuation_status == CONT_FAILED and rec.continuation_attempts == 1
+            logs = (await session.scalars(select(AILog).where(AILog.user_id == media_setup))).all()
+            assert any(l.attempt_role == "fallback" and l.status == "success" for l in logs)
+            assert any(l.attempt_role == "fallback" and l.status == "error" for l in logs)
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_continuation_shapes_html_fallback_empty_guard_and_directives(session_factory, media_setup, monkeypatch):
+    """Test long split, HTML + invalid-HTML fallback, DATA-only empty reply guard, AI button click, real automation, SHOW_IMG, and RUN_TEST."""
+    source, _ = await seed_template(session_factory)
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc))
+    async with session_factory() as session:
+        # Real automation handler triggered by CERT_REAL_AUTO event
+        handler = AutomationHandler(name="RealAuto", is_active=True, all_topics=True, include_main_dialogue=True)
+        handler.conditions = [AutomationCondition(condition_type="event", operator="equals", expected_value="CERT_REAL_AUTO", sort_order=0)]
+        handler.actions = [AutomationAction(action_type="send_message", recipient_type="selected_user", recipient_user_id=media_setup, message_template="АВТОМАТИЗАЦИЯ СРАБОТАЛА!", sort_order=0)]
+        session.add(handler)
+        session.add(TestConfig(id=1, is_enabled=True, show_progress=True))
+        session.add(TestQuestion(text="Первый вопрос теста?", category="cat", sort_order=0))
+        await session.commit()
+
+    bad_html_fired = {"done": False}
+    class HtmlFlakyTransport(ValidatingCertTelegramTransport):
+        async def make_request(self, bot, method, timeout=None):
+            if isinstance(method, SendMessage) and method.parse_mode == "HTML" and "СЛОМАННЫЙ" in (method.text or "") and not bad_html_fired["done"]:
+                bad_html_fired["done"] = True
+                raise TelegramBadRequest(method=method, message="Bad Request: can't parse entities: Can't find end tag")
+            return await super().make_request(bot, method, timeout)
+
+    transport = HtmlFlakyTransport()
+    async def stream(*args, **kwargs):
+        yield source
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport, include_automation=True)
+    try:
+        # 1. Long reply (>4500 chars) + HTML/Markdown -> split into >=2 chunks with parse_mode='HTML'
+        long_cont = "**Заголовок** & <ok>\n\n" + ("Длинный абзац текста. " * 230)
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Длинный Ответ"}]',
+            long_cont,
+        ]))
+        s1 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "1", update_id=5301)
+        chunks = [c for c in transport.calls[s1:] if isinstance(c, SendMessage) and ("Заголовок" in (c.text or "") or "Длинный абзац" in (c.text or ""))]
+        assert len(chunks) >= 2 and chunks[0].parse_mode == "HTML" and "<b>Заголовок</b>" in chunks[0].text and "&amp;" in chunks[0].text
+
+        # 2. Invalid HTML on continuation -> real _safe_send_html recovers and delivers text
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Битый HTML"}]',
+            "СЛОМАННЫЙ <b>текст",
+        ]))
+        s2 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "2", update_id=5302)
+        assert bad_html_fired["done"] is True
+        assert any(isinstance(c, SendMessage) and "СЛОМАННЫЙ" in (c.text or "") for c in transport.calls[s2:])
+
+        # 3. Empty visible continuation (only <DATA>...) -> rejected BEFORE send-gate, DATA NOT applied, failure notice sent
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Пустой Ответ"}]',
+            '<DATA>{"current_state": {"blank_only": true}}</DATA>',
+        ]))
+        s3 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "3", update_id=5303)
+        assert any(isinstance(c, SendMessage) and CONTINUATION_FAILED_USER_MESSAGE in (c.text or "") for c in transport.calls[s3:])
+        async with session_factory() as session:
+            k3 = make_issuance_key(3, media_setup, {"recipient": "Пустой Ответ", "issue_date": "07.11.2026"}, date="07.11.2026")
+            rec3 = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k3))
+            assert rec3.continuation_status == CONT_FAILED
+            assert await session.scalar(select(AutomationConversationState)) is None
+
+        # 4. Continuation with AI button + real AutomationHandler + SHOW_IMG -> click actual button -> follow-up AI reply
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Кнопка Авто"}]',
+            'Продолжаем!\n[SHOW_IMG: portrait]\n[Записаться](btn:book_now)\n<DATA>{"events": ["CERT_REAL_AUTO"], "current_state": {"offered": true}}</DATA>',
+            "Отлично, записал тебя!",
+        ]))
+        s4 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "4", update_id=5304)
+        after4 = transport.calls[s4:]
+        assert any(isinstance(c, SendMessage) and "АВТОМАТИЗАЦИЯ СРАБОТАЛА!" in (c.text or "") for c in after4), [getattr(c, "text", None) for c in after4 if isinstance(c, SendMessage)]
+        assert any(isinstance(c, SendPhoto) for c in after4)
+        book_msg = next(c for c in after4 if isinstance(c, SendMessage) and c.reply_markup and "book_now" in str(c.reply_markup))
+        book_btn = next(b for row in book_msg.reply_markup.inline_keyboard for b in row if b.callback_data and "book_now" in b.callback_data)
+        s4b = len(transport.calls)
+        await dp.feed_update(bot, Update(update_id=5305, callback_query=CallbackQuery(
+            id="cb-book-1", from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"),
+            chat_instance="ci", data=book_btn.callback_data,
+            message=Message(message_id=5305, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"), text=book_msg.text, reply_markup=book_msg.reply_markup),
+        )))
+        assert any(isinstance(c, SendMessage) and "Отлично, записал тебя!" in (c.text or "") for c in transport.calls[s4b:])
+
+        # 5. Continuation with [START_TEST] directive -> starts TestSession and sends question 1
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Старт Теста"}]',
+            "Пройдём короткий тест!\n[START_TEST]",
+        ]))
+        s5 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "5", update_id=5306)
+        assert any(isinstance(c, SendMessage) and "Первый вопрос теста?" in (c.text or "") for c in transport.calls[s5:])
+        async with session_factory() as session:
+            assert await session.scalar(select(TestSession).where(TestSession.user_id == media_setup)) is not None
+    finally:
+        await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_different_templates_dates_real_topic_switch_new_dialogue_and_max_isolation(session_factory, media_setup, monkeypatch):
+    """Cover 2 different templates in same scope, MSK date rollover, real select_topic_ callback, new dialogue, and TG recovery ignoring MAX."""
+    source, _ = await seed_template(session_factory)
+    w, _ = normalized_source(source).size
+    cfg2 = bind_source(source, {
+        "guest": {"label": "Гость", "bbox": [40, 40, min(w - 40, 260), 100], "font_key": "certificate_regular",
+                  "min_font_size": 12, "max_font_size": 24, "align": "center", "valign": "middle",
+                  "color": "#FFFFFF", "uppercase": False, "max_lines": 1, "required": True},
+    })
+    async with session_factory() as session:
+        m2 = MediaLibrary(id=301, file_id="telegram-source", file_name="second_badge", media_type="photo",
+                          render_template_enabled=True, render_template_config=cfg2)
+        session.add(m2)
+        await session.flush()
+        await session.execute(media_collection_items.insert().values(collection_id=1, media_id=301))
+        # Seed a pending MAX receipt to confirm TG recovery ignores MAX
+        session.add(CertificateIssuanceReceipt(
+            user_id=100000000007, topic_id=1, dialogue_id=1, issuance_key="v2:max-only-rec",
+            status=STATUS_CERT_SENT, event_status=EVENT_PENDING, continuation_status=CONT_PENDING,
+            updated_at=datetime.utcnow() - timedelta(minutes=5),
+        ))
+        await session.commit()
+
+    clock = {"now": datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: clock["now"])
+    transport = ValidatingCertTelegramTransport()
+    async def stream(*args, **kwargs):
+        yield source
+    monkeypatch.setattr(transport, "stream_content", stream)
+    bot, dp = _make_dispatcher(transport, include_automation=True)
+    try:
+        # 1. Two different templates in same topic/dialogue
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Один Клиент"}]', "Cont 1",
+            '[RENDER_IMG_MEDIA: second_badge | {"guest": "Один Клиент"}]', "Cont 2",
+        ]))
+        await _send_user_text(dp, bot, media_setup, "Шаблон 1", update_id=5401)
+        await _send_user_text(dp, bot, media_setup, "Шаблон 2", update_id=5402)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+
+        # 2. Same template + same recipient on next MSK date -> issues 3rd doc
+        clock["now"] = datetime(2026, 11, 7, 21, 5, 0, tzinfo=timezone.utc)  # 08.11.2026 MSK
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Один Клиент"}]', "Cont 3",
+        ]))
+        await _send_user_text(dp, bot, media_setup, "На следующий день", update_id=5403)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 3
+
+        # 3. Real select_topic_2 callback changes current_topic_id -> then new dialogue (dialogue_id=2) allows re-issuance
+        await dp.feed_update(bot, Update(update_id=5404, callback_query=CallbackQuery(
+            id="cb-t2", from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"),
+            chat_instance="ci", data="select_topic_2",
+            message=Message(message_id=5404, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"), text="topics"),
+        )))
+        async with session_factory() as session:
+            u = await session.get(User, media_setup)
+            assert u.current_topic_id == 2
+            u.current_topic_id = 1
+            u.current_dialogue_id = 2
+            await session.commit()
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=[
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Один Клиент"}]', "Cont 4 new dlg",
+        ]))
+        await _send_user_text(dp, bot, media_setup, "В новом диалоге", update_id=5405)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 4
+
+        # 4. TG recovery ignores pending MAX receipt
+        recovered = await handlers.process_pending_telegram_certificate_continuations(bot, grace_seconds=0)
+        assert recovered == 0
+        async with session_factory() as session:
+            mx_rec = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == "v2:max-only-rec"))
+            assert mx_rec.status == STATUS_CERT_SENT and mx_rec.event_status == EVENT_PENDING
     finally:
         await _close_dispatcher(bot, dp)

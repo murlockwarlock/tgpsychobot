@@ -600,3 +600,85 @@ async def test_pg_rollback_preflight_shadow_backfill_and_atomic_send_gate(monkey
             assert len((await session.scalars(select(AutomationEvent).where(AutomationEvent.name == "PG_GATE_EV"))).all()) == 1
     finally:
         await pg_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_integration
+async def test_pg_two_isolated_instances_concurrent_issuance_and_continuation(monkeypatch):
+    """Simulate two separate bot processes against one PostgreSQL DB (separate pools, no shared in-process locks)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker as _asm, create_async_engine as _cae
+    from database import AutomationEvent
+    from event_service import _user_tx_locks
+    from ai_request_singleflight import single_flight
+
+    pg_engine_a, skip_reason = await _get_safe_postgres_engine()
+    if pg_engine_a is None:
+        pytest.skip(skip_reason)
+    pg_engine_b = _cae(pg_engine_a.url, future=True)
+    sessions_a = _asm(pg_engine_a, expire_on_commit=False)
+    sessions_b = _asm(pg_engine_b, expire_on_commit=False)
+    try:
+        await _clean_pg_schema(pg_engine_a)
+        await _seed_pg_user_and_template(sessions_a, user_id=7799)
+
+        key = "v2:pg-two-instances"
+        snap = serialize_issued_snapshot(
+            build_issued_snapshot(
+                media_id=10,
+                template_name="panda_certificate",
+                config_identity="c1",
+                source_sha256=None,
+                user_id=7799,
+                platform="telegram",
+                chat_id=7799,
+                dialogue_id=1,
+                topic_id=1,
+                issue_date="07.11.2026",
+                values={"recipient": "Два Инстанса", "issue_date": "07.11.2026"},
+                assistant_history_text="Готово",
+            )
+        )
+
+        async def worker_send(sf):
+            _user_tx_locks.clear()
+            single_flight._active_leases.clear()
+            rec, _ = await get_or_create_receipt(
+                sf, user_id=7799, topic_id=1, dialogue_id=1, issuance_key=key, issued_snapshot_json=snap,
+            )
+            _user_tx_locks.clear()
+            return await claim_receipt_for_sending(sf, rec.id, user_id=7799)
+
+        t1, t2 = await asyncio.gather(worker_send(sessions_a), worker_send(sessions_b))
+        winners = [t for t in (t1, t2) if t is not None]
+        assert len(winners) == 1
+
+        async with sessions_a() as session:
+            rec = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == key))
+            assert rec is not None
+            rid = rec.id
+        assert await mark_receipt_cert_sent(sessions_a, rid, user_id=7799, claim_token=winners[0], message_id="901") is True
+        await record_issuance_event_and_data(sessions_a, rid, user_id=7799)
+
+        async def worker_cont(sf):
+            _user_tx_locks.clear()
+            return await claim_receipt_for_continuation(sf, rid, user_id=7799)
+
+        c1, c2 = await asyncio.gather(worker_cont(sessions_a), worker_cont(sessions_b))
+        cont_winners = [c for c in (c1, c2) if c is not None]
+        assert len(cont_winners) == 1
+
+        # Concurrent continuation send-gate across separate pools: strictly 1 winner
+        block = [ServiceDataBlock(current_state={"two_inst": True}, events=["TWO_INST_EV"], metadata={}, save_mode="merge", raw_json="{}")]
+        async def worker_gate(sf):
+            _user_tx_locks.clear()
+            return await mark_continuation_send_started(
+                sf, rid, user_id=7799, claim_token=cont_winners[0].claim_token, deferred_service_blocks=block,
+            )
+
+        g1, g2 = await asyncio.gather(worker_gate(sessions_a), worker_gate(sessions_b))
+        assert sorted([g1, g2]) == [False, True]
+        async with sessions_a() as session:
+            assert len((await session.scalars(select(AutomationEvent).where(AutomationEvent.name == "TWO_INST_EV"))).all()) == 1
+    finally:
+        await pg_engine_b.dispose()
+        await pg_engine_a.dispose()

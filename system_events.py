@@ -99,3 +99,30 @@ def build_media_template_issued_system_message(
     if parts:
         return f'[СИСТЕМНОЕ СООБЩЕНИЕ: Выдан документ по шаблону "{sanitized_name}" ({", ".join(parts)})]'
     return f'[СИСТЕМНОЕ СООБЩЕНИЕ: Выдан документ по шаблону "{sanitized_name}"]'
+
+
+def build_media_template_suppressed_system_message(
+    template_name: str | None,
+    fields: Sequence[Mapping[str, Any]] | None = None,
+) -> str:
+    """Build transient canonical system note when a duplicate rendered-template issuance is suppressed."""
+    sanitized_name = sanitize_synthetic_text_fragment(template_name) or "шаблон"
+    parts: list[str] = []
+    for entry in fields or ():
+        raw_value = entry.get("value")
+        if raw_value is None:
+            continue
+        sanitized_value = sanitize_synthetic_text_fragment(str(raw_value))
+        if not sanitized_value:
+            continue
+        raw_label = entry.get("label") or entry.get("key") or ""
+        sanitized_label = sanitize_synthetic_text_fragment(str(raw_label)) or "поле"
+        parts.append(f'{sanitized_label}: "{sanitized_value}"')
+    spec = f'"{sanitized_name}" ({", ".join(parts)})' if parts else f'"{sanitized_name}"'
+    return (
+        f'[СИСТЕМНОЕ СООБЩЕНИЕ: Повторная отправка документа по шаблону {spec} отменена, '
+        'так как документ с этими же данными уже был выдан ранее в этом диалоге. '
+        'Не используй RENDER_IMG_MEDIA и не пиши, что только что отправил новый документ. '
+        'Ответь пользователю на его сообщение согласно промпту темы; '
+        'если ему нужен документ с другими данными, предложи указать их.]'
+    )

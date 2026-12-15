@@ -293,16 +293,22 @@ from certificate_followup_service import (
     CONTINUATION_FAILED_USER_MESSAGE,
     DEFAULT_LEASE_SECONDS,
     DEFAULT_RECOVERY_GRACE_SECONDS,
+    DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE,
+    DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE,
     EVENT_RECORDED,
     STATUS_CERT_SENT,
     STATUS_COMPLETED,
     build_issued_snapshot,
     claim_receipt_for_continuation,
     claim_receipt_for_sending,
+    classify_existing_receipt_reply,
+    commit_scoped_service_data_blocks,
     finalize_receipt_continuation,
     find_due_pending_receipts,
     flush_legacy_deferred_data_if_any,
     get_or_create_receipt,
+    is_post_issuance_continuation_enabled,
+    is_same_source_event,
     legacy_cert_callback_message,
     legacy_lookup_key_if_applicable,
     make_issuance_key,
@@ -310,6 +316,7 @@ from certificate_followup_service import (
     mark_receipt_cert_sent,
     mark_receipt_delivery_uncertain,
     mark_receipt_failed_before_send,
+    ordered_snapshot_fields,
     receipt_lease_heartbeat,
     reconcile_stuck_receipts,
     record_issuance_event_and_data,
@@ -493,6 +500,7 @@ log = logging.getLogger(__name__)
 plog = logging.getLogger("payment_events")
 user_locks = {}
 user_message_buffers = {}
+user_message_buffer_event_ids: dict[int, list[str]] = {}
 user_message_buffer_leases: dict[int, SingleFlightLease] = {}
 user_processing_tasks = {}
 user_isolated_turn_queues = {}
@@ -1819,6 +1827,7 @@ async def _invalidate_telegram_dialogue_runtime_state(user_id: int) -> None:
     async with _get_user_scheduling_lock(user_id):
         task = user_processing_tasks.pop(user_id, None)
         user_message_buffers.pop(user_id, None)
+        user_message_buffer_event_ids.pop(user_id, None)
         user_isolated_turn_queues.pop(user_id, None)
         lease = user_message_buffer_leases.pop(user_id, None)
     if lease is not None:
@@ -2245,6 +2254,9 @@ class MediaEditDelivery:
     user_history_persisted: bool = False
     assistant_history_persisted: bool = False
     continuation_receipt_id: int | None = None
+    duplicate_reply_kind: str | None = None
+    duplicate_template_name: str | None = None
+    duplicate_fields: tuple[dict[str, str], ...] = ()
 
 
 def _truncate_html_utf16(html_text: str, max_utf16: int = 1024) -> str:
@@ -2279,6 +2291,9 @@ async def _deliver_media_template(
     *,
     pending_user_text=None,
     pending_user_ai_context=None,
+    is_hidden_turn: bool = False,
+    source_event_ids: tuple[str, ...] | list[str] = (),
+    source_db_message_id: int | None = None,
 ):
     async def current():
         return await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id)
@@ -2329,6 +2344,8 @@ async def _deliver_media_template(
                 assistant_history_text=assistant_history_text,
                 pending_user_text=pending_user_text,
                 pending_user_ai_context=pending_user_ai_context,
+                source_event_ids=source_event_ids,
+                source_db_message_id=source_db_message_id,
             )
         )
 
@@ -2344,16 +2361,36 @@ async def _deliver_media_template(
             issued_snapshot_json=serialized_snapshot,
         )
 
+        same_event = is_same_source_event(
+            receipt.issued_snapshot_json,
+            event_ids=source_event_ids,
+            db_message_id=source_db_message_id,
+        )
+        dup_fields = tuple(ordered_snapshot_fields(rendered.values, rendered.field_labels))
+
         if receipt.status == STATUS_COMPLETED:
             log.info("Template document already delivered and completed for user %s, key %s", user_id, issuance_key)
             ev_names = await flush_legacy_deferred_data_if_any(async_session_maker, receipt.id, user_id=user_id)
             if ev_names:
                 await _process_pending_automation_events_best_effort(bot, user_id)
-            return MediaEditDelivery('[Шаблон изображения]', user_history_persisted=False, assistant_history_persisted=True)
+            reply_kind = classify_existing_receipt_reply(
+                receipt,
+                is_hidden_turn=is_hidden_turn,
+                same_source_event=same_event,
+            )
+            return MediaEditDelivery(
+                '[Шаблон изображения]',
+                user_history_persisted=same_event,
+                assistant_history_persisted=True,
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
 
         if receipt.status == STATUS_CERT_SENT:
             log.info("Template document already delivered (cert_sent) for user %s, receipt=%s", user_id, receipt.id)
             scope_ok = True
+            event_record_failed = False
             if receipt.event_status != EVENT_RECORDED:
                 try:
                     ev_res = await record_issuance_event_and_data(async_session_maker, receipt.id, user_id=user_id)
@@ -2367,13 +2404,32 @@ async def _deliver_media_template(
                         user_id,
                         ev_err,
                     )
-                    scope_ok = False
-            cont_id = receipt.id if scope_ok and receipt.continuation_status in (None, CONT_PENDING) else None
+                    event_record_failed = True
+            cont_id = (
+                receipt.id
+                if scope_ok
+                and not event_record_failed
+                and receipt.continuation_status in (None, CONT_PENDING)
+                and is_post_issuance_continuation_enabled()
+                else None
+            )
+            reply_kind = None
+            if cont_id is None:
+                reply_kind = classify_existing_receipt_reply(
+                    receipt,
+                    is_hidden_turn=is_hidden_turn,
+                    same_source_event=same_event,
+                    event_record_failed=event_record_failed,
+                    scope_ok=scope_ok,
+                )
             return MediaEditDelivery(
-                '[Шаблон изображения]',
-                user_history_persisted=False,
+                '[Шаблон изображения]' if scope_ok else None,
+                user_history_persisted=same_event,
                 assistant_history_persisted=True,
                 continuation_receipt_id=cont_id,
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
             )
 
         if receipt.status not in CLAIMABLE_SEND_STATUSES:
@@ -2383,7 +2439,19 @@ async def _deliver_media_template(
                 receipt.status,
                 user_id,
             )
-            return MediaEditDelivery('[Шаблон изображения]', user_history_persisted=False, assistant_history_persisted=True)
+            reply_kind = classify_existing_receipt_reply(
+                receipt,
+                is_hidden_turn=is_hidden_turn,
+                same_source_event=same_event,
+            )
+            return MediaEditDelivery(
+                '[Шаблон изображения]',
+                user_history_persisted=same_event,
+                assistant_history_persisted=True,
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
 
         claim_token = await claim_receipt_for_sending(
             async_session_maker,
@@ -2523,6 +2591,9 @@ async def _deliver_media_edit(
     *,
     pending_user_text=None,
     pending_user_ai_context=None,
+    is_hidden_turn: bool = False,
+    source_event_ids: tuple[str, ...] | list[str] = (),
+    source_db_message_id: int | None = None,
 ):
     if re.search(r'\bRENDER_IMG_MEDIA\b', response, re.I):
         return await _deliver_media_template(
@@ -2534,6 +2605,9 @@ async def _deliver_media_edit(
             deferred_service_blocks=deferred_service_blocks,
             pending_user_text=pending_user_text,
             pending_user_ai_context=pending_user_ai_context,
+            is_hidden_turn=is_hidden_turn,
+            source_event_ids=source_event_ids,
+            source_db_message_id=source_db_message_id,
         )
     directive, clean_text = extract_media_edit_directive(response)
     if clean_text == response.strip() and directive is None:
@@ -2795,6 +2869,111 @@ class ScopedAIKickoff:
     before_send_hook: Any = None
 
 
+async def _reply_after_suppressed_duplicate_template(
+    bot: Bot,
+    user_id: int,
+    dialogue_id: int | None,
+    topic_id: int | None,
+    delivery: MediaEditDelivery,
+    *,
+    user_text: str | None = None,
+    exclude_user_message_id: int | None = None,
+    state: FSMContext | None = None,
+) -> None:
+    """Ensure a new user turn never ends silently when a duplicate RENDER_IMG_MEDIA is suppressed."""
+    kind = delivery.duplicate_reply_kind
+    if not kind:
+        return
+    if not await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id):
+        return
+
+    async def _send_fallback(text: str) -> None:
+        if not await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id):
+            return
+        await bot.send_message(chat_id=user_id, text=text)
+        async with async_session_maker() as session:
+            session.add(
+                DBMessage(
+                    user_id=user_id,
+                    role='assistant',
+                    content=text,
+                    dialogue_id=dialogue_id,
+                    topic_id=topic_id,
+                )
+            )
+            await session.commit()
+
+    if kind == "uncertain":
+        await _send_fallback(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE)
+        return
+    if kind == "pending_continuation":
+        await _send_fallback(CONTINUATION_FAILED_USER_MESSAGE)
+        return
+
+    if is_post_issuance_continuation_enabled() and dialogue_id is not None:
+        from system_events import build_media_template_suppressed_system_message
+
+        note = build_media_template_suppressed_system_message(
+            delivery.duplicate_template_name,
+            delivery.duplicate_fields,
+        )
+        if user_text and exclude_user_message_id is not None:
+            synthetic_prompt = f"{user_text}\n\n{note}"
+            nav_msg_id: int | None = exclude_user_message_id
+        else:
+            synthetic_prompt = note
+            nav_msg_id = None
+
+        send_gated = False
+
+        async def _gate_duplicate_reply(
+            *,
+            deferred_service_blocks: Any = None,
+            service_scope: tuple[int | None, int | None] | None = None,
+            event_names_out: list[str] | None = None,
+            reason_out: list[str] | None = None,
+        ) -> bool:
+            nonlocal send_gated
+            ok = await commit_scoped_service_data_blocks(
+                async_session_maker,
+                user_id=user_id,
+                dialogue_id=dialogue_id,
+                topic_id=topic_id,
+                deferred_service_blocks=deferred_service_blocks,
+                service_scope=service_scope,
+                event_names_out=event_names_out,
+                reason_out=reason_out,
+            )
+            if ok:
+                send_gated = True
+            return ok
+
+        kickoff = ScopedAIKickoff(
+            user_id=user_id,
+            expected_dialogue_id=dialogue_id,
+            expected_topic_id=topic_id,
+            synthetic_prompt=synthetic_prompt,
+            is_hidden=True,
+            navigation_message_id=nav_msg_id,
+            allow_media_template_render=False,
+            track_user_activity=False,
+            suppress_error_message=True,
+            before_send_hook=_gate_duplicate_reply,
+        )
+        try:
+            outcome = await process_buffered_messages(user_id, bot, state, scoped_kickoff=kickoff)
+        except Exception:
+            log.exception("Telegram duplicate-template reply turn failed user_id=%s", user_id)
+            outcome = KickoffOutcome("failed_uncertain" if send_gated else "failed_before_send")
+        status = outcome.status if isinstance(outcome, KickoffOutcome) else (
+            "failed_uncertain" if send_gated else "failed_before_send"
+        )
+        if status in ("delivered", "scope_changed", "failed_uncertain"):
+            return
+
+    await _send_fallback(DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE)
+
+
 async def _run_telegram_certificate_continuation(
     bot: Bot,
     user_id: int,
@@ -3012,6 +3191,7 @@ async def process_buffered_messages(
     isolated_prompt: str | None = None,
     scoped_kickoff: ScopedAIKickoff | None = None,
 ):
+    current_event_ids: tuple[str, ...] = ()
     if scoped_kickoff is not None:
         full_text = scoped_kickoff.synthetic_prompt
         history_user_text = None
@@ -3024,6 +3204,7 @@ async def process_buffered_messages(
         if user_id not in user_message_buffers or not user_message_buffers[user_id]:
             return
         messages = user_message_buffers.pop(user_id)
+        current_event_ids = tuple(user_message_buffer_event_ids.pop(user_id, ()))
         if await _resend_active_spread_choice(bot, user_id):
             return
         full_text = "\n".join(messages)
@@ -3151,6 +3332,8 @@ async def process_buffered_messages(
         ai_context_content = response_capture.get("raw_response") or response_text
         if not await _check_scope_guard():
             return KickoffOutcome("scope_changed")
+        if is_continuation_turn and not (response_text or "").strip():
+            raise AIServiceError("ИИ вернул пустой ответ")
         if is_continuation_turn and re.search(r'\bRENDER_IMG_MEDIA\b', response_text, re.I):
             await _delete_ai_processing_message(processing_message)
             processing_message = None
@@ -3179,12 +3362,15 @@ async def process_buffered_messages(
             deferred_service_blocks=None if is_continuation_turn else (response_capture.get("deferred_service_blocks") if response_capture else None),
             pending_user_text=None if is_hidden_turn else history_user_text,
             pending_user_ai_context=None if is_hidden_turn else user_ai_context_content,
+            is_hidden_turn=is_hidden_turn,
+            source_event_ids=current_event_ids,
         )
         if media_delivery is not None:
             await _cancel_task(typing_task)
             typing_task = None
             await _delete_ai_processing_message(processing_message)
             processing_message = None
+            persisted_user_msg_id: int | None = None
             if (
                 media_delivery.content is not None
                 and await media_edit_context_is_current(async_session_maker, user_id, request_dialogue_id, request_topic_id)
@@ -3194,8 +3380,11 @@ async def process_buffered_messages(
                 if need_user or need_assistant:
                     async with async_session_maker() as session:
                         if need_user:
-                            session.add(DBMessage(user_id=user_id, role='user', content=history_user_text, ai_context_content=user_ai_context_content,
-                                                  dialogue_id=request_dialogue_id, topic_id=request_topic_id))
+                            user_db_msg = DBMessage(user_id=user_id, role='user', content=history_user_text, ai_context_content=user_ai_context_content,
+                                                    dialogue_id=request_dialogue_id, topic_id=request_topic_id)
+                            session.add(user_db_msg)
+                            await session.flush()
+                            persisted_user_msg_id = user_db_msg.id
                         if need_assistant:
                             session.add(DBMessage(user_id=user_id, role='assistant', content=media_delivery.content,
                                                   dialogue_id=request_dialogue_id, topic_id=request_topic_id))
@@ -3205,6 +3394,17 @@ async def process_buffered_messages(
                     bot,
                     user_id,
                     media_delivery.continuation_receipt_id,
+                    state=state,
+                )
+            elif media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    bot,
+                    user_id,
+                    request_dialogue_id,
+                    request_topic_id,
+                    media_delivery,
+                    user_text=full_text if not is_hidden_turn else None,
+                    exclude_user_message_id=persisted_user_msg_id,
                     state=state,
                 )
             return KickoffOutcome("delivered") if media_delivery.content is not None else KickoffOutcome("scope_changed")
@@ -3278,6 +3478,17 @@ async def process_buffered_messages(
 
         if not await _check_scope_guard():
             return _scope_drop_outcome()
+        if (
+            is_continuation_turn
+            and not (clean_text or "").strip()
+            and not response_text_markup
+            and not audios
+            and not random_imgs
+            and not choices
+            and not choices_hidden
+            and not show_imgs
+        ):
+            raise AIServiceError("ИИ вернул пустой ответ")
         if not await _enter_send_gate():
             return KickoffOutcome(last_gate_fail_status)
 
@@ -4242,6 +4453,7 @@ async def process_response_button(callback: CallbackQuery, state: FSMContext, bo
         if not accepted or not isinstance(button_text, str) or not button_text:
             return
         user_message_buffers[user_id] = [build_ai_button_system_message(button_text, action)]
+        user_message_buffer_event_ids[user_id] = [f"tg_cb:{callback.id}"]
         await process_buffered_messages(
             user_id,
             bot,
@@ -4350,6 +4562,7 @@ async def process_ai_retry(callback: CallbackQuery, state: FSMContext, bot: Bot)
                 if user_id not in user_message_buffers:
                     user_message_buffers[user_id] = []
                 user_message_buffers[user_id].append(prompt_to_retry)
+                user_message_buffer_event_ids.setdefault(user_id, []).append(f"tg_retry:{failed_log_id}")
                 user_message_buffer_leases[user_id] = lease
                 _ensure_telegram_drain_runner(user_id, bot, state, initial_delay=0.0)
             except BaseException:
@@ -4360,6 +4573,10 @@ async def process_ai_retry(callback: CallbackQuery, state: FSMContext, bot: Bot)
                     user_message_buffers[user_id].pop()
                     if not user_message_buffers[user_id]:
                         user_message_buffers.pop(user_id, None)
+                if user_id in user_message_buffer_event_ids:
+                    user_message_buffer_event_ids[user_id].pop()
+                    if not user_message_buffer_event_ids[user_id]:
+                        user_message_buffer_event_ids.pop(user_id, None)
                 single_flight.release(lease)
                 raise
 
@@ -10171,9 +10388,10 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
     except Exception as settle_err:
         log.debug("settle_pending_receipts_on_user_message error ignored in process_user_prompt: %s", settle_err)
     async with async_session_maker() as session:
-        session.add(
-            DBMessage(user_id=user_id, role='user', content=prompt_text, dialogue_id=dialogue_id, topic_id=topic_id))
+        prompt_user_msg = DBMessage(user_id=user_id, role='user', content=prompt_text, dialogue_id=dialogue_id, topic_id=topic_id)
+        session.add(prompt_user_msg)
         await session.commit()
+        prompt_user_msg_id = prompt_user_msg.id
 
     locale = await _get_user_locale(user_id)
     thinking_msg = await message.answer(
@@ -10215,6 +10433,7 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             topic_id,
             ai_config,
             deferred_service_blocks=resp_cap.get("deferred_service_blocks"),
+            source_db_message_id=prompt_user_msg_id,
         )
         if media_delivery is not None:
             await _delete_ai_processing_message(thinking_msg)
@@ -10232,6 +10451,17 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                     bot,
                     user_id,
                     media_delivery.continuation_receipt_id,
+                    state=state,
+                )
+            elif media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    bot,
+                    user_id,
+                    dialogue_id,
+                    topic_id,
+                    media_delivery,
+                    user_text=prompt_text,
+                    exclude_user_message_id=prompt_user_msg_id,
                     state=state,
                 )
             return
@@ -26064,6 +26294,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
         # =========================================================================
         # Outer Conversational Layer: Fresh scope checks, message sending, assistant DB persistence
         # =========================================================================
+        photo_event_ids = (f"tg_photo:{message.message_id}",) if getattr(message, "message_id", None) is not None else ()
         media_delivery = await _deliver_media_edit(
             bot,
             user_id,
@@ -26072,6 +26303,8 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             current_topic_id,
             ai_config,
             deferred_service_blocks=service_blocks if has_media_template else None,
+            source_event_ids=photo_event_ids,
+            source_db_message_id=photo_msg_id,
         )
         if media_delivery is not None:
             if processing_msg:
@@ -26090,6 +26323,17 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                     bot,
                     user_id,
                     media_delivery.continuation_receipt_id,
+                    state=state,
+                )
+            elif media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    bot,
+                    user_id,
+                    current_dialogue_id,
+                    current_topic_id,
+                    media_delivery,
+                    user_text=user_photo_msg.content,
+                    exclude_user_message_id=photo_msg_id,
                     state=state,
                 )
             return
@@ -26698,10 +26942,14 @@ async def handle_ai_chat(message: Message, state: FSMContext, bot: Bot):
         if lease is None:
             busy = True
         else:
+            appended_event_id = False
             try:
                 if user_id not in user_message_buffers:
                     user_message_buffers[user_id] = []
                 user_message_buffers[user_id].append(message.text)
+                if getattr(message, "message_id", None) is not None:
+                    user_message_buffer_event_ids.setdefault(user_id, []).append(f"tg:{message.message_id}")
+                    appended_event_id = True
                 user_message_buffer_leases[user_id] = lease
                 _ensure_telegram_drain_runner(user_id, bot, state, initial_delay=0.8)
             except BaseException:
@@ -26710,6 +26958,10 @@ async def handle_ai_chat(message: Message, state: FSMContext, bot: Bot):
                     user_message_buffers[user_id].pop()
                     if not user_message_buffers[user_id]:
                         user_message_buffers.pop(user_id, None)
+                if appended_event_id and user_id in user_message_buffer_event_ids:
+                    user_message_buffer_event_ids[user_id].pop()
+                    if not user_message_buffer_event_ids[user_id]:
+                        user_message_buffer_event_ids.pop(user_id, None)
                 single_flight.release(lease)
                 raise
 

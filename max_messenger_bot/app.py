@@ -1210,7 +1210,18 @@ class MaxBotApplication:
                 ),
             )
             return
-        self.spawn_ai_user_task(message.sender.user_id, common.run_ai_dialogue(self.client, message.chat_id, message.sender.user_id, text, self.states), lease)
+        self.spawn_ai_user_task(
+            message.sender.user_id,
+            common.run_ai_dialogue(
+                self.client,
+                message.chat_id,
+                message.sender.user_id,
+                text,
+                self.states,
+                source_message_id=message.message_id,
+            ),
+            lease,
+        )
 
     async def _read_text_attachment(self, message: IncomingMessage) -> str | None:
         try:
@@ -1271,7 +1282,14 @@ class MaxBotApplication:
             return
         if not await common.ensure_access_before_chat(self.client, message.chat_id, user):
             return
-        await common.run_ai_dialogue_with_image(self.client, message.chat_id, message.sender.user_id, image_bytes, caption)
+        await common.run_ai_dialogue_with_image(
+            self.client,
+            message.chat_id,
+            message.sender.user_id,
+            image_bytes,
+            caption,
+            source_message_id=message.message_id,
+        )
 
 
     async def handle_callback(self, callback: IncomingCallback) -> None:
@@ -1823,7 +1841,14 @@ class MaxBotApplication:
                     return
                 self.spawn_ai_user_task(
                     user_id,
-                    common.run_ai_dialogue(self.client, chat_id, user_id, prompt, self.states),
+                    common.run_ai_dialogue(
+                        self.client,
+                        chat_id,
+                        user_id,
+                        prompt,
+                        self.states,
+                        source_message_id=f"cb:{callback.callback_id}" if callback.callback_id else None,
+                    ),
                     lease,
                 )
             return

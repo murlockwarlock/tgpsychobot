@@ -13,7 +13,7 @@ Separates three phases on ``CertificateIssuanceReceipt``:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -75,6 +75,16 @@ CONTINUATION_FAILED_USER_MESSAGE = (
     "Документ доставлен, но не удалось автоматически продолжить диалог. "
     "Напишите любое сообщение — продолжим с этого места."
 )
+DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE = (
+    "Документ с этими же данными уже был отправлен ранее в этом диалоге. "
+    "Если нужен вариант с другими данными (например, другим именем или датой), напишите их — "
+    "или напишите, чем ещё я могу помочь."
+)
+DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE = (
+    "Статус предыдущей отправки этого документа не подтверждён — возможно, он уже был доставлен. "
+    "Чтобы избежать дубликата, повторная отправка заблокирована. "
+    "Проверьте сообщения выше или напишите, если нужна помощь."
+)
 
 # Pre-v2 receipts hashed only (media_id, user_id, recipient, date).
 _LEGACY_KEY_FIELD_NAMES = frozenset({"recipient", "issue_date"})
@@ -96,6 +106,7 @@ class ReceiptSnapshot:
     deferred_data_json: str | None
     issued_snapshot_json: str | None
     chat_id: int | None
+    lease_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,7 +171,13 @@ class PendingReceiptWork:
     needs_continuation: bool
 
 
-def _to_receipt_snapshot(receipt: CertificateIssuanceReceipt) -> ReceiptSnapshot:
+def _to_receipt_snapshot(
+    receipt: CertificateIssuanceReceipt,
+    *,
+    now: datetime | None = None,
+) -> ReceiptSnapshot:
+    ref_now = now if now is not None else datetime.utcnow()
+    lease_active = bool(receipt.lease_until is not None and receipt.lease_until > ref_now)
     return ReceiptSnapshot(
         id=int(receipt.id),
         user_id=int(receipt.user_id),
@@ -176,6 +193,7 @@ def _to_receipt_snapshot(receipt: CertificateIssuanceReceipt) -> ReceiptSnapshot
         deferred_data_json=receipt.deferred_data_json,
         issued_snapshot_json=receipt.issued_snapshot_json,
         chat_id=receipt.chat_id,
+        lease_active=lease_active,
     )
 
 
@@ -278,9 +296,11 @@ def build_issued_snapshot(
     assistant_history_text: str | None = None,
     pending_user_text: str | None = None,
     pending_user_ai_context: str | None = None,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
 ) -> dict[str, Any]:
     """Capture immutable factual issuance metadata before any external delivery call."""
-    return {
+    snapshot: dict[str, Any] = {
         "version": 1,
         "media_id": int(media_id),
         "template_name": str(template_name) if template_name else f"#{media_id}",
@@ -297,6 +317,67 @@ def build_issued_snapshot(
         "pending_user_text": pending_user_text,
         "pending_user_ai_context": pending_user_ai_context,
     }
+    clean_eids = [str(eid) for eid in (source_event_ids or ()) if eid]
+    if clean_eids:
+        snapshot["source_event_ids"] = list(dict.fromkeys(clean_eids))
+    if source_db_message_id is not None:
+        snapshot["source_db_message_id"] = int(source_db_message_id)
+    return snapshot
+
+
+def is_same_source_event(
+    snapshot_json: str | None,
+    *,
+    event_ids: Sequence[str] | None = None,
+    db_message_id: int | None = None,
+) -> bool:
+    """Return True if the current incoming turn replays the exact source event stored on a receipt."""
+    snapshot = deserialize_issued_snapshot(snapshot_json)
+    if not snapshot:
+        return False
+    cur_eids = [str(eid) for eid in (event_ids or ()) if eid]
+    rec_eids = snapshot.get("source_event_ids")
+    if cur_eids and isinstance(rec_eids, list) and rec_eids:
+        rec_set = {str(eid) for eid in rec_eids if eid}
+        if rec_set and all(eid in rec_set for eid in cur_eids):
+            return True
+    rec_db_id = snapshot.get("source_db_message_id")
+    if db_message_id is not None and rec_db_id is not None:
+        try:
+            if int(db_message_id) == int(rec_db_id):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def classify_existing_receipt_reply(
+    receipt: ReceiptSnapshot,
+    *,
+    is_hidden_turn: bool,
+    same_source_event: bool,
+    event_record_failed: bool = False,
+    scope_ok: bool = True,
+) -> str | None:
+    """Decide whether a suppressed repeat RENDER_IMG_MEDIA requires a user-facing reply.
+
+    Returns ``None`` for hidden kickoffs, exact replays of the triggering event, stale
+    scopes, or actively leased concurrent deliveries; otherwise returns one of
+    ``'already_sent'``, ``'pending_continuation'``, or ``'uncertain'``.
+    """
+    if is_hidden_turn or same_source_event or not scope_ok:
+        return None
+    if receipt.status == STATUS_COMPLETED:
+        return "already_sent"
+    if receipt.status == STATUS_CERT_SENT:
+        if event_record_failed:
+            return "pending_continuation"
+        if receipt.continuation_status == CONT_RUNNING and receipt.lease_active:
+            return None
+        return "already_sent"
+    if receipt.status == STATUS_SENDING and receipt.lease_active:
+        return None
+    return "uncertain"
 
 
 def serialize_issued_snapshot(snapshot: Mapping[str, Any] | None) -> str | None:
@@ -392,7 +473,6 @@ async def get_or_create_receipt(
     from event_service import run_user_transaction
 
     norm_topic = scope_topic_id(topic_id)
-    now = datetime.utcnow()
 
     async def _find_existing(session: AsyncSession) -> CertificateIssuanceReceipt | None:
         existing = await session.scalar(
@@ -418,6 +498,7 @@ async def get_or_create_receipt(
         return None
 
     async def _op(session: AsyncSession, _user: User) -> tuple[ReceiptSnapshot, bool]:
+        now = datetime.utcnow()
         existing = await _find_existing(session)
         if existing is not None:
             if existing.status in CLAIMABLE_SEND_STATUSES:
@@ -431,7 +512,7 @@ async def get_or_create_receipt(
             elif existing.chat_id is None and chat_id is not None:
                 existing.chat_id = chat_id
                 await session.flush()
-            return _to_receipt_snapshot(existing), False
+            return _to_receipt_snapshot(existing, now=now), False
 
         receipt = CertificateIssuanceReceipt(
             user_id=user_id,
@@ -447,7 +528,7 @@ async def get_or_create_receipt(
         )
         session.add(receipt)
         await session.flush()
-        return _to_receipt_snapshot(receipt), True
+        return _to_receipt_snapshot(receipt, now=now), True
 
     try:
         return await run_user_transaction(session_maker, user_id, _op)
@@ -455,7 +536,7 @@ async def get_or_create_receipt(
         async with session_maker() as session:
             existing = await _find_existing(session)
             if existing is not None:
-                return _to_receipt_snapshot(existing), False
+                return _to_receipt_snapshot(existing, now=datetime.utcnow()), False
             raise
 
 
@@ -1099,6 +1180,47 @@ async def mark_continuation_send_started(
                 else receipt.dialogue_id
             )
             eff_topic_id = service_scope[1] if service_scope is not None else msg_topic
+            apply_res = await apply_service_data_blocks(
+                session,
+                user=user,
+                dialogue_id=eff_dialogue_id,
+                topic_id=eff_topic_id,
+                blocks=list(deferred_service_blocks),
+            )
+            if event_names_out is not None:
+                event_names_out.extend(apply_res.event_names)
+        return True
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def commit_scoped_service_data_blocks(
+    session_maker: Any,
+    *,
+    user_id: int,
+    dialogue_id: int | None,
+    topic_id: int | None,
+    deferred_service_blocks: Any = None,
+    service_scope: tuple[int | None, int | None] | None = None,
+    event_names_out: list[str] | None = None,
+    reason_out: list[str] | None = None,
+) -> bool:
+    """Atomically verify current user scope and apply deferred ``<DATA>`` blocks for a reply turn."""
+    from automation_engine import apply_service_data_blocks
+    from event_service import run_user_transaction
+
+    async def _op(session: AsyncSession, user: User) -> bool:
+        if user.current_dialogue_id != dialogue_id or user.current_topic_id != topic_id:
+            if reason_out is not None:
+                reason_out.append("scope_changed")
+            return False
+        if deferred_service_blocks:
+            eff_dialogue_id = (
+                service_scope[0]
+                if service_scope is not None and service_scope[0] is not None
+                else dialogue_id
+            )
+            eff_topic_id = service_scope[1] if service_scope is not None else topic_id
             apply_res = await apply_service_data_blocks(
                 session,
                 user=user,

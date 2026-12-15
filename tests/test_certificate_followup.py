@@ -20,6 +20,8 @@ from certificate_followup_service import (
     CONT_RUNNING,
     CONT_SKIPPED,
     CONT_UNCERTAIN,
+    DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE,
+    DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE,
     EVENT_PENDING,
     EVENT_RECORDED,
     ISSUANCE_KEY_V2_PREFIX,
@@ -34,15 +36,19 @@ from certificate_followup_service import (
     STATUS_SENDING,
     STATUS_STARTED,
     STATUS_UNCERTAIN,
+    ReceiptSnapshot,
     build_issued_snapshot,
     claim_receipt_for_continuation,
     claim_receipt_for_sending,
+    classify_existing_receipt_reply,
+    commit_scoped_service_data_blocks,
     deserialize_issued_snapshot,
     finalize_receipt_continuation,
     find_due_pending_receipts,
     flush_legacy_deferred_data_if_any,
     get_or_create_receipt,
     handle_cert_callback_max,
+    is_same_source_event,
     legacy_cert_callback_message,
     legacy_lookup_key_if_applicable,
     make_issuance_key,
@@ -682,3 +688,108 @@ async def test_mark_continuation_send_started_rejects_lease_expired_while_waitin
         assert row.send_started_at is None
         assert await session.scalar(select(AutomationConversationState)) is None
         assert (await session.scalars(select(AutomationEvent))).all() == []
+
+
+@pytest.mark.asyncio
+async def test_source_event_dedup_classify_reply_and_scoped_data_commit(session_factory):
+    from max_messenger_bot.models import parse_message
+    from system_events import build_media_template_suppressed_system_message
+
+    # Neutral suppressed-issuance transient system message escapes injection chars and avoids "сертификат"
+    msg = build_media_template_suppressed_system_message(
+        'event_badge"x',
+        [{"label": "Гость [1]", "value": "Иван\n(Петров)\\z"}],
+    )
+    assert msg.startswith("[СИСТЕМНОЕ СООБЩЕНИЕ:")
+    assert "сертификат" not in msg.lower()
+    assert "\n" not in msg
+    assert '\\"' in msg and "\\[" in msg and "\\(" in msg and "\\\\" in msg
+    assert "RENDER_IMG_MEDIA" in msg
+
+    # is_same_source_event: exact/subset match vs mixed batch vs db_message_id vs None
+    snap = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=3,
+            template_name="tpl",
+            config_identity="c1",
+            source_sha256=None,
+            user_id=5010,
+            platform="telegram",
+            chat_id=5010,
+            dialogue_id=1,
+            topic_id=None,
+            issue_date="07.11.2026",
+            values={"guest": "Анна"},
+            source_event_ids=["tg:10", "tg:11"],
+            source_db_message_id=77,
+        )
+    )
+    assert is_same_source_event(snap, event_ids=["tg:10"]) is True
+    assert is_same_source_event(snap, event_ids=["tg:10", "tg:11"]) is True
+    assert is_same_source_event(snap, event_ids=["tg:10", "tg:12"]) is False
+    assert is_same_source_event(snap, event_ids=["tg:12"]) is False
+    assert is_same_source_event(snap, db_message_id=77) is True
+    assert is_same_source_event(snap, db_message_id=78) is False
+    assert is_same_source_event(None, event_ids=["tg:10"], db_message_id=77) is False
+
+    # MAX parse_message extracts body.mid into IncomingMessage.message_id
+    parsed = parse_message({
+        "update_type": "message_created",
+        "message": {
+            "sender": {"user_id": 42, "name": "U"},
+            "recipient": {"chat_id": 99},
+            "body": {"mid": "mid-body-42", "text": "Привет"},
+        },
+    })
+    assert parsed is not None and parsed.message_id == "mid-body-42"
+
+    # classify_existing_receipt_reply covers every status and lease/replay flag
+    def _rs(status, cont_status=None, lease_active=False):
+        return ReceiptSnapshot(
+            id=1, user_id=1, topic_id=0, dialogue_id=1, issuance_key="v2:x",
+            status=status, event_status=EVENT_RECORDED, event_message_id=1,
+            continuation_status=cont_status, continuation_attempts=0,
+            certificate_message_id="1", deferred_data_json=None,
+            issued_snapshot_json=snap, chat_id=1, lease_active=lease_active,
+        )
+
+    assert classify_existing_receipt_reply(_rs(STATUS_COMPLETED), is_hidden_turn=True, same_source_event=False) is None
+    assert classify_existing_receipt_reply(_rs(STATUS_COMPLETED), is_hidden_turn=False, same_source_event=True) is None
+    assert classify_existing_receipt_reply(_rs(STATUS_COMPLETED), is_hidden_turn=False, same_source_event=False, scope_ok=False) is None
+    assert classify_existing_receipt_reply(_rs(STATUS_COMPLETED), is_hidden_turn=False, same_source_event=False) == "already_sent"
+    assert classify_existing_receipt_reply(_rs(STATUS_CERT_SENT, CONT_RUNNING, lease_active=True), is_hidden_turn=False, same_source_event=False) is None
+    assert classify_existing_receipt_reply(_rs(STATUS_CERT_SENT, CONT_RUNNING, lease_active=False), is_hidden_turn=False, same_source_event=False) == "already_sent"
+    assert classify_existing_receipt_reply(_rs(STATUS_CERT_SENT, CONT_SKIPPED), is_hidden_turn=False, same_source_event=False) == "already_sent"
+    assert classify_existing_receipt_reply(_rs(STATUS_CERT_SENT, CONT_PENDING), is_hidden_turn=False, same_source_event=False, event_record_failed=True) == "pending_continuation"
+    assert classify_existing_receipt_reply(_rs(STATUS_SENDING, lease_active=True), is_hidden_turn=False, same_source_event=False) is None
+    assert classify_existing_receipt_reply(_rs(STATUS_SENDING, lease_active=False), is_hidden_turn=False, same_source_event=False) == "uncertain"
+    for st in (STATUS_UNCERTAIN, STATUS_LEGACY_FAILED, STATUS_LEGACY_RESUMING):
+        assert classify_existing_receipt_reply(_rs(st), is_hidden_turn=False, same_source_event=False) == "uncertain"
+    assert "сертификат" not in DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE.lower()
+    assert "сертификат" not in DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE.lower()
+
+    # commit_scoped_service_data_blocks + topic_id=None CAS separation
+    uid = 5011
+    await _ensure_user(session_factory, uid, dialogue_id=1, topic_id=None)
+    rec_main, created = await get_or_create_receipt(
+        session_factory, user_id=uid, topic_id=None, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap,
+    )
+    assert created is True and rec_main.topic_id == 0
+    rec_t1, created_t1 = await get_or_create_receipt(
+        session_factory, user_id=uid, topic_id=1, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap,
+    )
+    assert created_t1 is True and rec_t1.id != rec_main.id
+
+    reasons: list[str] = []
+    ev_out: list[str] = []
+    block = [ServiceDataBlock(current_state={"dup_ok": True}, events=["DUP_EV"], metadata={}, save_mode="merge", raw_json="{}")]
+    assert await commit_scoped_service_data_blocks(
+        session_factory, user_id=uid, dialogue_id=1, topic_id=2,
+        deferred_service_blocks=block, event_names_out=ev_out, reason_out=reasons,
+    ) is False
+    assert reasons == ["scope_changed"] and ev_out == []
+    assert await commit_scoped_service_data_blocks(
+        session_factory, user_id=uid, dialogue_id=1, topic_id=None,
+        deferred_service_blocks=block, event_names_out=ev_out, reason_out=reasons,
+    ) is True
+    assert ev_out == ["DUP_EV"]
