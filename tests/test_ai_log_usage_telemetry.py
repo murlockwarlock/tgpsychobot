@@ -1867,7 +1867,8 @@ async def test_timeout_during_retry_backoff_no_fictitious_attempt_and_preserves_
             2, "fallback", "success", "DeepSeek", 750, 4200,
         )
 
-        # 3. DeepSeek primary fails -> OpenRouter fallback times out in backoff -> 2 rows total, no duplicate ai_log_ids
+        # 3. DeepSeek primary fails -> OpenRouter fallback times out in backoff (no fictitious row)
+        #    then performs the single automatic fallback retry (retries=0) -> 3 real rows total
         await _clear_logs()
         async with telemetry_db() as session:
             cfg = await session.get(AIConfig, 1)
@@ -1888,15 +1889,18 @@ async def test_timeout_during_retry_backoff_no_fictitious_attempt_and_preserves_
             with pytest.raises((ai_integration.AIServiceError, max_ai.AIServiceError)) as fb_exc:
                 await _run_chat(platform, "fallback backoff timeout")
 
-        assert http_calls[0] == 1
+        assert http_calls[0] == 2
         logs = await _fetch_logs()
-        assert len(logs) == 2
+        assert len(logs) == 3
         assert [(l.attempt_no, l.attempt_role, l.latency_ms, l.prompt_tokens) for l in logs] == [
             (1, "primary", 250, None),
             (2, "fallback", 500, 900),
+            (3, "fallback", 500, 900),
         ]
-        assert fb_exc.value.ai_log_ids == [logs[0].id, logs[1].id]
-        assert fb_exc.value.ai_log_id == logs[1].id
+        assert json.loads(logs[1].diagnostics_json)["retry_aborted_during_backoff"] is True
+        assert json.loads(logs[2].diagnostics_json)["fallback_attempt"] == 2
+        assert fb_exc.value.ai_log_ids == [logs[0].id, logs[1].id, logs[2].id]
+        assert fb_exc.value.ai_log_id == logs[2].id
 
         # 4. Perplexity backoff timeout (1 row) AND Perplexity retry with real 2nd attempt (2 rows, independent latencies)
         await _clear_logs()
@@ -2384,16 +2388,20 @@ async def test_all_providers_errors_partial_usage_timeouts_and_fallback(telemetr
 
     with patch.object(httpx.AsyncClient, "post", gem_429), \
          patch("anthropic.resources.messages.AsyncMessages.create", side_effect=claude_partial):
-        assert await _run_chat(platform, "gem fail claude ok") == "Обрезано"
+        with pytest.raises((ai_integration.AIServiceError, max_ai.AIServiceError)):
+            await _run_chat(platform, "gem fail claude ok")
 
-    r_gem, r_cl = await _rows()
+    r_gem, r_cl1, r_cl2 = await _rows()
     assert (r_gem.attempt_no, r_gem.attempt_role, r_gem.http_status, r_gem.latency_ms, r_gem.usage_json) == (
         1, "primary", 429, 250, None,
     )
-    assert (r_cl.attempt_no, r_cl.attempt_role, r_cl.finish_reason, r_cl.latency_ms, r_cl.prompt_tokens, r_cl.cached_tokens, r_cl.completion_tokens, r_cl.reasoning_tokens) == (
-        2, "fallback", "max_tokens", 750, 400, None, 100, None,
+    assert (r_cl1.attempt_no, r_cl1.attempt_role, r_cl1.status, r_cl1.error_classification, r_cl1.finish_reason, r_cl1.latency_ms, r_cl1.prompt_tokens, r_cl1.cached_tokens, r_cl1.completion_tokens, r_cl1.reasoning_tokens) == (
+        2, "fallback", "error", "output_budget_exhausted", "max_tokens", 750, 400, None, 100, None,
     )
-    assert "cache_read_input_tokens" not in json.loads(r_cl.usage_json)
+    assert (r_cl2.attempt_no, r_cl2.attempt_role, r_cl2.status, r_cl2.error_classification, r_cl2.finish_reason, r_cl2.latency_ms, r_cl2.prompt_tokens, r_cl2.cached_tokens, r_cl2.completion_tokens, r_cl2.reasoning_tokens) == (
+        3, "fallback", "error", "output_budget_exhausted", "max_tokens", 750, 400, None, 100, None,
+    )
+    assert "cache_read_input_tokens" not in json.loads(r_cl1.usage_json)
 
     # 2. Gemini SAFETY block (empty candidates) preserves promptFeedback.blockReason & usageMetadata
     await _reset_logs()

@@ -512,7 +512,7 @@ async def test_telegram_mandatory_a_to_ya_to_a_journey(session_factory, setup_tg
         await handlers.user_processing_tasks[user_id]
 
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     # Inspect outgoing Telegram calls (validated by ValidatingTelegramSession)
     send_messages = [c for c in session.calls if isinstance(c, SendMessage)]
@@ -536,7 +536,7 @@ async def test_telegram_mandatory_a_to_ya_to_a_journey(session_factory, setup_tg
 
         # Verify AILog contains failure group
         logs = (await s.scalars(select(AILog).where(AILog.user_id == user_id))).all()
-        assert len(logs) == 2
+        assert len(logs) == 3
         assert all(l.status == "error" for l in logs)
         failed_log = logs[-1]
         assert failed_log.prompt_summary == test_prompt
@@ -595,7 +595,7 @@ async def test_telegram_mandatory_a_to_ya_to_a_journey(session_factory, setup_tg
 
         # Verify audit: two separate request groups
         all_logs = (await s.scalars(select(AILog).where(AILog.user_id == user_id).order_by(AILog.id))).all()
-        assert len(all_logs) == 3
+        assert len(all_logs) == 4
         success_logs = [l for l in all_logs if l.status == "success"]
         assert len(success_logs) == 1
         assert success_logs[0].request_group_id != all_logs[0].request_group_id
@@ -1182,7 +1182,7 @@ async def test_telegram_busy_then_retry_journey(session_factory, setup_tg_user, 
         await handlers.user_processing_tasks[user_id]
 
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     failure_msg = [c for c in session.calls if isinstance(c, SendMessage)][-1]
     rendered_buttons = [b for row in failure_msg.reply_markup.inline_keyboard for b in row]
@@ -1224,7 +1224,7 @@ async def test_telegram_busy_then_retry_journey(session_factory, setup_tg_user, 
 
     # Verify zero provider calls during busy click!
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     # Verify busy answer was returned to callback
     answers = [c for c in session.calls if isinstance(c, AnswerCallbackQuery)]
@@ -1575,7 +1575,7 @@ async def test_max_mandatory_a_to_ya_to_a_journey(session_factory, monkeypatch):
     assert not single_flight.is_busy("max", max_user_id)
 
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     # Verify MAX API calls at wire boundary
     failure_api_call = next(
@@ -2187,7 +2187,7 @@ async def test_telegram_terminal_failure_retry_stale_topic_journey(setup_tg_user
         await handlers.user_processing_tasks[user_id]
 
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     # Verify failure message with retry button was delivered
     send_messages = [c for c in session.calls if isinstance(c, SendMessage)]
@@ -2234,7 +2234,7 @@ async def test_telegram_terminal_failure_retry_stale_topic_journey(setup_tg_user
     # Assertions for topic 123 -> None:
     # Zero new provider calls!
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     # Stale localized alert returned
     answers = [c for c in session.calls if isinstance(c, AnswerCallbackQuery)]
@@ -2279,7 +2279,7 @@ async def test_telegram_terminal_failure_retry_stale_topic_journey(setup_tg_user
 
     # Zero new provider calls!
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
     answers = [c for c in session.calls if isinstance(c, AnswerCallbackQuery)]
     assert "предыдущему диалогу" in answers[-1].text
 
@@ -2410,7 +2410,7 @@ async def test_max_terminal_failure_retry_stale_topic_journey(session_factory, m
         await asyncio.gather(*list(app.background_tasks), return_exceptions=True)
 
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     failure_call = next(
         (c for c in reversed(api_calls) if "перегружена" in c["body"].get("text", "")),
@@ -2447,7 +2447,7 @@ async def test_max_terminal_failure_retry_stale_topic_journey(session_factory, m
 
     # Assert: zero new provider calls
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     # Assert: old attachment removed
     edit_call = next(
@@ -2493,7 +2493,7 @@ async def test_max_terminal_failure_retry_stale_topic_journey(session_factory, m
         await asyncio.gather(*list(app.background_tasks), return_exceptions=True)
 
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -3213,9 +3213,9 @@ async def test_max_fallback_transient_both_fail_still_retryable(session_factory,
     if max_user_id in app.user_tasks:
         await app.user_tasks[max_user_id]
 
-    # Both primary and fallback were called
+    # Both primary and fallback were called (fallback automatically retried once on timeout)
     assert len(primary_calls) == 1
-    assert len(fallback_calls) == 1
+    assert len(fallback_calls) == 2
 
     # Wire check: Retry button IS present
     failure_api_call = next(
@@ -3234,7 +3234,7 @@ async def test_max_fallback_transient_both_fail_still_retryable(session_factory,
         logs = (await s.scalars(
             select(AILog).where(AILog.user_id == max_user_id).order_by(AILog.attempt_no.asc())
         )).all()
-        assert len(logs) == 2
+        assert len(logs) == 3
 
         log_1 = logs[0]
         assert log_1.attempt_no == 1
@@ -3251,3 +3251,15 @@ async def test_max_fallback_transient_both_fail_still_retryable(session_factory,
         assert log_2.diagnostics_json is not None
         diag_data = json.loads(log_2.diagnostics_json)
         assert "user_message_id" in diag_data
+        assert diag_data.get("will_retry") is True
+
+        log_3 = logs[2]
+        assert log_3.attempt_no == 3
+        assert log_3.attempt_role == "fallback"
+        assert log_3.status == "error"
+        assert log_3.error_classification == "timeout"
+        assert log_3.request_group_id == log_1.request_group_id
+        assert log_3.diagnostics_json is not None
+        diag_data_3 = json.loads(log_3.diagnostics_json)
+        assert "user_message_id" in diag_data_3
+        assert diag_data_3.get("fallback_attempt") == 2

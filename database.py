@@ -283,6 +283,7 @@ class AIConfig(Base):
     allow_image_generation = Column(Boolean, default=False, nullable=False)
     allow_image_edit = Column(Boolean, default=False, nullable=False)
     use_proxy = Column(Boolean, default=True, nullable=False)
+    primary_timeout = Column(Integer, default=60, nullable=False)
     fallback_timeout = Column(Integer, default=60, nullable=False)
     system_prompt_updated_at = Column(DateTime, nullable=True)
     allow_vision_fallback = Column(Boolean, default=False, nullable=False)
@@ -2000,6 +2001,16 @@ async def init_db():
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN use_proxy BOOLEAN DEFAULT TRUE NOT NULL"))
             if 'fallback_timeout' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN fallback_timeout INTEGER DEFAULT 60 NOT NULL"))
+            if 'primary_timeout' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN primary_timeout INTEGER DEFAULT 60 NOT NULL"))
+                sync_conn.execute(text(
+                    "UPDATE ai_config SET primary_timeout = COALESCE(fallback_timeout, 60)"
+                ))
+            else:
+                sync_conn.execute(text(
+                    "UPDATE ai_config SET primary_timeout = COALESCE(fallback_timeout, 60) "
+                    "WHERE primary_timeout IS NULL"
+                ))
             if 'fallback_provider' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN fallback_provider VARCHAR"))
             if 'fallback_model' not in ai_columns:
@@ -2366,6 +2377,8 @@ async def init_db():
                 ai_conf.use_proxy = True
             if getattr(ai_conf, 'fallback_timeout', None) is None:
                 ai_conf.fallback_timeout = 60
+            if getattr(ai_conf, 'primary_timeout', None) is None:
+                ai_conf.primary_timeout = ai_conf.fallback_timeout
 
         if ai_conf:
             from sqlalchemy import select
@@ -2404,10 +2417,6 @@ async def init_db():
                         ) if provider == "Deepseek" else None,
                     )
                     session.add(settings)
-
-        from ai_model_settings import normalize_persisted_model_settings
-
-        await normalize_persisted_model_settings(session)
 
         sub_conf = await session.get(SubscriptionConfig, 1)
         if not sub_conf:

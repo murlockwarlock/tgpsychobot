@@ -39,9 +39,12 @@ from provider_models import (
     validate_model_selection,
 )
 from ai_model_settings import (
+    format_timeout_seconds,
     get_generation_capabilities,
     get_or_create_model_settings,
+    resolve_fallback_timeout,
     resolve_model_settings,
+    resolve_primary_timeout,
     validate_model_setting,
     REASONING_AUTO,
     REASONING_NONE,
@@ -293,9 +296,10 @@ async def show_main_chat(client: MaxApiClient, chat_id: int) -> None:
         [callback_button("⚙️ Параметры модели", f"admin_ai_models_{provider}")],
         [callback_button("◀️ Назад", "admin_ai_keys")],
     ]
+    primary_timeout = format_timeout_seconds(resolve_primary_timeout(config))
     await client.send_message(
         chat_id=chat_id,
-        text=f"<b>💬 Основной чат</b>\n\nПровайдер: <b>{html.escape(provider)}</b>\nМодель: <code>{html.escape(model)}</code>",
+        text=f"<b>💬 Основной чат</b>\n\nПровайдер: <b>{html.escape(provider)}</b>\nМодель: <code>{html.escape(model)}</code>\n⏱️ Таймаут: <b>{primary_timeout} сек.</b>",
         attachments=inline_keyboard(rows),
     )
 
@@ -348,14 +352,16 @@ async def show_image_edit(client: MaxApiClient, chat_id: int) -> None:
 
 async def show_common(client: MaxApiClient, chat_id: int) -> None:
     config = await _get_config()
+    primary_timeout = format_timeout_seconds(resolve_primary_timeout(config))
+    fallback_timeout = format_timeout_seconds(resolve_fallback_timeout(config))
     rows = [
         [callback_button("📌 Первые", "admin_ai_set_context_first"), callback_button("🔄 Последние", "admin_ai_set_context_recent")],
-        [callback_button("🧠 Память", "admin_ai_cycle_memory_scope"), callback_button("⏱️ Таймаут ИИ", "admin_ai_set_timeout")],
+        [callback_button("🧠 Память", "admin_ai_cycle_memory_scope")],
         [callback_button("Метаданные при новом диалоге", "admin_ai_metadata_reset")],
         [callback_button("💳 Порог KIE", "admin_ai_set_kie_threshold")],
         [callback_button("◀️ Назад", "admin_ai_keys")],
     ]
-    await client.send_message(chat_id=chat_id, text=f"<b>⚙️ Общие настройки</b>\n\nПервые сообщения: <b>{config.context_limit_first}</b>\nПоследние сообщения: <b>{config.context_limit_recent}</b>\nПамять: <b>{memory_mode_label(normalize_memory_mode(config))}</b>\nМетаданные при новом диалоге: <b>{metadata_reset_mode_label(get_metadata_reset_mode(config))}</b>\nТаймаут ИИ: <b>{getattr(config, 'fallback_timeout', 60)} сек.</b>", attachments=inline_keyboard(rows))
+    await client.send_message(chat_id=chat_id, text=f"<b>⚙️ Общие настройки</b>\n\nПервые сообщения: <b>{config.context_limit_first}</b>\nПоследние сообщения: <b>{config.context_limit_recent}</b>\nПамять: <b>{memory_mode_label(normalize_memory_mode(config))}</b>\nМетаданные при новом диалоге: <b>{metadata_reset_mode_label(get_metadata_reset_mode(config))}</b>\nТаймаут (основной): <b>{primary_timeout} сек.</b>\nТаймаут (резерв): <b>{fallback_timeout} сек.</b>", attachments=inline_keyboard(rows))
 
 
 async def show_metadata_reset(client: MaxApiClient, chat_id: int) -> None:
@@ -1000,7 +1006,7 @@ async def save_int(client: MaxApiClient, states: StateStore, chat_id: int, user_
         setattr(config, field, value)
         await session.commit()
     await states.clear(user_id)
-    await show_common(client, chat_id) if field in {"context_limit_first", "context_limit_recent", "fallback_timeout"} else await show_keys(client, chat_id)
+    await show_common(client, chat_id) if field in {"context_limit_first", "context_limit_recent", "primary_timeout", "fallback_timeout"} else await show_keys(client, chat_id)
 
 
 async def start_set_temperature(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int) -> None:
@@ -1193,9 +1199,10 @@ async def show_fallback_screen(client: MaxApiClient, chat_id: int) -> None:
         [callback_button("🤖 Выбрать модель", "admin_ai_fallback_model")],
         [callback_button("⬅️ Назад", "admin_ai_keys")],
     ]
+    fb_timeout = format_timeout_seconds(resolve_fallback_timeout(config))
     await client.send_message(
         chat_id=chat_id,
-        text=f"<b>🔄 Резерв текста</b>\n\nСтатус: <b>{status}</b>\nПровайдер: <b>{html.escape(provider)}</b>\nМодель: <code>{html.escape(model)}</code>",
+        text=f"<b>🔄 Резерв текста</b>\n\nСтатус: <b>{status}</b>\nПровайдер: <b>{html.escape(provider)}</b>\nМодель: <code>{html.escape(model)}</code>\n⏱️ Таймаут: <b>{fb_timeout} сек.</b>",
         attachments=inline_keyboard(rows),
     )
 

@@ -2803,7 +2803,8 @@ class MaxBotApplication:
                 await admin_ai_service.start_set_int(self.client, self.states, chat_id, user_id, "admin_ai_set_audio_limit", "max_voice_duration_sec", "Введите лимит аудио в секундах.")
                 return
             if data == "admin_ai_set_timeout":
-                await admin_ai_service.start_set_int(self.client, self.states, chat_id, user_id, "admin_ai_set_timeout", "fallback_timeout", "Введите таймаут ИИ в секундах.")
+                await self.client.send_message(chat_id=chat_id, text="Таймауты разделены на основной и резервный. Настройте их в разделах «Основной чат» и «Резерв текста» в Telegram-админке.")
+                await admin_ai_service.show_common(self.client, chat_id)
                 return
             if data == "admin_ai_set_temperature":
                 await admin_ai_service.start_set_temperature(self.client, self.states, chat_id, user_id)

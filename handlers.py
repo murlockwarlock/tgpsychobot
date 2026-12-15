@@ -144,11 +144,15 @@ from max_messenger_bot.identity import (
 )
 from vision_reliability import VisionExecutionContext
 from ai_model_settings import (
+    MIN_AI_TIMEOUT_SECONDS,
+    format_timeout_seconds,
     get_generation_capabilities,
     get_or_create_model_settings,
     normalize_reasoning_effort,
     reasoning_from_legacy,
+    resolve_fallback_timeout,
     resolve_model_settings,
+    resolve_primary_timeout,
     validate_model_setting,
     wire_max_output_tokens,
     wire_reasoning_effort,
@@ -6276,6 +6280,97 @@ async def save_model_reasoning(callback: CallbackQuery):
     await _render_provider_model_settings(callback, provider)
 
 
+@router.callback_query(F.data == "fb_model_setting_reasoning")
+async def fb_model_setting_reasoning(callback: CallbackQuery):
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    if not config or not config.fallback_provider or not config.fallback_model:
+        await callback.answer("Сначала выберите провайдера и модель резерва.", show_alert=True)
+        return
+    provider = canonical_provider_name(config.fallback_provider)
+    model = str(config.fallback_model).strip()
+    capabilities = get_generation_capabilities(provider, model, "fallback")
+    if not capabilities.reasoning_effort:
+        await callback.answer("Reasoning недоступен для выбранной резервной модели.", show_alert=True)
+        return
+    await callback.message.edit_text(
+        f"🧠 <b>Reasoning (резерв)</b>\nМодель: <code>{model}</code>\n\nВыберите режим:",
+        reply_markup=kb.model_reasoning_keyboard(
+            provider,
+            model=model,
+            modes=capabilities.reasoning_effort,
+            back_callback="admin_ai_text_fallback",
+            callback_prefix="fb_reasoning_",
+        ),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("fb_reasoning_"))
+async def save_fallback_model_reasoning(callback: CallbackQuery):
+    payload = callback.data.replace("fb_reasoning_", "", 1)
+    resolved = resolve_reasoning_callback_token(payload)
+    if resolved:
+        provider, model, value = resolved
+    elif is_reasoning_callback_payload(payload):
+        await callback.answer("Кнопка устарела. Откройте настройки резерва заново.", show_alert=True)
+        return
+    else:
+        legacy = parse_legacy_reasoning_callback(payload)
+        if legacy is None:
+            await callback.answer("Недействительная кнопка настройки reasoning.", show_alert=True)
+            return
+        provider, value = legacy
+        model = None
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+        if not config or not config.fallback_provider or not config.fallback_model:
+            await callback.answer("Резервная модель не выбрана.", show_alert=True)
+            return
+        provider = canonical_provider_name(provider)
+        active_provider = canonical_provider_name(config.fallback_provider)
+        active_model = str(config.fallback_model).strip()
+        if active_provider != provider or (resolved is not None and active_model != model):
+            await callback.answer("Резервная модель изменилась. Откройте настройки заново.", show_alert=True)
+            return
+        if resolved is None:
+            model = active_model
+        try:
+            normalized = validate_model_setting(
+                provider,
+                model,
+                "reasoning_effort",
+                value,
+                channel="fallback",
+            )
+        except ValueError as exc:
+            await callback.answer(str(exc), show_alert=True)
+            return
+        row = await get_or_create_model_settings(session, provider, model, "fallback", config=config)
+        row.reasoning_effort = normalized
+        await session.commit()
+    await callback.answer(f"Reasoning (резерв): {_reasoning_label(normalized)}")
+    await _render_text_fallback(callback)
+
+
+@router.callback_query(F.data == "fb_model_setting_max_tokens")
+async def start_fallback_model_max_tokens(callback: CallbackQuery, state: FSMContext):
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    if not config or not config.fallback_provider or not config.fallback_model:
+        await callback.answer("Сначала выберите провайдера и модель резерва.", show_alert=True)
+        return
+    await _start_model_max_tokens_for_provider(
+        callback,
+        state,
+        canonical_provider_name(config.fallback_provider),
+        channel="fallback",
+        model_override=str(config.fallback_model).strip(),
+        return_to="admin_ai_text_fallback",
+    )
+
+
 @router.callback_query(F.data == "model_setting_max_tokens")
 async def start_model_max_tokens(callback: CallbackQuery, state: FSMContext):
     async with async_session_maker() as session:
@@ -6290,20 +6385,38 @@ async def start_model_max_tokens_for_provider(callback: CallbackQuery, state: FS
     await _start_model_max_tokens_for_provider(callback, state, provider)
 
 
-async def _start_model_max_tokens_for_provider(callback: CallbackQuery, state: FSMContext, provider: str):
+async def _start_model_max_tokens_for_provider(
+    callback: CallbackQuery,
+    state: FSMContext,
+    provider: str,
+    *,
+    channel: str = "chat",
+    model_override: str | None = None,
+    return_to: str | None = None,
+):
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         if not config:
             await callback.answer("Ошибка: конфигурация ИИ не найдена.", show_alert=True)
             return
-        provider, model = _provider_model_scope(config, provider)
-        settings = await resolve_model_settings(session, provider, model, "chat", config=config)
+        if channel == "fallback":
+            provider = canonical_provider_name(provider)
+            model = str(model_override or "").strip()
+            if not provider or not model:
+                await callback.answer("Сначала выберите провайдера и модель резерва.", show_alert=True)
+                return
+        else:
+            provider, model = _provider_model_scope(config, provider)
+        settings = await resolve_model_settings(session, provider, model, channel, config=config)
     limit = get_chat_output_token_limit(provider, model, settings.reasoning_effort)
     current = "Авто" if settings.max_output_tokens is None else str(settings.max_output_tokens)
+    target_return = return_to or ("admin_ai_text_fallback" if channel == "fallback" else f"view_models_{provider}")
+    title_suffix = " (резерв)" if channel == "fallback" else ""
     await callback.message.edit_text(
-        f"📏 <b>Max tokens</b>\n\nТекущее значение: <b>{current}</b>\n"
+        f"📏 <b>Max tokens{title_suffix}</b>\n\nМодель: <code>{model}</code>\n"
+        f"Текущее значение: <b>{current}</b>\n"
         f"Введите число от 1 до {limit} или «Авто».",
-        reply_markup=kb.back_to_previous_menu(f"view_models_{provider}"),
+        reply_markup=kb.back_to_previous_menu(target_return),
         parse_mode="HTML",
     )
     await state.update_data(
@@ -6311,22 +6424,38 @@ async def _start_model_max_tokens_for_provider(callback: CallbackQuery, state: F
         settings_chat_id=callback.message.chat.id,
         settings_provider=provider,
         settings_model=model,
+        settings_channel=channel,
+        settings_return_to=target_return,
     )
     await state.set_state(AdminStates.set_model_max_tokens)
+    await callback.answer()
 
 
 @router.message(AdminStates.set_model_max_tokens, F.text)
 async def save_model_max_tokens(message: Message, state: FSMContext, bot: Bot):
     raw_value = message.text.strip()
     state_data = await state.get_data()
+    channel = state_data.get("settings_channel") or "chat"
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         if not config:
             await message.answer("Ошибка: конфигурация ИИ не найдена.")
             return
-        provider = state_data.get("settings_provider") or _active_chat_model_scope(config)[0]
-        model = state_data.get("settings_model") or _active_chat_model_scope(config)[1]
-        current = await resolve_model_settings(session, provider, model, "chat", config=config)
+        if channel == "fallback":
+            provider = canonical_provider_name(state_data.get("settings_provider") or config.fallback_provider)
+            model = str(state_data.get("settings_model") or config.fallback_model or "").strip()
+            current_fb_provider = canonical_provider_name(config.fallback_provider) if config.fallback_provider else ""
+            current_fb_model = str(config.fallback_model or "").strip()
+            if not provider or not model or current_fb_provider != provider or current_fb_model != model:
+                await state.clear()
+                await message.answer("Резервная модель изменилась. Откройте настройки резерва заново.")
+                if state_data.get("settings_message_id") and state_data.get("settings_chat_id"):
+                    await _edit_text_fallback(bot, state_data["settings_chat_id"], state_data["settings_message_id"])
+                return
+        else:
+            provider = state_data.get("settings_provider") or _active_chat_model_scope(config)[0]
+            model = state_data.get("settings_model") or _active_chat_model_scope(config)[1]
+        current = await resolve_model_settings(session, provider, model, channel, config=config)
         try:
             value = validate_model_setting(
                 provider,
@@ -6334,16 +6463,24 @@ async def save_model_max_tokens(message: Message, state: FSMContext, bot: Bot):
                 "max_output_tokens",
                 raw_value,
                 reasoning_effort=current.reasoning_effort,
+                channel=channel,
             )
         except ValueError as exc:
             await message.answer(f"❌ {exc}")
             return
-        row = await get_or_create_model_settings(session, provider, model, "chat", config=config)
+        row = await get_or_create_model_settings(session, provider, model, channel, config=config)
         row.max_output_tokens = value
         await session.commit()
     await state.clear()
-    await message.answer(f"✅ Max tokens: {'Авто' if value is None else value}")
-    if state_data.get("settings_message_id") and state_data.get("settings_chat_id"):
+    suffix = " (резерв)" if channel == "fallback" else ""
+    await message.answer(f"✅ Max tokens{suffix}: {'Авто' if value is None else value}")
+    if channel == "fallback":
+        if state_data.get("settings_message_id") and state_data.get("settings_chat_id"):
+            await _edit_text_fallback(bot, state_data["settings_chat_id"], state_data["settings_message_id"])
+        else:
+            text, markup = await _text_fallback_render_data()
+            await message.answer(text, reply_markup=markup, parse_mode="HTML")
+    elif state_data.get("settings_message_id") and state_data.get("settings_chat_id"):
         await _edit_provider_model_settings(bot, state_data["settings_chat_id"], state_data["settings_message_id"], state_data.get("settings_provider") or PROVIDER_DEEPSEEK)
     else:
         await _render_provider_model_settings(message, state_data.get("settings_provider") or PROVIDER_DEEPSEEK)
@@ -6867,26 +7004,62 @@ def _routing_back_keyboard(callback_data: str) -> InlineKeyboardMarkup:
     return builder.as_markup()
 
 
-async def _render_text_fallback(target: CallbackQuery | Message):
-    target_message = getattr(target, "message", target)
+async def _text_fallback_render_data() -> tuple[str, InlineKeyboardMarkup]:
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
-    provider = getattr(config, "fallback_provider", None) if config else None
-    model = getattr(config, "fallback_model", None) if config else None
+        raw_provider = getattr(config, "fallback_provider", None) if config else None
+        provider = canonical_provider_name(raw_provider) if raw_provider else None
+        model = str(getattr(config, "fallback_model", None) or "").strip() or None if config else None
+        fb_settings = (
+            await resolve_model_settings(session, provider, model, "fallback", config=config)
+            if provider and model
+            else None
+        )
     status = "Включён" if config and config.allow_fallback else "Выключен"
+    fb_timeout = format_timeout_seconds(resolve_fallback_timeout(config))
+    capabilities = get_generation_capabilities(provider, model, "fallback") if provider and model else None
     text = (
         "🔄 <b>Резерв текста</b>\n\n"
         f"Статус: <b>{status}</b>\n"
         f"Провайдер: <b>{provider or 'не выбран'}</b>\n"
-        f"Модель: <code>{model or 'не выбрана'}</code>"
+        f"Модель: <code>{model or 'не выбрана'}</code>\n"
+        f"⏱️ Таймаут: <b>{fb_timeout} сек.</b>"
     )
+    if fb_settings is not None and provider and model:
+        limit = get_chat_output_token_limit(provider, model, fb_settings.reasoning_effort)
+        max_label = "Авто" if fb_settings.max_output_tokens is None else str(fb_settings.max_output_tokens)
+        text += f"\n📏 Max tokens: <b>{max_label}</b> (макс. {limit})"
+        if capabilities and capabilities.reasoning_effort:
+            text += f"\n🧠 Reasoning: <b>{_reasoning_label(fb_settings.reasoning_effort)}</b>"
     builder = InlineKeyboardBuilder()
     builder.button(text="❌ Выключить" if config and config.allow_fallback else "✅ Включить", callback_data="admin_ai_fallback_toggle")
     builder.button(text="🏢 Выбрать провайдера", callback_data="admin_ai_fallback_provider")
     builder.button(text="🤖 Выбрать модель", callback_data="admin_ai_fallback_model")
+    builder.button(text="⏱️ Таймаут", callback_data="fb_set_timeout")
+    if provider and model:
+        builder.button(text="📏 Max tokens", callback_data="fb_model_setting_max_tokens")
+        if capabilities and capabilities.reasoning_effort:
+            builder.button(text="🧠 Reasoning", callback_data="fb_model_setting_reasoning")
     builder.button(text="⬅️ Назад", callback_data="admin_ai_keys")
     builder.adjust(1)
-    await target_message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+    return text, builder.as_markup()
+
+
+async def _edit_text_fallback(bot: Bot, chat_id: int, message_id: int):
+    text, markup = await _text_fallback_render_data()
+    await bot.edit_message_text(
+        chat_id=chat_id,
+        message_id=message_id,
+        text=text,
+        reply_markup=markup,
+        parse_mode="HTML",
+    )
+
+
+async def _render_text_fallback(target: CallbackQuery | Message):
+    target_message = getattr(target, "message", target)
+    text, markup = await _text_fallback_render_data()
+    await target_message.edit_text(text, reply_markup=markup, parse_mode="HTML")
 
 
 @router.callback_query(F.data == "admin_ai_text_fallback")
@@ -7149,6 +7322,38 @@ async def open_vision_fallback_model_picker(callback: CallbackQuery):
     await callback.answer()
 
 
+async def _main_chat_render_data() -> tuple[str, InlineKeyboardMarkup]:
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    provider, model = _active_chat_model_scope(config) if config else (PROVIDER_GEMINI, get_default_model(PROVIDER_GEMINI))
+    primary_timeout = format_timeout_seconds(resolve_primary_timeout(config))
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🏢 Выбрать провайдера", callback_data="admin_ai_main_chat_provider")
+    builder.button(text="🤖 Выбрать модель", callback_data="admin_ai_main_chat_model")
+    builder.button(text="⚙️ Параметры модели", callback_data=f"view_models_{provider}")
+    builder.button(text="⏱️ Таймаут", callback_data="main_chat_set_timeout")
+    builder.button(text="⬅️ Назад", callback_data="admin_ai_keys")
+    builder.adjust(1)
+    text = (
+        f"💬 <b>Основной чат</b>\n\n"
+        f"Провайдер: <b>{provider}</b>\n"
+        f"Модель: <code>{model}</code>\n"
+        f"⏱️ Таймаут: <b>{primary_timeout} сек.</b>"
+    )
+    return text, builder.as_markup()
+
+
+async def _edit_main_chat_settings(bot: Bot, chat_id: int, message_id: int):
+    text, markup = await _main_chat_render_data()
+    await bot.edit_message_text(
+        chat_id=chat_id,
+        message_id=message_id,
+        text=text,
+        reply_markup=markup,
+        parse_mode="HTML",
+    )
+
+
 @router.callback_query(F.data == "admin_ai_main_chat")
 async def open_main_chat_settings(
     callback: CallbackQuery,
@@ -7158,18 +7363,10 @@ async def open_main_chat_settings(
 ):
     if state is not None and (await state.get_data()).get("model_picker_return"):
         await state.update_data(model_picker_return=None)
-    async with async_session_maker() as session:
-        config = await session.get(AIConfig, 1)
-    provider, model = _active_chat_model_scope(config) if config else (PROVIDER_GEMINI, get_default_model(PROVIDER_GEMINI))
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🏢 Выбрать провайдера", callback_data="admin_ai_main_chat_provider")
-    builder.button(text="🤖 Выбрать модель", callback_data="admin_ai_main_chat_model")
-    builder.button(text="⚙️ Параметры модели", callback_data=f"view_models_{provider}")
-    builder.button(text="⬅️ Назад", callback_data="admin_ai_keys")
-    builder.adjust(1)
+    text, markup = await _main_chat_render_data()
     await callback.message.edit_text(
-        f"💬 <b>Основной чат</b>\n\nПровайдер: <b>{provider}</b>\nМодель: <code>{model}</code>",
-        reply_markup=builder.as_markup(),
+        text,
+        reply_markup=markup,
         parse_mode="HTML",
     )
     if answer:
@@ -7331,30 +7528,39 @@ async def set_main_chat_model(callback: CallbackQuery):
     await open_main_chat_settings(callback, answer=False)
 
 
-@router.callback_query(F.data == "admin_ai_common")
-async def open_ai_common_settings(callback: CallbackQuery):
+async def _ai_common_render_data() -> tuple[str, InlineKeyboardMarkup]:
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
+    primary_timeout = format_timeout_seconds(resolve_primary_timeout(config))
+    fallback_timeout = format_timeout_seconds(resolve_fallback_timeout(config))
     text = (
         "⚙️ <b>Общие настройки</b>\n\n"
         f"Первые сообщения: <b>{getattr(config, 'context_limit_first', 2)}</b>\n"
         f"Последние сообщения: <b>{getattr(config, 'context_limit_recent', 10)}</b>\n"
         f"Память: <b>{memory_mode_label(get_memory_mode(config))}</b>\n"
         f"Метаданные при новом диалоге: <b>{metadata_reset_mode_label(get_metadata_reset_mode(config))}</b>\n"
-        f"Таймаут ИИ: <b>{getattr(config, 'fallback_timeout', 60)} сек.</b>\n"
-        f"Порог KIE: <b>{getattr(config, 'kie_credit_alert_threshold', 0)}</b>"
+        f"Таймаут (основной): <b>{primary_timeout} сек.</b>\n"
+        f"Таймаут (резерв): <b>{fallback_timeout} сек.</b>\n"
+        f"Порог KIE: <b>{getattr(config, 'kie_credit_alert_threshold', 0)}</b>\n\n"
+        "<i>Таймауты настраиваются в «Основной чат» и «Резерв текста».</i>"
     )
     builder = InlineKeyboardBuilder()
     builder.button(text="📌 Первые", callback_data="set_context_first")
     builder.button(text="🔄 Последние", callback_data="set_context_recent")
     builder.button(text="🧠 Память", callback_data="toggle_preserve_topic_context")
     builder.button(text="Метаданные при новом диалоге", callback_data="admin_ai_metadata_reset")
-    builder.button(text="⏱️ Таймаут ИИ", callback_data="set_ai_timeout")
     builder.button(text="💳 Порог KIE", callback_data="set_kie_credit_threshold")
     builder.button(text="⬅️ Назад", callback_data="admin_ai_keys")
     builder.adjust(2)
-    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
-    await callback.answer()
+    return text, builder.as_markup()
+
+
+@router.callback_query(F.data == "admin_ai_common")
+async def open_ai_common_settings(callback: CallbackQuery, *, answer: bool = True):
+    text, markup = await _ai_common_render_data()
+    await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    if answer:
+        await callback.answer()
 
 
 @router.callback_query(F.data == "admin_ai_metadata_reset")
@@ -27468,93 +27674,91 @@ async def admin_ref_tpl_delete_confirm(callback: CallbackQuery):
     await callback.answer("🗑 Шаблон удалён")
     await _show_referral_templates_admin(callback, edit=True)
 
-@router.callback_query(lambda c: c.data == "set_ai_timeout")
-async def process_set_ai_timeout(callback: CallbackQuery, state: FSMContext):
+async def _start_ai_timeout(callback: CallbackQuery, state: FSMContext, *, target: str, return_to: str):
     async with async_session_maker() as session:
         ai_conf = await session.get(AIConfig, 1)
-        current_val = getattr(ai_conf, "fallback_timeout", 60) if ai_conf else 60
+    current_val = format_timeout_seconds(
+        resolve_primary_timeout(ai_conf) if target == "primary" else resolve_fallback_timeout(ai_conf)
+    )
+    title = "Таймаут основной модели" if target == "primary" else "Таймаут резервной модели"
     await callback.message.edit_text(
-        f"Текущий таймаут: {current_val}с\n\nВведите новый таймаут ИИ в секундах:",
-        reply_markup=kb.back_to_previous_menu("admin_ai_common"),
+        f"⏱️ <b>{title}</b>\n\nТекущее значение: <b>{current_val} сек.</b>\n"
+        f"Введите новый таймаут в секундах (от {MIN_AI_TIMEOUT_SECONDS}):",
+        reply_markup=kb.back_to_previous_menu(return_to),
+        parse_mode="HTML",
+    )
+    await state.update_data(
+        timeout_target=target,
+        timeout_return_to=return_to,
+        settings_message_id=callback.message.message_id,
+        settings_chat_id=callback.message.chat.id,
     )
     await state.set_state(AdminStates.set_ai_timeout)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "main_chat_set_timeout")
+async def process_set_primary_ai_timeout(callback: CallbackQuery, state: FSMContext):
+    await _start_ai_timeout(callback, state, target="primary", return_to="admin_ai_main_chat")
+
+
+@router.callback_query(F.data == "fb_set_timeout")
+async def process_set_fallback_ai_timeout(callback: CallbackQuery, state: FSMContext):
+    await _start_ai_timeout(callback, state, target="fallback", return_to="admin_ai_text_fallback")
+
+
+@router.callback_query(lambda c: c.data == "set_ai_timeout")
+async def process_set_ai_timeout(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer(
+        "Таймауты разделены: настройте их в «Основной чат» и «Резерв текста».",
+        show_alert=True,
+    )
+    await open_ai_common_settings(callback, answer=False)
+
 
 @router.message(AdminStates.set_ai_timeout)
 async def save_ai_timeout(message: Message, state: FSMContext, bot: Bot):
+    raw_text = (message.text or "").strip()
     try:
-        timeout_val = int(message.text.strip())
-        if timeout_val < 5:
-            await message.answer("Слишком маленький таймаут. Введите больше 5 секунд.")
-            return
-        async with async_session_maker() as session:
-            ai_conf = await session.get(AIConfig, 1)
-            ai_conf.fallback_timeout = timeout_val
-            await session.commit()
-        await message.answer(f"✅ Таймаут ИИ успешно установлен на {timeout_val} секунд.")
-        await state.clear()
-        
-        # Показываем админку снова
-        async with async_session_maker() as sess2:
-            conf2 = await sess2.get(AIConfig, 1)
-            text = "Настройки ключей и моделей:\n\n"
-            text += f"Текущий таймаут: {conf2.fallback_timeout}с"
-            from keyboards import ai_keys_models_keyboard
-            
-            from database import get_memory_mode
-            kb = ai_keys_models_keyboard(
-                current_transcription_provider=conf2.transcription_provider if conf2 else 'OpenAI',
-                context_first=conf2.context_limit_first if conf2 else 2,
-                context_recent=conf2.context_limit_recent if conf2 else 10,
-                current_vision_provider=conf2.vision_provider if conf2 else PROVIDER_GEMINI,
-                current_vision_model=conf2.vision_model if conf2 else get_default_model(PROVIDER_GEMINI, channel="vision"),
-                image_generation_provider=getattr(conf2, 'image_generation_provider', PROVIDER_OPENAI) if conf2 else PROVIDER_OPENAI,
-                image_generation_model=getattr(conf2, 'image_generation_model', get_default_model(PROVIDER_OPENAI, channel="image_gen")) if conf2 else get_default_model(PROVIDER_OPENAI, channel="image_gen"),
-                image_edit_provider=getattr(conf2, 'image_edit_provider', PROVIDER_KIE) if conf2 else PROVIDER_KIE,
-                image_edit_model=getattr(conf2, 'image_edit_model', get_default_model(PROVIDER_KIE, channel="image_edit")) if conf2 else get_default_model(PROVIDER_KIE, channel="image_edit"),
-                kie_credit_alert_threshold=getattr(conf2, 'kie_credit_alert_threshold', 0) if conf2 else 0,
-                temperature=getattr(conf2, 'temperature', 0.7) if conf2 else 0.7,
-                memory_mode=get_memory_mode(conf2) if conf2 else "reset",
-                fallback_provider=getattr(conf2, 'fallback_provider', None) if conf2 else None,
-                fallback_model=getattr(conf2, 'fallback_model', None) if conf2 else None,
-                allow_fallback=bool(getattr(conf2, 'allow_fallback', False)) if conf2 else False,
-                use_proxy=getattr(conf2, 'use_proxy', True) if conf2 else True,
-                api_keys={
-                    'Deepseek': getattr(conf2, 'deepseek_api_key', None) if conf2 else None,
-                    'Claude': getattr(conf2, 'claude_api_key', None) if conf2 else None,
-                    'Gemini': getattr(conf2, 'gemini_api_key', None) if conf2 else None,
-                    'KIE': getattr(conf2, 'kie_api_key', None) if conf2 else None,
-                    'OpenAI': getattr(conf2, 'openai_api_key', None) if conf2 else None,
-                    'OpenRouter': getattr(conf2, 'openrouter_api_key', None) if conf2 else None,
-                    'Perplexity': getattr(conf2, 'perplexity_api_key', None) if conf2 else None,
-                    'Deepgram': getattr(conf2, 'deepgram_api_key', None) if conf2 else None,
-                },
-                current_provider=conf2.provider if conf2 else PROVIDER_GEMINI,
-                current_model=(
-                    getattr(conf2, 'kie_model', None)
-                    if conf2 and canonical_provider_name(conf2.provider) == PROVIDER_KIE
-                    else getattr(conf2, f"{str(conf2.provider).lower()}_model", None) if conf2 else None
-                ),
-                max_output_tokens=getattr(conf2, 'max_output_tokens', None) if conf2 else None,
-                deepseek_thinking_enabled=getattr(conf2, 'deepseek_thinking_enabled', None) if conf2 else None,
-            )
-            async def _noop_answer(*args, **kwargs):
-                return None
-
-            callback_mock = SimpleNamespace(
-                message=SimpleNamespace(
-                    chat=message.chat,
-                    message_id=message.message_id,
-                    edit_text=lambda value, **kwargs: bot.edit_message_text(
-                        chat_id=message.chat.id,
-                        message_id=message.message_id,
-                        text=value,
-                        **kwargs,
-                    ),
-                )
-                ,
-                answer=_noop_answer,
-            )
-            await open_ai_common_settings(callback_mock)
-            
+        timeout_val = int(raw_text)
     except ValueError:
         await message.answer("Пожалуйста, введите целое число.")
+        return
+    if timeout_val < MIN_AI_TIMEOUT_SECONDS:
+        await message.answer(
+            f"Слишком маленький таймаут. Введите не меньше {MIN_AI_TIMEOUT_SECONDS} секунд."
+        )
+        return
+    state_data = await state.get_data()
+    target = state_data.get("timeout_target") or "fallback"
+    if target not in {"primary", "fallback"}:
+        target = "fallback"
+    async with async_session_maker() as session:
+        ai_conf = await session.get(AIConfig, 1)
+        if not ai_conf:
+            await message.answer("Ошибка: конфигурация ИИ не найдена.")
+            await state.clear()
+            return
+        if target == "primary":
+            ai_conf.primary_timeout = timeout_val
+        else:
+            ai_conf.fallback_timeout = timeout_val
+        await session.commit()
+    await state.clear()
+    label = "основной" if target == "primary" else "резервной"
+    await message.answer(f"✅ Таймаут {label} модели установлен: {timeout_val} сек.")
+    msg_id = state_data.get("settings_message_id")
+    chat_id = state_data.get("settings_chat_id")
+    if target == "primary":
+        if msg_id and chat_id:
+            await _edit_main_chat_settings(bot, chat_id, msg_id)
+        else:
+            text, markup = await _main_chat_render_data()
+            await message.answer(text, reply_markup=markup, parse_mode="HTML")
+    else:
+        if msg_id and chat_id:
+            await _edit_text_fallback(bot, chat_id, msg_id)
+        else:
+            text, markup = await _text_fallback_render_data()
+            await message.answer(text, reply_markup=markup, parse_mode="HTML")

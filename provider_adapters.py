@@ -1271,6 +1271,7 @@ async def call_openrouter(
     operation: str = "chat",
     request_capture: dict | None = None,
     activity_tracker: Any | None = None,
+    retries: int = 1,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
     if not api_key:
@@ -1291,6 +1292,7 @@ async def call_openrouter(
         operation=operation,
         request_capture=request_capture,
         activity_tracker=activity_tracker,
+        retries=retries,
         transport=transport,
     )
     usage = _openrouter_usage_summary(data.get("usage"))
@@ -1870,27 +1872,46 @@ async def verify_openrouter_catalog(
                 for item in payload.get("data", [])
                 if isinstance(item, dict) and item.get("id")
             }
-            endpoint_payloads: dict[str, dict[str, Any]] = {}
-            for model_id in OPENROUTER_MODEL_SPECS:
-                if model_id not in live:
-                    continue
-                endpoint_url = f"https://openrouter.ai/api/v1/models/{model_id}/endpoints"
+            def _extract_endpoints_list(body: Any) -> list[dict[str, Any]]:
+                if not isinstance(body, dict):
+                    return []
+                data_obj = body.get("data")
+                if isinstance(data_obj, dict):
+                    raw_eps = data_obj.get("endpoints") or []
+                elif isinstance(data_obj, list):
+                    raw_eps = data_obj
+                else:
+                    raw_eps = body.get("endpoints") or []
+                return [ep for ep in raw_eps if isinstance(ep, dict)]
+
+            async def _fetch_endpoints_for(slug: str) -> dict[str, Any]:
+                endpoint_url = f"https://openrouter.ai/api/v1/models/{slug}/endpoints"
                 try:
                     endpoint_response = await client.get(endpoint_url)
                     try:
                         endpoint_body = endpoint_response.json()
                     except (TypeError, ValueError):
                         endpoint_body = {}
-                    endpoint_payloads[model_id] = {
-                        "status": endpoint_response.status_code,
-                        "body": endpoint_body,
-                    }
+                    return {"status": endpoint_response.status_code, "body": endpoint_body}
                 except Exception as exc:
-                    endpoint_payloads[model_id] = {
-                        "status": None,
-                        "body": {},
-                        "error": str(exc),
-                    }
+                    return {"status": None, "body": {}, "error": str(exc)}
+
+            endpoint_payloads: dict[str, dict[str, Any]] = {}
+            for model_id in OPENROUTER_MODEL_SPECS:
+                live_item = live.get(model_id)
+                if live_item is None:
+                    continue
+                fetched = await _fetch_endpoints_for(model_id)
+                alias_target = live_item.get("alias_target")
+                alias_slug = (
+                    str(alias_target.get("slug")).strip()
+                    if isinstance(alias_target, dict) and alias_target.get("slug")
+                    else None
+                )
+                if not _extract_endpoints_list(fetched.get("body")) and alias_slug and alias_slug != model_id:
+                    fetched = await _fetch_endpoints_for(alias_slug)
+                    fetched["alias_target_slug"] = alias_slug
+                endpoint_payloads[model_id] = fetched
     except ProviderAdapterError:
         raise
     except Exception as exc:
@@ -1948,21 +1969,18 @@ async def verify_openrouter_catalog(
 
         endpoint_info = endpoint_payloads.get(model_id) or {}
         endpoint_body = endpoint_info.get("body") if isinstance(endpoint_info.get("body"), dict) else {}
-        endpoint_data = endpoint_body.get("data")
-        if isinstance(endpoint_data, dict):
-            endpoints = endpoint_data.get("endpoints") or []
-        elif isinstance(endpoint_data, list):
-            endpoints = endpoint_data
-        else:
-            endpoints = endpoint_body.get("endpoints") or []
-        endpoints = [endpoint for endpoint in endpoints if isinstance(endpoint, dict)]
+        alias_target_slug = endpoint_info.get("alias_target_slug")
+        if not alias_target_slug and isinstance(item.get("alias_target"), dict) and item["alias_target"].get("slug"):
+            alias_target_slug = str(item["alias_target"]["slug"]).strip()
+        endpoints = _extract_endpoints_list(endpoint_body)
         active_endpoints = [endpoint for endpoint in endpoints if openrouter_endpoint_is_active(endpoint)]
         contracts = openrouter_request_contracts(model_id)
-        contract_limits: dict[str, list[int]] = {}
+        contract_max_limits: dict[str, list[int]] = {}
         contract_counts: dict[str, int] = {}
         contract_requirements: dict[str, list[list[str]]] = {}
-        contract_unknown_limits: dict[str, bool] = {}
-        all_limits: list[int] = []
+        contract_missing_limits: dict[str, bool] = {}
+        all_contract_maxes: list[int] = []
+        all_known_limits: list[int] = []
         incomplete_contracts = []
 
         def endpoint_completion_limit(endpoint: dict[str, Any]) -> int | None:
@@ -1975,37 +1993,48 @@ async def verify_openrouter_catalog(
                 return int(value)
             return None
 
+        # Per OpenRouter provider selection docs, setting max_tokens routes
+        # only to providers supporting a response of that length. Therefore a
+        # contract's routable ceiling is the maximum (not minimum) among its
+        # active compatible endpoints.
         for contract in contracts:
             compatible = [
                 endpoint
                 for endpoint in active_endpoints
                 if openrouter_endpoint_supports_contract(endpoint, contract)
             ]
-            endpoint_limits = [endpoint_completion_limit(endpoint) for endpoint in compatible]
-            invalid_limit = any(limit is None for limit in endpoint_limits)
-            limits = [limit for limit in endpoint_limits if limit is not None]
+            limits = [
+                limit
+                for endpoint in compatible
+                if (limit := endpoint_completion_limit(endpoint)) is not None
+            ]
             contract_key = contract.reasoning_mode
-            contract_limits.setdefault(contract_key, []).extend(limits)
+            contract_max_limits.setdefault(contract_key, [])
             contract_counts[contract_key] = max(contract_counts.get(contract_key, 0), len(compatible))
-            contract_unknown_limits[contract_key] = contract_unknown_limits.get(contract_key, False) or invalid_limit
             requirements = contract_requirements.setdefault(contract_key, [])
             if list(contract.required_parameters) not in requirements:
                 requirements.append(list(contract.required_parameters))
-            all_limits.extend(limits)
-            if invalid_limit or not limits:
+            if limits:
+                contract_ceiling = max(limits)
+                contract_max_limits[contract_key].append(contract_ceiling)
+                all_contract_maxes.append(contract_ceiling)
+                all_known_limits.extend(limits)
+            else:
+                contract_missing_limits[contract_key] = True
                 incomplete_contracts.append(contract)
-        endpoint_safe_by_mode = {
-            mode: None if contract_unknown_limits.get(mode) or not limits else min(limits)
-            for mode, limits in contract_limits.items()
+        endpoint_max_by_mode = {
+            mode: None if contract_missing_limits.get(mode) or not limits else min(limits)
+            for mode, limits in contract_max_limits.items()
         }
-        endpoint_safe_limit = min(all_limits) if not incomplete_contracts and all_limits else None
-        if endpoint_safe_limit is None:
-            mismatches.append("endpoint_safe_output_limit")
-        elif spec.output_limit > endpoint_safe_limit:
+        endpoint_max_limit = min(all_contract_maxes) if not incomplete_contracts and all_contract_maxes else None
+        endpoint_min_limit = min(all_known_limits) if all_known_limits else None
+        if endpoint_max_limit is None:
+            mismatches.append("endpoint_max_output_limit")
+        elif spec.output_limit > endpoint_max_limit:
             mismatches.append("configured_output_limit")
-        for mode, mode_limit in endpoint_safe_by_mode.items():
+        for mode, mode_limit in endpoint_max_by_mode.items():
             if mode_limit is None or spec.output_limit > mode_limit:
-                mismatch = f"endpoint_safe_output_limit:{mode}"
+                mismatch = f"endpoint_max_output_limit:{mode}"
                 if mismatch not in mismatches:
                     mismatches.append(mismatch)
 
@@ -2038,6 +2067,7 @@ async def verify_openrouter_catalog(
             "exists": True,
             "request_model_id": model_id,
             "canonical_slug": item.get("canonical_slug"),
+            "alias_target_slug": alias_target_slug,
             "text": "text" in modalities,
             "vision": "image" in modalities,
             "audio_input": "audio" in modalities,
@@ -2047,8 +2077,9 @@ async def verify_openrouter_catalog(
             "observed_top_provider_output_limit": live_top_provider_output,
             "output_limit": spec.output_limit,
             "configured_output_limit": spec.output_limit,
-            "endpoint_safe_output_limit": endpoint_safe_limit,
-            "endpoint_safe_output_limits_by_mode": endpoint_safe_by_mode,
+            "endpoint_max_output_limit": endpoint_max_limit,
+            "endpoint_max_output_limits_by_mode": endpoint_max_by_mode,
+            "endpoint_min_output_limit": endpoint_min_limit,
             "active_endpoint_count": len(active_endpoints),
             "compatible_endpoint_counts_by_mode": contract_counts,
             "request_parameters_by_mode": contract_requirements,

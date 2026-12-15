@@ -509,7 +509,7 @@ async def test_telegram_and_max_runtime_share_explicit_openrouter_reasoning_payl
 
 
 @pytest.mark.asyncio
-async def test_telegram_and_max_runtime_normalize_legacy_openrouter_output_limit(egress_db, monkeypatch):
+async def test_telegram_and_max_runtime_preserve_openrouter_output_limit_without_clamp(egress_db, monkeypatch):
     monkeypatch.delenv("OPENROUTER_PROXY", raising=False)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
     monkeypatch.delenv("HTTP_PROXY", raising=False)
@@ -521,7 +521,7 @@ async def test_telegram_and_max_runtime_normalize_legacy_openrouter_output_limit
                 provider="OpenRouter",
                 model="deepseek/deepseek-v4-pro",
                 channel="chat",
-                max_output_tokens=32768,
+                max_output_tokens=64000,
                 reasoning_effort="max",
             )
         )
@@ -537,11 +537,11 @@ async def test_telegram_and_max_runtime_normalize_legacy_openrouter_output_limit
         )
 
     with patch.object(httpx.AsyncClient, "post", spy_post):
-        assert await ai_integration.generate_response(101, "Legacy Telegram limit") == "ok"
-        assert await max_ai.get_ai_response(101, "Legacy MAX limit") == "ok"
+        assert await ai_integration.generate_response(101, "OpenRouter Telegram 64k") == "ok"
+        assert await max_ai.get_ai_response(101, "OpenRouter MAX 64k") == "ok"
 
     assert len(payloads) == 2
-    assert all(payload["max_tokens"] == 16384 for payload in payloads)
+    assert all(payload["max_tokens"] == 64000 for payload in payloads)
     assert all(payload["reasoning"] == {"effort": "xhigh", "exclude": True} for payload in payloads)
     async with egress_db() as session:
         row = await session.scalar(
@@ -551,7 +551,7 @@ async def test_telegram_and_max_runtime_normalize_legacy_openrouter_output_limit
                 AIModelSettings.channel == "chat",
             )
         )
-        assert row.max_output_tokens == 16384
+        assert row.max_output_tokens == 64000
 
 
 @pytest.mark.asyncio

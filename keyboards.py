@@ -861,6 +861,7 @@ def model_reasoning_keyboard(
     model: str | None = None,
     modes: tuple[str, ...] | None = None,
     back_callback: str | None = None,
+    callback_prefix: str = "model_reasoning_",
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     values = tuple(modes) if modes is not None else reasoning_callback_modes(provider, model)
@@ -875,9 +876,9 @@ def model_reasoning_keyboard(
     }
     for value in values:
         if model and canonical_provider_name(provider) == PROVIDER_OPENROUTER:
-            callback_data = f"model_reasoning_{build_reasoning_callback_token(provider, model, value)}"
+            callback_data = f"{callback_prefix}{build_reasoning_callback_token(provider, model, value)}"
         else:
-            callback_data = f"model_reasoning_{provider}_{value}"
+            callback_data = f"{callback_prefix}{provider}_{value}"
         builder.button(text=labels.get(value, value), callback_data=callback_data)
     builder.button(text="⬅️ Назад", callback_data=back_callback or f"view_models_{provider}")
     builder.adjust(1)

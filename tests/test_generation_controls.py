@@ -282,8 +282,8 @@ async def test_openrouter_fallback_resolves_reasoning_by_actual_model(generation
 
     assert calls[0]["reasoning_effort"] is None
     assert calls[1]["reasoning_effort"] == "max"
-    assert calls[0]["max_output_tokens"] == 16384
-    assert calls[1]["max_output_tokens"] == 32768
+    assert calls[0]["max_output_tokens"] == 50000
+    assert calls[1]["max_output_tokens"] == 50000
 
 
 @pytest.mark.asyncio

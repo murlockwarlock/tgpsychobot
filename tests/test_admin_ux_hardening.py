@@ -372,6 +372,7 @@ def _classify_telegram_ai_callback(callback_data):
         "set_key_",
         "model_setting_",
         "model_reasoning_",
+        "fb_reasoning_",
         "ai_m_",
         "admin_choose_capability_",
         "admin_ai_fallback_set_provider_",
@@ -390,6 +391,10 @@ def _classify_telegram_ai_callback(callback_data):
         "set_context_recent",
         "toggle_preserve_topic_context",
         "set_ai_timeout",
+        "main_chat_set_timeout",
+        "fb_set_timeout",
+        "fb_model_setting_max_tokens",
+        "fb_model_setting_reasoning",
         "set_kie_credit_threshold",
     }:
         return "mutation"
