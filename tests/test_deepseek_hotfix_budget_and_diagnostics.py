@@ -481,9 +481,10 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 mock_msg.content = [mock_part]
                 return mock_msg
 
+            from tests.anthropic_stream_helpers import patch_anthropic_messages
             with (
                 patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=mock_deepseek),
-                patch("anthropic.resources.messages.AsyncMessages.create", side_effect=mock_claude_create),
+                patch_anthropic_messages(side_effect=mock_claude_create),
             ):
                 user_visible_resp = await ai_integration.generate_response(
                     user_id=7001,
@@ -551,9 +552,10 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 mock_msg.content = [mock_part]
                 return mock_msg
 
+            from tests.anthropic_stream_helpers import patch_anthropic_messages
             with (
                 patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=mock_deepseek),
-                patch("anthropic.resources.messages.AsyncMessages.create", side_effect=mock_claude_create),
+                patch_anthropic_messages(side_effect=mock_claude_create),
             ):
                 user_visible_resp = await max_ai.get_ai_response(
                     7001,
@@ -611,8 +613,9 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 choices=[FakeSDKChoice(finish_reason="stop", message=FakeSDKMessage(content="Ответ DeepSeek фолбэк"))]
             )
 
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
         with (
-            patch("anthropic.resources.messages.AsyncMessages.create", side_effect=mock_claude_fail),
+            patch_anthropic_messages(side_effect=mock_claude_fail),
             patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=mock_deepseek_fallback),
         ):
             resp = await ai_integration.generate_response(user_id=7001, user_prompt="Тест DeepSeek фолбэк")
@@ -664,12 +667,14 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             claude_captured.append(kwargs)
             return mock_msg
 
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         mock_claude_client.messages.create.side_effect = mock_claude_create = mock_claude
+        attach_anthropic_stream(mock_claude_client)
 
         with patch.object(ai_integration.anthropic, "AsyncAnthropic", return_value=mock_claude_client):
             await ai_integration.generate_response(user_id=7001, user_prompt="Тест Claude")
 
-        self.assertEqual(claude_captured[0]["max_tokens"], 16384)
+        self.assertEqual(claude_captured[0]["max_tokens"], 128000)
         self.assertNotIn("max_completion_tokens", claude_captured[0])
 
         # 3. Gemini: maxOutputTokens == 16384
@@ -746,7 +751,7 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai_integration.httpx, "AsyncClient", return_value=FakeKieClient()):
             await ai_integration.generate_response(user_id=7001, user_prompt="Тест KIE")
 
-        self.assertEqual(kie_captured[0]["json"]["max_tokens"], 4096)
+        self.assertNotIn("max_tokens", kie_captured[0]["json"])
 
     async def test_vision_budgets_remain_4096_across_providers(self):
         # Explicit test proving vision paths remain 4096
@@ -769,7 +774,7 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 image_bytes=b"fake_image_bytes",
                 prompt="Describe",
             )
-        self.assertEqual(openai_vision_captured[0]["max_completion_tokens"], 16384)
+        self.assertEqual(openai_vision_captured[0]["max_completion_tokens"], 128000)
 
         # 2. Telegram Claude Vision: max_tokens == 16384
         claude_vision_captured = []
@@ -782,7 +787,9 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         async def mock_v_claude(**kwargs):
             claude_vision_captured.append(kwargs)
             return mock_v_msg
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         mock_v_claude_client.messages.create.side_effect = mock_v_claude
+        attach_anthropic_stream(mock_v_claude_client)
         with patch.object(ai_integration.anthropic, "AsyncAnthropic", return_value=mock_v_claude_client):
             await ai_integration._call_claude_vision(
                 api_key="sk-test",
@@ -790,7 +797,7 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 image_bytes=b"fake_image_bytes",
                 prompt="Describe",
             )
-        self.assertEqual(claude_vision_captured[0]["max_tokens"], 16384)
+        self.assertEqual(claude_vision_captured[0]["max_tokens"], 128000)
 
         # 3. Telegram Gemini Vision: generationConfig.maxOutputTokens == 16384
         gemini_vision_captured = []
@@ -813,7 +820,7 @@ class DeepSeekHotfixBudgetAndDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 image_bytes=b"fake_image_bytes",
                 prompt="Describe",
             )
-        self.assertEqual(gemini_vision_captured[0]["json"]["generationConfig"]["maxOutputTokens"], 16384)
+        self.assertEqual(gemini_vision_captured[0]["json"]["generationConfig"]["maxOutputTokens"], 65536)
         self.assertNotIn("extra_body", gemini_vision_captured[0]["json"])
 
     # -------------------------------------------------------------------------

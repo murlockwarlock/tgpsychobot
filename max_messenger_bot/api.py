@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -275,7 +276,13 @@ class MaxApiClient:
             with Path(file_path).open("rb") as file_handle:
                 data = aiohttp.FormData()
                 data.add_field("data", file_handle)
-                async with self.session.post(upload_url, data=data) as response:
+                try:
+                    file_size = Path(file_path).stat().st_size
+                except OSError:
+                    file_size = 0
+                total_timeout = max(300.0, min(3600.0, (file_size / (256 * 1024)) + 300.0))
+                upload_timeout = aiohttp.ClientTimeout(total=total_timeout, connect=30, sock_connect=30, sock_read=300)
+                async with self.session.post(upload_url, data=data, timeout=upload_timeout) as response:
                     text = await response.text()
                     if response.status >= 400:
                         log.error(
@@ -299,7 +306,7 @@ class MaxApiClient:
                         result["token"] = token
                     if not result:
                         result = dict(create_result)
-        except aiohttp.ClientError as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError) as exc:
             log.exception("MAX upload transport error media_type=%s file=%s", media_type, file_path)
             raise MaxApiError(f"Upload transport error: {exc}") from exc
         if media_type in {"audio", "video"}:
@@ -314,8 +321,11 @@ class MaxApiClient:
         token: str,
         caption: str | None = None,
         max_attempts: int = 5,
+        extra_attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        attachments = [{"type": media_type, "payload": {"token": token}}]
+        attachments: list[dict[str, Any]] = [{"type": media_type, "payload": {"token": token}}]
+        if extra_attachments:
+            attachments.extend(extra_attachments)
         for attempt in range(1, max_attempts + 1):
             try:
                 return await self.send_message(chat_id=chat_id, text=caption or "", attachments=attachments)
@@ -344,11 +354,31 @@ class MaxApiClient:
         caption: str | None = None,
     ) -> dict[str, Any]:
         tmp_path: str | None = None
-        try:
-            suffix = Path(filename).suffix or ".txt"
+        cancel_event = threading.Event()
+        suffix = Path(filename).suffix or ".txt"
+
+        def _write_temp_file() -> str | None:
+            if cancel_event.is_set():
+                return None
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=suffix, delete=False) as tmp:
-                tmp.write(content)
-                tmp_path = tmp.name
+                created = tmp.name
+                try:
+                    if cancel_event.is_set():
+                        return None
+                    tmp.write(content)
+                except BaseException:
+                    tmp.close()
+                    Path(created).unlink(missing_ok=True)
+                    raise
+            if cancel_event.is_set():
+                Path(created).unlink(missing_ok=True)
+                return None
+            return created
+
+        try:
+            tmp_path = await asyncio.to_thread(_write_temp_file)
+            if not tmp_path:
+                raise asyncio.CancelledError()
             result = await self.upload_file("file", tmp_path)
             token = result.get("token") or result.get("fileId") or result.get("id")
             if not token:
@@ -359,6 +389,9 @@ class MaxApiClient:
                 token=token,
                 caption=caption or filename,
             )
+        except BaseException:
+            cancel_event.set()
+            raise
         finally:
             if tmp_path:
                 Path(tmp_path).unlink(missing_ok=True)

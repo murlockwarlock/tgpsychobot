@@ -735,7 +735,8 @@ class TemporalActivityTests(unittest.IsolatedAsyncioTestCase):
             cfg.fallback_model = "claude-sonnet-5"
             await session.commit()
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", new_callable=AsyncMock) as mock_claude:
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages() as mock_claude:
             mock_claude.return_value = MagicMock(content=[MagicMock(text="Ответ от Claude")])
             resp = await max_ai.get_ai_response(
                 3001,

@@ -2183,8 +2183,26 @@ def extract_error_metadata(
             provider_message = getattr(item, "provider_message")
         if provider_response_payload is None and hasattr(item, "response"):
             resp = getattr(item, "response")
-            if hasattr(resp, "text"):
-                provider_response_payload = getattr(resp, "text")
+            if resp is not None:
+                resp_headers = getattr(resp, "headers", None)
+                content_type = str(
+                    resp_headers.get("content-type", "")
+                    if resp_headers is not None and hasattr(resp_headers, "get")
+                    else ""
+                ).lower()
+                if "text/event-stream" not in content_type:
+                    try:
+                        if hasattr(resp, "text"):
+                            provider_response_payload = getattr(resp, "text")
+                    except Exception:
+                        pass
+                if provider_response_payload is None:
+                    body = getattr(item, "body", None)
+                    if body is not None:
+                        try:
+                            provider_response_payload = json.dumps(body, ensure_ascii=False, default=str)
+                        except Exception:
+                            provider_response_payload = str(body)
 
     from provider_failures import normalize_exception, safe_message
     failure = normalize_exception(exception, provider or "")
@@ -2789,7 +2807,7 @@ async def send_output_budget_exhausted_alert(
     finish_reason: str = "length",
     visible_content_length: int = 0,
     reasoning_content_length: int = 0,
-    max_tokens: int | str = "65536",
+    max_tokens: int | str | None = None,
     ai_log_id: int | str | None = None,
     details: str | None = None,
     exception: Exception | None = None,
@@ -2823,7 +2841,7 @@ async def send_output_budget_exhausted_alert(
     )
 
     safe_finish = str(finish_reason or "length").strip().lower()
-    if safe_finish not in {"length", "max_tokens", "token_limit", "context_length", "model_context_limit"}:
+    if safe_finish not in {"length", "max_tokens", "max_output_tokens", "token_limit", "context_length", "model_context_limit"}:
         safe_finish = "length"
 
     safe_vis_len = int(visible_content_length) if str(visible_content_length).isdigit() else 0
@@ -2853,7 +2871,19 @@ async def send_output_budget_exhausted_alert(
     else:
         reasoning_present = safe_reas_len > 0
 
-    safe_max_tokens = int(max_tokens) if str(max_tokens).isdigit() else 65536
+    if safe_finish == "length" and exception is not None:
+        exc_finish = getattr(exception, "finish_reason", None)
+        if isinstance(exc_finish, str):
+            cand_exc_finish = exc_finish.strip().lower()
+            if cand_exc_finish in {"length", "max_tokens", "token_limit", "context_length", "model_context_limit", "max_output_tokens"}:
+                safe_finish = cand_exc_finish
+
+    if max_tokens is None or str(max_tokens).strip().lower() in {"", "auto", "none"}:
+        safe_max_tokens: int | str = "Auto (лимит провайдера)"
+    elif str(max_tokens).isdigit():
+        safe_max_tokens = int(max_tokens)
+    else:
+        safe_max_tokens = "Auto (лимит провайдера)"
 
     ai_log_str = f"#{ai_log_id}" if ai_log_id is not None and str(ai_log_id).isdigit() else "не зафиксирован"
 

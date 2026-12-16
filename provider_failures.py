@@ -601,7 +601,7 @@ def normalize_exception(exception: Exception, provider: str = "", operation: str
         if response is not None and body is None:
             try:
                 body = response.json()
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, httpx.StreamError):
                 pass
         if body is not None or raw_status is not None:
             if isinstance(body, dict) and "error" not in body and any(k in body for k in ("type", "message")):

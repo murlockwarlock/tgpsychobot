@@ -348,6 +348,7 @@ async def test_admin_processing_text_back_returns_to_general_settings(monkeypatc
     )
     state = SimpleNamespace(clear=AsyncMock())
     general_settings = AsyncMock()
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(handlers, "admin_general_settings", general_settings)
 
     await handlers.cancel_handler(callback, state)
@@ -371,6 +372,7 @@ async def test_topic_prompt_back_returns_to_topic_editor_menu(monkeypatch):
     )
     state = SimpleNamespace(clear=AsyncMock())
     show_topic_menu = AsyncMock()
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(handlers, "_show_edit_topic_menu", show_topic_menu)
 
     await handlers.cancel_handler(callback, state)
@@ -381,6 +383,7 @@ async def test_topic_prompt_back_returns_to_topic_editor_menu(monkeypatch):
         chat_id=42,
         message_id=314,
         topic_id=17,
+        page=0,
     )
     callback.answer.assert_awaited_once_with()
 

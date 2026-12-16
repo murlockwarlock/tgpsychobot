@@ -1,20 +1,20 @@
 # Настройки генерации моделей
 
-Настройки генерации хранятся в `ai_model_settings` по ключу `provider + model + channel`. Канал `chat` используется сейчас; схема допускает отдельные значения для других каналов. При инициализации создаётся строка активной модели, остальные строки создаются при первом редактировании. Старые поля `ai_config.max_output_tokens`, `ai_config.temperature` и `ai_config.deepseek_thinking_enabled` остаются для безопасного rollback и используются только для первичного заполнения scoped-настройки на legacy-базе. После появления scoped-строк новая модель получает собственные значения Auto, а не наследует старый глобальный override.
+Настройки генерации хранятся в `ai_model_settings` по ключу `provider + model + channel`. Сейчас используются каналы `chat` (основной чат) и `fallback` (резерв текста — в Telegram и MAX; если строка `fallback` ещё не создана, используется fallback-чтение из `chat`). При инициализации создаётся строка активной модели, остальные строки создаются при первом редактировании. Старые поля `ai_config.max_output_tokens`, `ai_config.temperature` и `ai_config.deepseek_thinking_enabled` остаются для безопасного rollback и используются только для первичного заполнения scoped-настройки на legacy-базе. После появления scoped-строк новая модель получает собственные значения Auto, а не наследует старый глобальный override.
 
 ## Владение настройками
 
-`Настройки ИИ` содержит активного провайдера, системные prompt-блоки, логи и вход в `Провайдеры и модели`. Max tokens, Temperature и Reasoning отображаются только в карточке активной модели. Карточка и picker строятся по capability registry для конкретной пары `provider + model`; Reasoning не является общим toggle OpenRouter и не является DeepSeek-only UI concept.
+`Настройки ИИ` содержит активного провайдера, системные prompt-блоки, логи и вход в `Провайдеры и модели`. Max tokens, Temperature и Reasoning отображаются в карточке активной модели (Max tokens и Reasoning также доступны на экране `Резерв текста` для канала `fallback`). Карточка и picker строятся по capability registry для конкретной пары `provider + model`; Reasoning не является общим toggle OpenRouter и не является DeepSeek-only UI concept.
 
 | Провайдер | Max tokens | Temperature | Reasoning |
 | --- | --- | --- | --- |
-| OpenAI | да, Auto без wire override | кроме gpt-5.6 | нет |
-| Gemini | да, Auto без wire override | кроме Gemini 3.6/3.7 | нет |
-| DeepSeek | да, Auto без wire override | не действует при Auto/Low/High/Max | Auto/Выкл/Low/High/Max |
-| Claude | да, обязательный API limit | только модели с sampling | нет |
-| KIE | да, обязательный API limit | да | нет |
-| OpenRouter | да, по curated model metadata | по model-level contract | только reasoning-capable curated models |
-| Perplexity | да, если preset поддерживает | нет | нет |
+| OpenAI | да, до 128 000, Auto без wire override | кроме gpt-5.6 | нет |
+| Gemini | да, до 65 536, Auto без wire override | кроме Gemini 3.6/3.7 | нет |
+| DeepSeek | да, до 393 216 (384K) во всех режимах, Auto без wire override | не действует при Auto/Low/High/Max | Auto/Выкл/Low/High/Max |
+| Claude | да, обязательный `max_tokens` (128 000 для Sonnet 5 / Opus 5, 64 000 для Haiku 4.5); при `> 21 333` используется SSE streaming | только модели с sampling | нет |
+| KIE | да, Auto без wire override (KIE использует свой default 4096); лимит по базовой модели | да | нет |
+| OpenRouter | да, по curated model metadata (без скрытого clamp на wire) | по model-level contract | только reasoning-capable curated models |
+| Perplexity | да, опционально для всех моделей и пресетов (до 128 000; 64 000 для Haiku 4.5), Auto без wire override | для прямых моделей | нет |
 | Deepgram | не chat-параметр | не chat-параметр | нет |
 
 ## Legacy mapping
@@ -28,7 +28,7 @@
 - `FALSE` становится `Выкл`;
 - legacy поля не удаляются и не перезаписываются.
 
-При инициализации (`init_db`), чтении (`resolve_model_settings`) и получении записи (`get_or_create_model_settings`) сохранённые положительные значения `max_output_tokens` не уменьшаются и не перезаписываются автоматически по статическому снимку каталога. Для OpenRouter перед wire serialization сохранённое значение `max_tokens` также передаётся без скрытого обрезания (если оно превышает статический лимит каталога, пишется предупреждение в лог), чтобы штатная маршрутизация OpenRouter сама выбирала совместимые endpoints. Для остальных провайдеров при превышении жёсткого лимита модели (например, при переключении DeepSeek thinking в `Выкл`) на уровне wire применяется защитный clamp с предупреждением в лог без изменения записи в БД. Ввод в Admin валидируется против актуального лимита выбранной модели.
+При инициализации (`init_db`), чтении (`resolve_model_settings`) и получении записи (`get_or_create_model_settings`) сохранённые положительные значения `max_output_tokens` не уменьшаются и не перезаписываются автоматически по статическому снимку каталога. Для OpenRouter перед wire serialization сохранённое значение `max_tokens` также передаётся без скрытого обрезания (если оно превышает статический лимит каталога, пишется предупреждение в лог), чтобы штатная маршрутизация OpenRouter сама выбирала совместимые endpoints. Для остальных провайдеров при превышении жёсткого лимита модели (например, при переходе на модель с меньшим лимитом) на уровне wire применяется защитный clamp с предупреждением в лог без изменения записи в БД. Ввод в Admin валидируется против актуального лимита выбранной модели.
 
 `Auto` не вычисляет внутренний лимит для отправки. Для провайдеров с обязательным output budget runtime использует их безопасный обязательный limit; для остальных поле не отправляется. Fallback-разговор разрешает настройки по фактической паре fallback provider/model.
 
@@ -56,7 +56,7 @@ OpenRouter capability хранится в `OpenRouterModelSpec.reasoning`. В н
 
 `output_limit` curated-модели отражает максимальный подтверждённый `max_completion_tokens` среди активных совместимых endpoints OpenRouter (а не минимум по самому слабому endpoint). Согласно официальной документации OpenRouter Provider Selection, при передаче `max_tokens` в Chat Completions стандартная маршрутизация OpenRouter сама направляет запрос только на endpoints, поддерживающие ответ такой длины. Catalog verifier сравнивает отдельно `top_provider.max_completion_tokens`, максимальный маршрутизируемый лимит по активным совместимым endpoints (`endpoint_max_output_limit`, при этом для динамических alias `~*` разрешается `alias_target.slug`) и статический `output_limit` каталога; `endpoint_min_output_limit` сохраняется только как справочная диагностика.
 
-Reasoning tokens входят в output budget. Ответ `finish_reason=length` с пустым content классифицируется как `output_budget_exhausted`, сохраняет только finish reason и безопасный usage summary и не запускает платный retry. `reasoning`, `reasoning_details` и аналогичные скрытые поля не попадают в user-facing text, историю, diagnostics или fallback prompt.
+Reasoning tokens входят в output budget. Ответ `finish_reason=length` с пустым content классифицируется как `output_budget_exhausted`, сохраняет только finish reason и безопасный usage summary и не запускает платный внутренний retry (для канала `fallback` выполняется не более 1 автоповтора по общей политике ретраев). `reasoning`, `reasoning_details` и аналогичные скрытые поля не попадают в user-facing text, историю, diagnostics или fallback prompt.
 
 ## Vision и STT
 

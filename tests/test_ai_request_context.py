@@ -113,6 +113,10 @@ class _ClaudeClient:
             _ClaudeClient.calls.append(payload)
             return SimpleNamespace(content=[SimpleNamespace(type="text", text="Готово")])
 
+        def stream(self, **payload):
+            from tests.anthropic_stream_helpers import make_stream_callable
+            return make_stream_callable(self.create)(**payload)
+
     def __init__(self, *args, **kwargs):
         self.messages = self._Messages()
 

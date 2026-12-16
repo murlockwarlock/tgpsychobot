@@ -253,11 +253,11 @@ def test_new_provider_output_budget_respects_model_capability_metadata():
     assert effective_chat_output_tokens(PROVIDER_OPENROUTER, "qwen/qwen3-vl-235b-a22b-instruct", 50000) == 32768
     assert effective_chat_output_tokens(PROVIDER_OPENROUTER, "qwen/qwen3.8-27b", 50000) == 50000
     assert effective_chat_output_tokens(PROVIDER_OPENROUTER, "deepseek/deepseek-v4-pro", 64000) == 64000
-    assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "fast", None) == 8192
-    assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "low", None) == 32768
+    assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "fast", None) == 128000
+    assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "low", None) == 128000
     assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "medium", None) == 128000
     with pytest.raises(ValueError):
-        validate_chat_output_tokens(PROVIDER_PERPLEXITY, "fast", 9000)
+        validate_chat_output_tokens(PROVIDER_PERPLEXITY, "fast", 128001)
 
 
 def test_provider_errors_are_normalized_and_retries_are_bounded():

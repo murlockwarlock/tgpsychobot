@@ -79,7 +79,7 @@ def build_kie_chat_request(
     temperature: float = 0.7,
     *,
     request_layout: AIRequestLayout | None = None,
-    max_output_tokens: int = 4096,
+    max_output_tokens: int | None = None,
 ) -> BuiltKIEChatRequest:
     """Build a KIE request from the canonical semantic layout.
 
@@ -111,10 +111,11 @@ def build_kie_chat_request(
         payload = {
             "model": model,
             "messages": build_openai_chat_messages(request_layout),
-            "max_tokens": max_output_tokens,
             "temperature": temperature,
             "stream": False,
         }
+        if max_output_tokens is not None:
+            payload["max_tokens"] = max_output_tokens
     elif spec.protocol == KIE_CHAT_PROTOCOL_ANTHROPIC:
         headers.update({
             "X-Api-Key": api_key,
@@ -133,10 +134,11 @@ def build_kie_chat_request(
             "model": model,
             "system": build_anthropic_system(request_layout),
             "messages": anthropic_messages,
-            "max_tokens": max_output_tokens,
             "temperature": temperature,
             "stream": False,
         }
+        if max_output_tokens is not None:
+            payload["max_tokens"] = max_output_tokens
     elif spec.protocol == KIE_CHAT_PROTOCOL_RESPONSES:
         payload = {
             "model": model,
@@ -144,18 +146,22 @@ def build_kie_chat_request(
             "input": build_responses_input(request_layout),
             "stream": spec.stream,
         }
+        if max_output_tokens is not None:
+            payload["max_output_tokens"] = max_output_tokens
     elif spec.protocol == KIE_CHAT_PROTOCOL_GEMINI:
         headers["X-Goog-Api-Key"] = api_key
+        generation_config: dict[str, Any] = {
+            "temperature": temperature,
+        }
+        if max_output_tokens is not None:
+            generation_config["maxOutputTokens"] = max_output_tokens
         payload = {
             "stream": True,
             "contents": build_gemini_contents(request_layout),
             "systemInstruction": {
                 "parts": build_gemini_system_parts(request_layout) or [{"text": ""}],
             },
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_output_tokens,
-            },
+            "generationConfig": generation_config,
         }
     else:  # pragma: no cover - guarded by the authoritative catalog
         raise ValueError(f"Unsupported KIE chat protocol: {spec.protocol}")
@@ -185,6 +191,8 @@ def _content_text(content: Any) -> str:
     parts = []
     for item in content:
         if not isinstance(item, dict):
+            continue
+        if item.get("type") in {"reasoning", "reasoning_text", "reasoning_details", "thinking", "redacted_thinking"}:
             continue
         text = item.get("text")
         if isinstance(text, str) and not item.get("thought"):

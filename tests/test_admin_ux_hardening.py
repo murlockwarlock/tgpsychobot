@@ -777,6 +777,7 @@ async def test_menu_label_card_stays_ru_only_when_multilingual_off(factory, monk
     from database import SubscriptionConfig
 
     monkeypatch.setattr(module, "async_session_maker", factory)
+    monkeypatch.setattr(module, "allowed", AsyncMock(return_value=True))
     async with factory() as session:
         config = await session.get(BotGeneralConfig, 1)
         config.multilingual_authoring_enabled = False
@@ -3852,7 +3853,9 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
             captured_claude.append(kwargs)
             return SimpleNamespace(content=[SimpleNamespace(text="ok")])
 
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         claude_client.messages.create.side_effect = _fake_claude_create
+        attach_anthropic_stream(claude_client)
 
         with (
             patch.object(ai_integration, "async_session_maker", factory),

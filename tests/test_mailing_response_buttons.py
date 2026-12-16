@@ -338,6 +338,7 @@ async def mailing_db(tmp_path, monkeypatch):
     try:
         yield sessions
     finally:
+        handlers.user_message_buffers.clear()
         await engine.dispose()
 
 
@@ -360,6 +361,7 @@ async def telegram_mailing_db(tmp_path, monkeypatch):
     try:
         yield sessions
     finally:
+        handlers.user_message_buffers.clear()
         await engine.dispose()
 
 

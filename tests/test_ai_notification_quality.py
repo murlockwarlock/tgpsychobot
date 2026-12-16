@@ -1085,6 +1085,10 @@ async def test_claude_real_adapter_spend_limit_billing_rate_limit_overload_e2e(q
             async def create(self, **kwargs):
                 raise exc
 
+            def stream(self, **kwargs):
+                from tests.anthropic_stream_helpers import make_stream_callable
+                return make_stream_callable(self.create)(**kwargs)
+
         class _Client:
             def __init__(self, **kwargs):
                 self.messages = _Messages()
@@ -2422,6 +2426,10 @@ def _make_fake_anthropic_client_cls(exc: Exception):
     class _Messages:
         async def create(self, **kwargs):
             raise exc
+
+        def stream(self, **kwargs):
+            from tests.anthropic_stream_helpers import make_stream_callable
+            return make_stream_callable(self.create)(**kwargs)
 
     class _FakeAnthropic:
         def __init__(self, **kwargs):

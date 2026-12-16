@@ -104,8 +104,11 @@ def _classify_max_callback(payload):
         "admin_ai_provider_models_",
         "admin_ai_ppx_",
         "admin_ai_fb_ppx_",
+        "admin_ai_fb_max_tokens",
+        "admin_ai_fb_reasoning",
     )
     mutation = (
+        "admin_ai_fb_reasoning_save_",
         "admin_ai_provider_",
         "admin_ai_key_",
         "admin_ai_reasoning_",

@@ -306,11 +306,12 @@ async def test_fallback_model_settings_channel_isolation_and_limits(runtime_db):
     assert get_chat_output_token_limit(PROVIDER_OPENROUTER, "qwen/qwen3.8-27b") == 900000
     assert get_chat_output_token_limit(PROVIDER_OPENROUTER, "moonshotai/kimi-k2.6") == 235929
     assert get_chat_output_token_limit(PROVIDER_OPENROUTER, "openai/gpt-5.6-terra") == 128000
-    assert get_chat_output_token_limit(PROVIDER_OPENAI, "gpt-5.6-terra") == 16384
-    assert get_chat_output_token_limit(PROVIDER_CLAUDE, "claude-sonnet-5") == 16384
-    assert get_chat_output_token_limit(PROVIDER_GEMINI, "gemini-3.7-flash") == 16384
+    assert get_chat_output_token_limit(PROVIDER_OPENAI, "gpt-5.6-terra") == 128000
+    assert get_chat_output_token_limit(PROVIDER_CLAUDE, "claude-sonnet-5") == 128000
+    assert get_chat_output_token_limit(PROVIDER_CLAUDE, "claude-haiku-4-5-20251001") == 64000
+    assert get_chat_output_token_limit(PROVIDER_GEMINI, "gemini-3.7-flash") == 65536
     assert get_chat_output_token_limit(PROVIDER_DEEPSEEK, "deepseek-v4-pro", REASONING_HIGH) == 393216
-    assert get_chat_output_token_limit(PROVIDER_PERPLEXITY, "low") == 32768
+    assert get_chat_output_token_limit(PROVIDER_PERPLEXITY, "low") == 128000
     assert get_chat_output_token_limit(PROVIDER_PERPLEXITY, "medium") == 128000
 
     assert validate_model_setting(PROVIDER_OPENROUTER, "deepseek/deepseek-v4-flash", "max_output_tokens", 64000, channel="fallback") == 64000
@@ -494,7 +495,9 @@ async def test_all_chat_providers_receive_separate_timeouts_and_settings(
     monkeypatch.setattr(max_ai.anthropic, "AsyncAnthropic", SpyAsyncAnthropic)
     monkeypatch.setattr(httpx, "AsyncClient", SpyAsyncClient)
     monkeypatch.setattr("openai.resources.chat.completions.AsyncCompletions.create", fake_openai_create)
+    from tests.anthropic_stream_helpers import make_stream_callable
     monkeypatch.setattr("anthropic.resources.messages.AsyncMessages.create", fake_claude_create)
+    monkeypatch.setattr("anthropic.resources.messages.AsyncMessages.stream", make_stream_callable(fake_claude_create))
     monkeypatch.setattr(real_async_client, "post", fake_httpx_post)
 
     wait_for_timeouts: list[float] = []
@@ -757,8 +760,9 @@ async def test_fallback_retries_native_truncation_and_empty_responses(runtime_db
             "usage": {"input_tokens": 50, "output_tokens": 20},
         })
 
+    from tests.anthropic_stream_helpers import patch_anthropic_messages
     with patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=ds_fail), \
-         patch("anthropic.resources.messages.AsyncMessages.create", side_effect=claude_seq), \
+         patch_anthropic_messages(side_effect=claude_seq), \
          patch.object(httpx.AsyncClient, "post", http_seq):
         reply = await _run_chat(platform, "native trunc")
 

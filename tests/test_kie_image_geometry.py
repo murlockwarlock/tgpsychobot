@@ -273,6 +273,7 @@ async def test_telegram_settings_display_capability_status(session_factory, medi
         config.allow_image_generation = generation
         config.allow_image_edit = editing
         await session.commit()
+    monkeypatch.setattr(handlers, 'is_admin', AsyncMock(return_value=True))
     transport = TelegramTransport()
     bot = Bot('123456:TEST_BOT_TOKEN', session=transport)
     handlers.router._parent_router = None

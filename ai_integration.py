@@ -73,15 +73,9 @@ from ai_log_context import (
 from vector_store import search_relevant_chunks
 from user_metadata import extract_service_data, extract_service_data_details, service_data_diagnostics
 from provider_models import (
-    CLAUDE_CHAT_MAX_TOKENS,
     DEEPGRAM_DEFAULT_MODEL,
-    DEEPSEEK_CHAT_MAX_TOKENS,
     DEFAULT_KIE_TRANSCRIPTION_MODEL,
     DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
-    GEMINI_CHAT_MAX_TOKENS,
-    effective_chat_output_tokens,
-    KIE_VISION_INITIAL_MAX_TOKENS,
-    OPENAI_CHAT_MAX_TOKENS,
     PROVIDER_CLAUDE,
     PROVIDER_DEEPSEEK,
     PROVIDER_GEMINI,
@@ -92,6 +86,7 @@ from provider_models import (
     PROVIDER_DEEPGRAM,
     ModelUnavailableError,
     ensure_model_available,
+    get_chat_output_token_limit,
     get_default_model,
     get_capability_providers,
     get_provider_vision_max_tokens,
@@ -104,16 +99,25 @@ from provider_models import (
 )
 from provider_adapters import (
     ProviderAdapterError,
+    anthropic_capture_payload,
     build_openrouter_vision_layout,
+    build_safe_deepseek_response_payload,
+    build_safe_openai_compat_response_payload,
     call_deepgram,
     call_openrouter,
     call_perplexity,
+    close_async_client,
+    extract_anthropic_message_text,
+    extract_gemini_candidate_text,
     normalize_provider_error_classification,
+    redact_gemini_thought_parts,
+    send_anthropic_message,
 )
 from ai_model_settings import (
     resolve_fallback_timeout,
     resolve_model_settings,
     resolve_primary_timeout,
+    resolve_reported_output_budget,
     wire_max_output_tokens,
     wire_reasoning_effort,
     wire_temperature,
@@ -204,7 +208,7 @@ def _gemini_payload_failure(
         request_capture.update(failure.diagnostics())
         try:
             request_capture["provider_response_payload"] = safe_message(
-                json.dumps(payload, ensure_ascii=False, default=str),
+                json.dumps(redact_gemini_thought_parts(payload), ensure_ascii=False, default=str),
                 4000,
             )
         except Exception:
@@ -237,10 +241,19 @@ def _raise_gemini_payload_failure(
     } else AIServiceError
     error = error_type(f"{prefix}: {failure.provider_error_message or failure.detail_code}")
     attach_failure(error, failure)
+    if isinstance(payload, dict):
+        if getattr(error, "finish_reason", None) is None:
+            parsed_finish = extract_provider_finish_reason(payload)
+            if parsed_finish is not None:
+                error.finish_reason = parsed_finish
+        if getattr(error, "usage", None) is None:
+            parsed_usage = extract_provider_usage(payload)
+            if parsed_usage is not None:
+                error.usage = parsed_usage
     try:
         from provider_failures import safe_message
         error.provider_response_payload = safe_message(
-            json.dumps(payload, ensure_ascii=False, default=str),
+            json.dumps(redact_gemini_thought_parts(payload), ensure_ascii=False, default=str),
             4000,
         )
     except Exception:
@@ -627,13 +640,19 @@ def _extract_kie_chat_text(payload: dict) -> str:
         if isinstance(content, list):
             text_parts = []
             for item in content:
-                if isinstance(item, dict) and item.get("type") == "text":
+                if isinstance(item, dict) and item.get("type") == "text" and not item.get("thought"):
                     text_parts.append(item.get("text", ""))
             return "\n".join(part for part in text_parts if part).strip()
     return ""
 
 
-def _extract_openai_chat_text(response, *, provider: str) -> str:
+def _extract_openai_chat_text(
+    response,
+    *,
+    provider: str,
+    finish_reason: str | None = None,
+    usage: Any = None,
+) -> str:
     if response is None:
         raise AIResponseError(f"{provider} вернул пустой ответ")
 
@@ -644,6 +663,14 @@ def _extract_openai_chat_text(response, *, provider: str) -> str:
     message = getattr(choices[0], "message", None)
     content = getattr(message, "content", None)
     if not isinstance(content, str) or not content.strip():
+        if is_truncated_finish_reason(finish_reason):
+            err = AIResponseError(f"{provider} исчерпал лимит токенов вывода (finish_reason={finish_reason})")
+            err.classification = "output_budget_exhausted"
+            err.http_status = 200
+            err.finish_reason = finish_reason
+            if usage is not None:
+                err.usage = usage
+            raise err
         raise AIResponseError(f"{provider} вернул пустой content")
 
     return content
@@ -1096,7 +1123,7 @@ async def _call_gemini_api(
                 )
                 raise _provider_http_failure("Gemini", "chat", response_status, error_data, error_msg, getattr(response, "headers", None))
             data = response.json()
-            capture_provider_response_metadata(
+            meta = capture_provider_response_metadata(
                 request_capture,
                 data if isinstance(data, dict) else None,
                 http_status=response_status,
@@ -1119,9 +1146,18 @@ async def _call_gemini_api(
                     request_capture=request_capture,
                     headers=getattr(response, "headers", None),
                 )
-            try:
-                text = candidates[0]["content"]["parts"][0]["text"]
-            except (KeyError, IndexError, TypeError):
+            has_parts, text = extract_gemini_candidate_text(candidates)
+            if not text.strip() and is_truncated_finish_reason(meta["finish_reason"]):
+                err = AIResponseError(
+                    f"Gemini исчерпал лимит токенов вывода (finish_reason={meta['finish_reason']})"
+                )
+                err.classification = "output_budget_exhausted"
+                err.http_status = response_status
+                err.finish_reason = meta["finish_reason"]
+                if meta["usage"] is not None:
+                    err.usage = meta["usage"]
+                raise err
+            if not has_parts:
                 _raise_gemini_payload_failure(
                     {"error": {"code": "invalid_response", "message": "Gemini candidate had no text"}},
                     status=response_status,
@@ -1130,7 +1166,7 @@ async def _call_gemini_api(
                     request_capture=request_capture,
                     headers=getattr(response, "headers", None),
                 )
-            if not isinstance(text, str) or not text.strip():
+            if not text.strip():
                 _raise_gemini_payload_failure(
                     {"error": {"code": "empty_response", "message": "Gemini candidate text was empty"}},
                     status=response_status,
@@ -1186,7 +1222,7 @@ async def _call_kie_chat(
             target_model,
             request_layout=layout,
             temperature=temperature,
-            max_output_tokens=max_output_tokens or 4096,
+            max_output_tokens=max_output_tokens,
         )
         _capture_ai_request(
             request_capture,
@@ -1218,6 +1254,7 @@ async def _call_kie_chat(
                 context="Ошибка при обращении к KIE Chat API",
             )
 
+        captured_kie_meta: dict[str, Any] = {}
         if request.stream:
             try:
                 response_payload = response.json()
@@ -1237,19 +1274,25 @@ async def _call_kie_chat(
             kie_meta = extract_kie_chat_response_metadata(
                 response, request.protocol, stream=True, payload=response_payload
             )
-            capture_provider_response_metadata(request_capture, http_status=response.status_code, **kie_meta)
+            captured_kie_meta = capture_provider_response_metadata(
+                request_capture, http_status=response.status_code, **kie_meta
+            )
         else:
             try:
                 raw_json = response.json()
             except (TypeError, ValueError, json.JSONDecodeError):
                 text = extract_kie_chat_response_text(response, request.protocol, stream=True)
                 kie_meta = extract_kie_chat_response_metadata(response, request.protocol, stream=True)
-                capture_provider_response_metadata(request_capture, http_status=response.status_code, **kie_meta)
+                captured_kie_meta = capture_provider_response_metadata(
+                    request_capture, http_status=response.status_code, **kie_meta
+                )
             else:
                 kie_meta = extract_kie_chat_response_metadata(
                     response, request.protocol, stream=False, payload=raw_json
                 )
-                capture_provider_response_metadata(request_capture, http_status=response.status_code, **kie_meta)
+                captured_kie_meta = capture_provider_response_metadata(
+                    request_capture, http_status=response.status_code, **kie_meta
+                )
                 response_payload = _validate_kie_json_response(
                     response.status_code,
                     raw_json,
@@ -1257,7 +1300,16 @@ async def _call_kie_chat(
                 )
                 text = extract_kie_chat_text(response_payload, request.protocol)
         if not text:
-            raise AIResponseError("KIE chat returned empty content")
+            err = AIResponseError("KIE chat returned empty content")
+            kie_finish = captured_kie_meta.get("finish_reason")
+            if is_truncated_finish_reason(kie_finish):
+                err = AIResponseError(f"KIE исчерпал лимит токенов вывода (finish_reason={kie_finish})")
+                err.classification = "output_budget_exhausted"
+                err.http_status = response.status_code
+                err.finish_reason = kie_finish
+                if captured_kie_meta.get("usage") is not None:
+                    err.usage = captured_kie_meta["usage"]
+            raise err
         return _validate_text_response(text, provider="KIE")
     except (InsufficientBalanceError, AIServiceError) as exc:
         exc.provider = "KIE"
@@ -1330,6 +1382,7 @@ async def _call_kie_multimodal(
     *,
     request_layout: AIRequestLayout | None = None,
     activity_tracker: ActivityTracker | None = None,
+    max_output_tokens: int | None = None,
 ) -> str:
     target_model = (model or "").strip()
     ensure_model_available(PROVIDER_KIE, target_model, channel=channel)
@@ -1340,13 +1393,14 @@ async def _call_kie_multimodal(
             system_prompt=system_prompt,
             current_user_content=user_content,
         ).with_current_user_content(user_content)
-        payload = {
+        payload: dict[str, Any] = {
             "model": target_model,
             "messages": build_openai_chat_messages(layout),
-            "max_tokens": 4096,
             "temperature": temperature,
             "stream": False,
         }
+        if max_output_tokens is not None:
+            payload["max_tokens"] = max_output_tokens
         endpoint = f"{_kie_model_base_url(base_url, target_model)}/chat/completions"
         _capture_ai_request(request_capture, provider="KIE", endpoint=endpoint, payload=payload)
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -1361,13 +1415,27 @@ async def _call_kie_multimodal(
                 headers=headers,
                 json=payload,
             )
+        raw_payload = _kie_payload_from_response(response)
+        captured_meta: dict[str, Any] = {}
+        if isinstance(raw_payload, dict):
+            raw_meta = extract_kie_chat_response_metadata(response, "openai_chat", stream=False, payload=raw_payload)
+            captured_meta = capture_provider_response_metadata(request_capture, http_status=response.status_code, **raw_meta)
         response_payload = _validate_kie_json_response(
             response.status_code,
-            _kie_payload_from_response(response),
+            raw_payload,
             context="Ошибка обращения к KIE multimodal API",
         )
         text = _extract_kie_chat_text(response_payload)
         if not text:
+            mm_finish = captured_meta.get("finish_reason")
+            if is_truncated_finish_reason(mm_finish):
+                err = AIResponseError(f"KIE multimodal исчерпал лимит токенов вывода (finish_reason={mm_finish})")
+                err.classification = "output_budget_exhausted"
+                err.http_status = response.status_code
+                err.finish_reason = mm_finish
+                if captured_meta.get("usage") is not None:
+                    err.usage = captured_meta["usage"]
+                raise err
             raise AIResponseError("KIE multimodal request returned empty content")
         return text
     except (InsufficientBalanceError, AIServiceError):
@@ -1566,6 +1634,7 @@ async def _call_claude_api(
     activity_tracker: ActivityTracker | None = None,
     max_output_tokens: int | None = None,
 ):
+    client = None
     try:
         if not api_key:
             raise AIServiceError("API key for Claude is not configured.")
@@ -1589,7 +1658,7 @@ async def _call_claude_api(
 
         payload: dict[str, Any] = {
             "model": target_model,
-            "max_tokens": max_output_tokens or CLAUDE_CHAT_MAX_TOKENS,
+            "max_tokens": max_output_tokens or get_chat_output_token_limit(PROVIDER_CLAUDE, target_model),
             "system": build_anthropic_system(layout),
             "messages": claude_history,
         }
@@ -1600,22 +1669,29 @@ async def _call_claude_api(
             request_capture,
             provider="Claude",
             endpoint="https://api.anthropic.com/v1/messages",
-            payload=payload,
+            payload=anthropic_capture_payload(payload),
         )
         if activity_tracker is not None:
             try:
                 await activity_tracker.mark_outbound_attempt_once()
             except Exception as act_err:
                 logging.warning("Failed to mark activity before outbound call: %s", act_err)
-        message = await client.messages.create(
-            **payload,
-        )
-        capture_provider_response_metadata(request_capture, message, http_status=200)
-        if not getattr(message, "content", None):
-            return ""
-        return message.content[0].text
+        message = await send_anthropic_message(client, payload)
+        meta = capture_provider_response_metadata(request_capture, message, http_status=200)
+        text = extract_anthropic_message_text(message)
+        if not text.strip() and is_truncated_finish_reason(meta["finish_reason"]):
+            err = AIResponseError(f"Claude исчерпал лимит токенов вывода (finish_reason={meta['finish_reason']})")
+            err.classification = "output_budget_exhausted"
+            err.http_status = 200
+            err.finish_reason = meta["finish_reason"]
+            if meta["usage"] is not None:
+                err.usage = meta["usage"]
+            raise err
+        return text
     except (AIServiceError, InsufficientBalanceError):
         raise
+    except ProviderAdapterError as e:
+        raise _wrap_provider_adapter_error(e) from None
     except Exception as e:
         logging.error(f"Claude API error: {e}")
         raise _normalize_provider_exception(
@@ -1624,6 +1700,8 @@ async def _call_claude_api(
             operation="chat",
             prefix="Ошибка при обращении к Claude API",
         ) from e
+    finally:
+        await close_async_client(client)
 
 
 async def _call_claude_vision(
@@ -1641,10 +1719,11 @@ async def _call_claude_vision(
     effective_user_prompt: str | None = None,
     stage_budget: float = 25.0,
 ) -> str:
+    client = None
     try:
         target_model = model if model else "claude-sonnet-5"
         ensure_model_available(PROVIDER_CLAUDE, target_model, channel="vision")
-        max_tokens = get_provider_vision_max_tokens(PROVIDER_CLAUDE)
+        max_tokens = get_provider_vision_max_tokens(PROVIDER_CLAUDE, target_model)
         client = anthropic.AsyncAnthropic(api_key=api_key, timeout=stage_budget, max_retries=0)
         user_instruction = effective_user_prompt or _extract_vision_user_prompt(
             request_layout=request_layout,
@@ -1683,23 +1762,23 @@ async def _call_claude_vision(
         if not should_omit_claude_sampling(target_model):
             payload["temperature"] = temperature
 
-        _capture_ai_request(request_capture, provider="Claude", endpoint="https://api.anthropic.com/v1/messages", payload=payload)
+        _capture_ai_request(
+            request_capture,
+            provider="Claude",
+            endpoint="https://api.anthropic.com/v1/messages",
+            payload=anthropic_capture_payload(payload),
+        )
         if activity_tracker is not None:
             try:
                 await activity_tracker.mark_outbound_attempt_once()
             except Exception as act_err:
                 logging.warning("Failed to mark activity before outbound Claude vision call: %s", act_err)
-        message = await client.messages.create(**payload)
+        message = await send_anthropic_message(client, payload)
 
         stop_reason = extract_provider_finish_reason(message)
         usage_dict = extract_provider_usage(message)
 
-        text_parts = []
-        if getattr(message, "content", None):
-            for item in message.content:
-                if getattr(item, "type", None) == "text" and getattr(item, "text", None):
-                    text_parts.append(item.text)
-        result = "\n".join(text_parts).strip()
+        result = extract_anthropic_message_text(message).strip()
 
         safe_resp_payload = None
         try:
@@ -1756,6 +1835,8 @@ async def _call_claude_vision(
         return result
     except (AIServiceError, AIResponseError):
         raise
+    except ProviderAdapterError as e:
+        raise _wrap_provider_adapter_error(e) from None
     except Exception as e:
         logging.error("Claude vision error", exc_info=e)
         raise _normalize_provider_exception(
@@ -1764,6 +1845,8 @@ async def _call_claude_vision(
             operation="vision",
             prefix="Ошибка анализа изображения (Claude)",
         ) from e
+    finally:
+        await close_async_client(client)
 
 
 
@@ -1843,19 +1926,6 @@ async def _call_deepseek_api(
         chat_completion = await client.chat.completions.create(
             **payload,
         )
-        raw_payload_str = None
-        try:
-            if hasattr(chat_completion, "model_dump_json"):
-                raw_payload_str = chat_completion.model_dump_json()
-            elif hasattr(chat_completion, "to_dict"):
-                raw_payload_str = json.dumps(chat_completion.to_dict(), default=str)
-            elif isinstance(chat_completion, dict):
-                raw_payload_str = json.dumps(chat_completion, default=str)
-            else:
-                raw_payload_str = str(chat_completion)
-        except Exception:
-            raw_payload_str = str(chat_completion)
-
         visible_content, diagnostics = inspect_deepseek_response(
             chat_completion,
             model=normalized_model,
@@ -1886,6 +1956,11 @@ async def _call_deepseek_api(
         if visible_content is not None:
             return visible_content
 
+        safe_payload_str = build_safe_deepseek_response_payload(
+            chat_completion,
+            finish_reason=diagnostics.finish_reason,
+            usage=usage,
+        )
         if diagnostics.output_budget_exhausted:
             err = AIResponseError(
                 f"Deepseek вернул пустой content (output budget exhausted: finish_reason={diagnostics.finish_reason}, reasoning_len={diagnostics.reasoning_content_length})"
@@ -1893,7 +1968,7 @@ async def _call_deepseek_api(
             err.http_status = 200
             err.finish_reason = diagnostics.finish_reason
             err.diagnostics = diagnostics
-            err.provider_response_payload = raw_payload_str
+            err.provider_response_payload = safe_payload_str
             err.classification = "output_budget_exhausted"
             if usage is not None:
                 err.usage = usage
@@ -1903,7 +1978,7 @@ async def _call_deepseek_api(
         err.http_status = 200
         err.finish_reason = diagnostics.finish_reason
         err.diagnostics = diagnostics
-        err.provider_response_payload = raw_payload_str
+        err.provider_response_payload = safe_payload_str
         err.classification = "empty_response"
         if usage is not None:
             err.usage = usage
@@ -2109,8 +2184,9 @@ async def _call_openai_api(
     *,
     request_layout: AIRequestLayout | None = None,
     activity_tracker: ActivityTracker | None = None,
-    max_completion_tokens: int | None = 4096,
+    max_completion_tokens: int | None = None,
 ):
+    client = None
     try:
         if not api_key:
             raise AIServiceError("API key for OpenAI is not configured.")
@@ -2149,8 +2225,13 @@ async def _call_openai_api(
         chat_completion = await client.chat.completions.create(
             **payload,
         )
-        capture_provider_response_metadata(request_capture, chat_completion, http_status=200)
-        return _extract_openai_chat_text(chat_completion, provider="OpenAI")
+        meta = capture_provider_response_metadata(request_capture, chat_completion, http_status=200)
+        return _extract_openai_chat_text(
+            chat_completion,
+            provider="OpenAI",
+            finish_reason=meta["finish_reason"],
+            usage=meta["usage"],
+        )
     except (AIServiceError, InsufficientBalanceError):
         raise
     except Exception as e:
@@ -2161,6 +2242,8 @@ async def _call_openai_api(
             operation="chat",
             prefix="Ошибка при обращении к OpenAI API",
         ) from e
+    finally:
+        await close_async_client(client)
 
 
 async def get_ai_response(
@@ -2490,6 +2573,10 @@ async def get_ai_response(
                 err = AIServiceError(f"AI provider {p_key} timed out after {timeout}s")
                 err.classification = "timeout"
                 raise err from timeout_exc
+            finally:
+                if isinstance(capture_dict, dict):
+                    capture_dict["_resolved_max_output_tokens"] = output_tokens
+                    capture_dict["_resolved_reasoning_effort"] = model_settings.reasoning_effort
 
             return _validate_text_response(response_text, provider=p_key)
 
@@ -2706,10 +2793,17 @@ async def get_ai_response(
                 or diag_exhausted
             ):
                 diag_finish = (
-                    diag.get("finish_reason", "length")
+                    diag.get("finish_reason")
                     if isinstance(diag, dict)
-                    else getattr(diag, "finish_reason", "length")
-                ) if diag else "length"
+                    else getattr(diag, "finish_reason", None)
+                ) if diag else None
+                resolved_finish = (
+                    err_meta.get("finish_reason")
+                    or primary_capture.get("finish_reason")
+                    or getattr(primary_err, "finish_reason", None)
+                    or diag_finish
+                    or "length"
+                )
                 diag_vis_len = (
                     diag.get("visible_content_length", 0)
                     if isinstance(diag, dict)
@@ -2727,13 +2821,13 @@ async def get_ai_response(
                     user=user,
                     provider=primary_prov,
                     model=primary_mod,
-                    finish_reason=diag_finish or "length",
+                    finish_reason=resolved_finish,
                     visible_content_length=diag_vis_len or 0,
                     reasoning_content_length=diag_reas_len or 0,
-                    max_tokens=effective_chat_output_tokens(
+                    max_tokens=resolve_reported_output_budget(
+                        primary_capture,
                         primary_prov,
                         primary_mod,
-                        getattr(ai_config, "max_output_tokens", None),
                     ),
                     ai_log_id=primary_log_id,
                     credential_scope=prim_cred_scope,
@@ -3581,9 +3675,8 @@ async def _call_gemini_transcribe(api_key: str, model: str, file_bytes: bytes, f
                         headers=getattr(response, "headers", None),
                     )
 
-                try:
-                    text = candidates[0]["content"]["parts"][0]["text"]
-                except (KeyError, IndexError, TypeError) as exc:
+                has_parts, text = extract_gemini_candidate_text(candidates)
+                if not has_parts:
                     _raise_gemini_payload_failure(
                         {"error": {"code": "invalid_response", "message": "Gemini transcription candidate had no text"}},
                         status=response.status_code,
@@ -3591,8 +3684,7 @@ async def _call_gemini_transcribe(api_key: str, model: str, file_bytes: bytes, f
                         prefix="Ошибка при транскрибации (Gemini API)",
                         headers=getattr(response, "headers", None),
                     )
-                    raise AssertionError from exc
-                if not isinstance(text, str) or not text.strip():
+                if not text.strip():
                     _raise_gemini_payload_failure(
                         {"error": {"code": "empty_response", "message": "Gemini transcription text was empty"}},
                         status=response.status_code,
@@ -4037,7 +4129,7 @@ async def _call_openai_vision(
 ) -> str:
     target_v_model = model or "gpt-5.6-terra"
     ensure_model_available(PROVIDER_OPENAI, target_v_model, channel="vision")
-    max_tokens = get_provider_vision_max_tokens(PROVIDER_OPENAI)
+    max_tokens = get_provider_vision_max_tokens(PROVIDER_OPENAI, target_v_model)
 
     b64_img = base64.b64encode(image_bytes).decode('utf-8')
     user_text = effective_user_prompt or _extract_vision_user_prompt(
@@ -4196,7 +4288,7 @@ async def _call_deepseek_vision(
     payload = {
         "model": target_model,
         "messages": build_openai_chat_messages(layout),
-        "max_tokens": get_provider_vision_max_tokens(PROVIDER_DEEPSEEK),
+        "max_tokens": get_provider_vision_max_tokens(PROVIDER_DEEPSEEK, target_model),
     }
     _capture_ai_request(
         request_capture,
@@ -4288,7 +4380,7 @@ async def _call_gemini_vision(
         {"inline_data": {"mime_type": "image/jpeg", "data": b64_data}},
     ])
 
-    max_tokens = get_provider_vision_max_tokens(PROVIDER_GEMINI)
+    max_tokens = get_provider_vision_max_tokens(PROVIDER_GEMINI, target_model)
     generation_config: dict[str, Any] = {
         "maxOutputTokens": max_tokens,
     }
@@ -4319,14 +4411,13 @@ async def _call_gemini_vision(
         if response.status_code == 200:
             data = response.json()
             candidates = data.get('candidates') or []
-            cand = candidates[0] if candidates else {}
             finish_reason = extract_provider_finish_reason(data)
             usage_meta = extract_provider_usage(data)
 
             safe_resp_payload = None
             try:
                 import json
-                safe_resp_payload = json.dumps(data, ensure_ascii=False)
+                safe_resp_payload = json.dumps(redact_gemini_thought_parts(data), ensure_ascii=False)
             except Exception:
                 safe_resp_payload = None
 
@@ -4357,8 +4448,18 @@ async def _call_gemini_vision(
                     headers=getattr(response, "headers", None),
                 )
 
-            parts = cand.get("content", {}).get("parts", [])
-            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+            _, raw_text = extract_gemini_candidate_text(candidates)
+            text = raw_text.strip()
+            if not text and is_truncated_finish_reason(finish_reason):
+                raise attach_error_metadata(
+                    AIResponseError(f"Gemini Vision output budget exhausted (finish_reason={finish_reason})"),
+                    classification="output_budget_exhausted",
+                    http_status=response.status_code,
+                    finish_reason=finish_reason,
+                    diagnostics={"usage": usage_meta} if usage_meta else None,
+                    provider_response_payload=safe_resp_payload,
+                    usage=usage_meta,
+                )
             if not text:
                 _raise_gemini_payload_failure(
                     {"error": {"code": "empty_response", "message": "Gemini Vision returned empty content"}},
@@ -4431,7 +4532,7 @@ async def _call_kie_vision_inference(
     payload = {
         "model": model,
         "messages": build_openai_chat_messages(layout),
-        "max_tokens": KIE_VISION_INITIAL_MAX_TOKENS,
+        "max_tokens": get_provider_vision_max_tokens(PROVIDER_KIE, model),
         "temperature": temperature,
         "stream": False,
     }
@@ -4467,10 +4568,19 @@ async def _call_kie_vision_inference(
         usage_data = extract_provider_usage(response_payload)
         provider_code_val = raw_payload.get("code") if isinstance(raw_payload, dict) else None
 
+        text = _extract_kie_chat_text(response_payload) if isinstance(response_payload, dict) else ""
         safe_resp_payload = None
         try:
-            import json
-            safe_resp_payload = json.dumps(response_payload, ensure_ascii=False) if isinstance(response_payload, dict) else str(response_payload)
+            safe_resp_payload = (
+                build_safe_openai_compat_response_payload(
+                    response_payload,
+                    finish_reason=finish_reason,
+                    usage=usage_data,
+                    visible_text=text,
+                )
+                if isinstance(response_payload, dict)
+                else None
+            )
         except Exception:
             safe_resp_payload = None
 
@@ -4505,17 +4615,17 @@ async def _call_kie_vision_inference(
                 provider_response_payload=safe_resp_payload,
             )
 
-        if finish_reason == "length":
+        if is_truncated_finish_reason(finish_reason):
             raise attach_error_metadata(
                 AIResponseError("KIE Vision output budget exhausted"),
                 classification="output_budget_exhausted",
-                finish_reason="length",
+                finish_reason=finish_reason,
                 http_status=200,
                 diagnostics=diag_meta,
                 provider_response_payload=safe_resp_payload,
+                usage=usage_data,
             )
 
-        text = _extract_kie_chat_text(response_payload)
         if not text:
             raise attach_error_metadata(
                 AIResponseError("KIE multimodal request returned empty content"),
@@ -4849,7 +4959,7 @@ async def analyze_image_content(
     last_classification: str | None = None
     last_failed_provider: str = primary_provider
     last_failed_model: str = primary_target_model
-    last_failed_budget: int = 4096 if primary_provider == "KIE" else get_provider_vision_max_tokens(primary_provider, primary_target_model)
+    last_failed_budget: int = get_provider_vision_max_tokens(primary_provider, primary_target_model)
     success_result: str | None = None
     prim_started_at = datetime.utcnow()
 
@@ -5572,6 +5682,8 @@ async def analyze_image_content(
                     full_name=execution_context.full_name,
                     platform=execution_context.platform,
                     request_type="vision",
+                    finish_reason=getattr(last_error, "finish_reason", None) or "length",
+                    max_tokens=last_failed_budget,
                     incident_id=inc_prim.id if inc_prim else None,
                     credential_scope=prim_cred_scope,
                     attempt_started_at=prim_started_at,

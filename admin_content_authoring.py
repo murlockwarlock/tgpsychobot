@@ -6,6 +6,7 @@ import math
 
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -30,6 +31,7 @@ from database import (
 )
 from translation_pack_manager import translation_coordination_lock
 from translation_service import LOCALE_LABELS, refresh_translation_cache
+from topic_navigation import normalize_topic_page, split_topic_page, topic_edit_callback, topic_list_callback
 from universal_tests import get_answer_options
 
 
@@ -194,6 +196,26 @@ async def authoring_enabled_for(event):
         return await multilingual_authoring_enabled(session)
 
 
+async def _redirect_disabled_topic_authoring(callback: CallbackQuery, state, raw_identity, page: int) -> None:
+    if state is not None:
+        await state.clear()
+    try:
+        topic_id = int(raw_identity)
+    except (TypeError, ValueError):
+        await callback.answer("Откройте карточку материала заново.", show_alert=True)
+        return
+    if callback.message is not None and hasattr(callback.message, "edit_text"):
+        from handlers import _show_edit_topic_menu
+        await _show_edit_topic_menu(
+            callback.bot,
+            callback.message.chat.id,
+            callback.message.message_id,
+            topic_id,
+            page=normalize_topic_page(page),
+        )
+    await callback.answer("Мультиязычность выключена.", show_alert=True)
+
+
 async def allowed(event):
     from handlers import is_admin
     if await is_admin(event.from_user.id):
@@ -230,8 +252,32 @@ async def root_callback(callback: CallbackQuery, state):
     await show_root(callback, state)
 
 
+_PRESERVED_RETURN_STATE_KEYS = (
+    "automation_return_topic_id",
+    "automation_return_topic_id_page",
+    "followup_return_topic_id",
+    "followup_return_topic_id_page",
+)
+
+
+async def _clear_authoring_state(state) -> None:
+    if state is None:
+        return
+    data = await state.get_data() if hasattr(state, "get_data") else {}
+    preserved = {
+        key: data[key]
+        for key in _PRESERVED_RETURN_STATE_KEYS
+        if isinstance(data, dict) and key in data and data[key] is not None
+    }
+    await state.clear()
+    if preserved:
+        await state.update_data(**preserved)
+
+
 @router.callback_query(F.data == "admin_manage_buttons")
 async def menu_management_card(callback: CallbackQuery, state):
+    if not await allowed(callback):
+        return
     await state.clear()
     from handlers import _show_admin_manage_buttons
     await _show_admin_manage_buttons(
@@ -244,12 +290,18 @@ async def menu_management_card(callback: CallbackQuery, state):
 
 @router.callback_query(F.data == "admin_menu_labels")
 async def menu_labels_card(callback: CallbackQuery, state):
+    if not await allowed(callback):
+        return
     await state.clear()
-    await resource_card(callback, "subscription_config", "1")
-    await callback.answer()
+    if await resource_card(callback, "subscription_config", "1"):
+        await callback.answer()
 
 
 async def resource_list(event, kind, page=0):
+    if kind == "topic":
+        from handlers import show_topics_admin_list
+        await show_topics_admin_list(event, normalize_topic_page(page))
+        return
     spec = AUTHORING_RESOURCES.get(kind, RESOURCES[kind])
     async with async_session_maker() as session:
         query = select(spec.model)
@@ -276,19 +328,7 @@ async def resource_list(event, kind, page=0):
             label = _content_list_label(resource, value) if kind == "content" else value.admin_label()
             label = label.replace("\n", " ")
             row = [(label[:64], f"ca:view:{kind}:{identity}:{page}")]
-            if kind == "topic":
-                row.extend([("Выше", f"move_topic_up_{identity}_{page}"), ("Ниже", f"move_topic_down_{identity}_{page}")])
             rows.append(row)
-        if kind == "topic":
-            from database import SubscriptionConfig
-            config = await session.get(SubscriptionConfig, 1)
-            if config:
-                value = await read_content_value(session, "subscription_config", config, "topics_btn_name", "ru")
-                rows.extend([
-                    [("Темы: " + ("включены" if config.topics_enabled else "выключены"), "admin_toggle_topics")],
-                    [("Кнопка тем: " + ("сверху" if config.topics_btn_on_top else "в списке"), "admin_toggle_topics_on_top")],
-                    [("Название кнопки: " + value.admin_label()[:40], "admin_rename_topics_btn")],
-                ])
     nav = []
     if page:
         nav.append(("⬅️ Назад", f"ca:list:{kind}:{page - 1}"))
@@ -296,7 +336,7 @@ async def resource_list(event, kind, page=0):
         nav.append(("Далее ➡️", f"ca:list:{kind}:{page + 1}"))
     if nav:
         rows.append(nav)
-    if kind in {"topic", "content", "plan", "test_question", "secret_test_question", "referral_template", "case_study"}:
+    if kind in {"content", "plan", "test_question", "secret_test_question", "referral_template", "case_study"}:
         rows.append([("Добавить", f"ca:new:{kind}")])
     rows.append([('В админ-панель', 'admin_panel')])
     page_suffix = f"\nСтраница {page + 1}/{total_pages}" if total_pages > 1 else ""
@@ -317,9 +357,12 @@ async def resource_card(event, kind, identity, locale="ru", page=0, return_conte
         resource = await session.get(spec.model, identity)
         if resource is None:
             await event.answer("Материал не найден.", show_alert=True)
-            return
+            return False
         fields = list(spec.fields)
-        text = [f"<b>{spec.title} #{html.escape(str(identity))}</b>"]
+        if kind == "topic":
+            text = [f"<b>🌐 Языки темы #{html.escape(str(identity))}</b>"]
+        else:
+            text = [f"<b>{spec.title} #{html.escape(str(identity))}</b>"]
         if kind == "content":
             text.append(f"ID: <code>{html.escape(str(identity))}</code>")
         if localized:
@@ -336,15 +379,16 @@ async def resource_card(event, kind, identity, locale="ru", page=0, return_conte
                 )
         rows = []
         if localized and len(locales) > 1:
-            rows.append([
-                (
-                    LOCALE_LABELS[item],
-                    f"ca:locale:{kind}:{identity}:{item}"
-                    if page == 0
-                    else f"ca:locale:{kind}:{identity}:{item}:{page}",
-                )
-                for item in locales
-            ])
+            locale_row = []
+            for item in locales:
+                if kind == "subscription_config" and return_context == "topics":
+                    locale_cb = f"ca:locale:{kind}:{identity}:{item}:{page}:topics"
+                elif page == 0:
+                    locale_cb = f"ca:locale:{kind}:{identity}:{item}"
+                else:
+                    locale_cb = f"ca:locale:{kind}:{identity}:{item}:{page}"
+                locale_row.append((LOCALE_LABELS[item], locale_cb))
+            rows.append(locale_row)
             if kind == "content":
                 completeness = []
                 for field in ("button_title", "text_content"):
@@ -374,14 +418,14 @@ async def resource_card(event, kind, identity, locale="ru", page=0, return_conte
                 route = f"ca:edit:{kind}:{identity}:{locale}:{fields.index((field, title, _))}:{page}"
                 if kind == "mailing" and return_context == "mailing_detail":
                     route += ":mailing_detail"
+                elif kind == "subscription_config" and return_context == "topics":
+                    route += ":topics"
             if kind == "content" and field == "text_content":
                 continue
             rows.append([(f"Изменить: {title}", route)])
         globals_markup = None
         import keyboards as kb
-        if kind == "topic":
-            globals_markup = kb.edit_topic_keyboard(identity, resource.is_active, in_menu=resource.show_in_main_menu, in_list=resource.show_in_list, admin_only=resource.admin_only, auto_start=resource.auto_start_dialogue)
-        elif kind == "plan":
+        if kind == "plan":
             rows.append([("Общие настройки тарифа", f"ca:settings:plan:{identity}:{locale}")])
         elif kind == "content":
             rows.append([("✏️ Изменить: контент", f"ca:edit_content:content:{identity}:{locale}:{page}")])
@@ -401,16 +445,25 @@ async def resource_card(event, kind, identity, locale="ru", page=0, return_conte
             rows.append([("Удалить для всех языков", f"delete_case_{identity}")])
         if globals_markup:
             for row in globals_markup.inline_keyboard:
-                filtered = [(button.text, button.callback_data) for button in row if not button.callback_data.startswith(("edit_topic_name_", "edit_topic_intro_", "edit_topic_btn_text_", "admin_ref_tpl_edit_"))]
+                filtered = [(button.text, button.callback_data) for button in row if not button.callback_data.startswith(("admin_ref_tpl_edit_",))]
                 if filtered:
                     rows.append(filtered)
-        if kind == "followup_step":
+        if kind == "topic":
+            rows.append([("⬅️ Назад к теме", topic_edit_callback(identity, page))])
+        elif kind == "followup_step":
             rows.append([("⬅️ Назад", f"followup_step_{resource.campaign_id}_{identity}")])
         elif kind == "mailing" and return_context == "mailing_detail":
             rows.append([('К списку', f'mailing_details_{identity}_{page}')])
+        elif kind == "subscription_config" and return_context == "topics":
+            rows.append([("⬅️ К списку тем", topic_list_callback(page))])
         else:
             rows.append([('К списку', f'ca:list:{kind}:{page}')])
-    await event.message.edit_text("\n".join(text), reply_markup=keyboard(rows), parse_mode="HTML")
+    try:
+        await event.message.edit_text("\n".join(text), reply_markup=keyboard(rows), parse_mode="HTML")
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+    return True
 
 
 def resource_fields(kind, resource):
@@ -434,13 +487,13 @@ async def begin_edit(event, state, kind, identity, field_index, locale="ru"):
         resource = await session.get(spec.model, identity if spec.identity_field == "key" else int(identity))
         if resource is None:
             await event.answer("Материал не найден.", show_alert=True)
-            return
+            return False
         fields = resource_fields(kind, resource)
         if isinstance(field_index, str):
             selected = next((item for item in fields if item[0] == field_index), None)
             if selected is None:
                 await event.answer("Поле удалено. Откройте материал заново.", show_alert=True)
-                return
+                return False
         else:
             selected = fields[field_index]
         field, title, _ = selected
@@ -461,11 +514,12 @@ async def begin_edit(event, state, kind, identity, field_index, locale="ru"):
     rows = []
     if value.needs_review:
         rows.append([("Подтвердить перевод", "ca:confirm")])
-    cancel_route = (
-        f"mailing_details_{identity}_{page}"
-        if kind == "mailing" and return_context == "mailing_detail"
-        else f"ca:view:{kind}:{identity}:{locale}:{page}"
-    )
+    if kind == "mailing" and return_context == "mailing_detail":
+        cancel_route = f"mailing_details_{identity}_{page}"
+    elif kind == "subscription_config" and return_context == "topics":
+        cancel_route = f"ca:view:{kind}:{identity}:{locale}:{page}:topics"
+    else:
+        cancel_route = f"ca:view:{kind}:{identity}:{locale}:{page}"
     rows.append([("Отмена", cancel_route)])
     reference = f"\n\nРусский исходник:\n{html.escape((value.russian or 'Не задан')[:1000])}" if locale != "ru" else ""
     heading = f"{locale_heading(locale)}\n\n" if is_localized_resource(kind) else ""
@@ -496,43 +550,57 @@ async def content_callback(callback: CallbackQuery, state):
         await state.clear()
         await callback.message.edit_text("Выбор языка теперь доступен внутри карточки материала.", reply_markup=keyboard([[('В админ-панель', 'admin_panel')]]))
     elif action == "locale":
-        if len(parts) not in {5, 6}:
+        if len(parts) not in {5, 6, 7}:
             await callback.answer("Откройте карточку материала заново.", show_alert=True)
             return
-        page = int(parts[5]) if len(parts) == 6 else 0
-        await resource_card(callback, parts[2], parts[3], parts[4], page)
-        await callback.answer()
+        page = normalize_topic_page(parts[5]) if len(parts) >= 6 else 0
+        return_context = parts[6] if len(parts) == 7 else None
+        if parts[2] == "topic" and not await authoring_enabled_for(callback):
+            await _redirect_disabled_topic_authoring(callback, state, parts[3], page)
+            return
+        await _clear_authoring_state(state)
+        if await resource_card(callback, parts[2], parts[3], parts[4], page, return_context):
+            await callback.answer()
         return
     elif action == "list":
         await state.clear()
         await resource_list(callback, parts[2], int(parts[3]))
     elif action == "view":
-        await state.clear()
+        await _clear_authoring_state(state)
         return_context = None
         tail = parts[4] if len(parts) > 4 else "ru"
         if len(parts) > 4 and parts[2] == "mailing" and parts[4] == "detail":
-            locale, page = "ru", int(parts[5]) if len(parts) > 5 else 0
+            locale, page = "ru", normalize_topic_page(parts[5]) if len(parts) > 5 else 0
             return_context = "mailing_detail"
         elif len(parts) > 5:
-            locale, page = tail or "ru", int(parts[5])
+            locale, page = tail or "ru", normalize_topic_page(parts[5])
+            return_context = parts[6] if len(parts) > 6 else None
         elif tail in LOCALE_LABELS:
             locale, page = tail, 0
         else:
-            locale, page = "ru", int(tail or 0)
-        await resource_card(callback, parts[2], parts[3], locale, page, return_context)
+            locale, page = "ru", normalize_topic_page(tail or 0)
+        if parts[2] == "topic" and not await authoring_enabled_for(callback):
+            await _redirect_disabled_topic_authoring(callback, state, parts[3], page)
+            return
+        if not await resource_card(callback, parts[2], parts[3], locale, page, return_context):
+            return
     elif action == "edit":
         if len(parts) >= 6:
             locale = parts[4] or "ru"
             field_token = parts[5]
-            page = int(parts[6]) if len(parts) > 6 else 0
+            page = normalize_topic_page(parts[6]) if len(parts) > 6 else 0
         else:
             locale = "ru"
             field_token = parts[4]
             page = 0
+        if parts[2] == "topic" and not await authoring_enabled_for(callback):
+            await _redirect_disabled_topic_authoring(callback, state, parts[3], page)
+            return
         field_index = int(field_token) if field_token.isdigit() else field_token
         return_context = parts[7] if len(parts) > 7 else None
         await state.update_data(parent_page=page, return_context=return_context)
-        await begin_edit(callback, state, parts[2], parts[3], field_index, locale)
+        if await begin_edit(callback, state, parts[2], parts[3], field_index, locale) is False:
+            return
     elif action == "edit_content":
         from handlers import start_content_edit
         from admin_authoring_context import content_editing_locale
@@ -662,32 +730,39 @@ async def content_callback(callback: CallbackQuery, state):
         if not data.get("identity"):
             await callback.answer("Откройте материал заново.")
             return
+        page = normalize_topic_page(data.get("parent_page", 0))
+        if data.get("kind") == "topic" and not await authoring_enabled_for(callback):
+            await _redirect_disabled_topic_authoring(callback, state, data.get("identity"), page)
+            return
         spec = RESOURCES[data["kind"]]
         async with async_session_maker() as session:
             async with translation_coordination_lock(session):
                 resource = await session.get(spec.model, data["identity"] if spec.identity_field == "key" else int(data["identity"]))
                 if resource is None:
+                    await _clear_authoring_state(state)
                     await callback.answer("Материал удалён. Откройте список заново.", show_alert=True)
                     return
                 value = await read_content_value(session, data["kind"], resource, data["field"], data["locale"])
                 if value.text:
                     await save_content_value(session, data["kind"], resource, data["field"], data["locale"], value.text)
                     await session.commit()
-        await state.clear()
-        await resource_card(
+        await _clear_authoring_state(state)
+        if not await resource_card(
             callback,
             data["kind"],
             data["identity"],
             data.get("locale", "ru"),
-            int(data.get("parent_page", 0) or 0),
+            page,
             data.get("return_context"),
-        )
+        ):
+            return
     await callback.answer()
 
 
 @router.message(ContentAuthoringStates.value, F.text)
 async def content_value_received(message: Message, state):
     if not await allowed(message):
+        await state.clear()
         return
     data = await state.get_data()
     field_kind = next((kind for field, _, kind in RESOURCES[data["kind"]].fields if field == data["field"]), "text")
@@ -705,6 +780,15 @@ async def content_value_received(message: Message, state):
     if not value.strip():
         await message.answer("Значение не может быть пустым.")
         return
+    was_created = data.get("identity") is None
+    if data["kind"] == "topic" and not was_created and not await authoring_enabled_for(message):
+        await state.clear()
+        page = normalize_topic_page(data.get("parent_page", 0))
+        await message.answer(
+            "Мультиязычность выключена. Изменения перевода не сохранены.",
+            reply_markup=keyboard([[("Открыть тему", topic_edit_callback(int(data["identity"]), page))]]),
+        )
+        return
     try:
         async with async_session_maker() as session:
             async with translation_coordination_lock(session):
@@ -716,7 +800,9 @@ async def content_value_received(message: Message, state):
                 else:
                     resource = await session.get(spec.model, identity if spec.identity_field == "key" else int(identity))
                     if resource is None:
-                        raise ValueError("Материал удалён. Вернитесь к списку.")
+                        await _clear_authoring_state(state)
+                        await message.answer("Материал удалён. Вернитесь к списку.")
+                        return
                     await save_content_value(session, data["kind"], resource, data["field"], data["locale"], value)
                 await session.commit()
     except ValueError as exc:
@@ -725,20 +811,30 @@ async def content_value_received(message: Message, state):
     if data["kind"] == "case_study" and data["locale"] == "ru":
         from vector_store import update_case_study_index
         await update_case_study_index(int(identity), value)
-    await state.clear()
+    await _clear_authoring_state(state)
     await refresh_translation_cache(async_session_maker, force=True)
     locale = data.get("locale", "ru")
     heading = f"{locale_heading(locale)}\n\n" if is_localized_resource(data["kind"]) else ""
     page = int(data.get("parent_page", 0) or 0)
+    button_label = "Открыть материал"
     if data["kind"] == "mailing" and data.get("return_context") == "mailing_detail":
         route = f"mailing_details_{identity}_{page}"
+    elif data["kind"] == "topic":
+        if was_created:
+            route = topic_edit_callback(int(identity), page)
+            button_label = "Открыть тему"
+        else:
+            route = f"ca:view:topic:{identity}:{locale}:{page}"
+            button_label = "⬅️ К языкам темы"
+    elif data["kind"] == "subscription_config" and data.get("return_context") == "topics":
+        route = f"ca:view:subscription_config:{identity}:{locale}:{page}:topics"
     else:
         route = (
             f"ca:view:{data['kind']}:{identity}:{locale}:{page}"
             if is_localized_resource(data["kind"])
             else f"ca:view:{data['kind']}:{identity}:{page}"
         )
-    await message.answer(f"{heading}Сохранено.", reply_markup=keyboard([[('Открыть материал', route)]]))
+    await message.answer(f"{heading}Сохранено.", reply_markup=keyboard([[(button_label, route)]]))
 
 
 ENTRY_LISTS = {
@@ -749,12 +845,12 @@ ENTRY_LISTS = {
 }
 
 
-@router.callback_query(lambda event: event.data in ENTRY_LISTS or bool(re.fullmatch(r"admin_(?:topics|case_studies)_page_\d+", event.data or "")))
+@router.callback_query(lambda event: event.data in ENTRY_LISTS or bool(re.fullmatch(r"admin_case_studies_page_\d+", event.data or "")))
 async def list_entry(callback: CallbackQuery, state):
     if not await allowed(callback):
         return
-    paginated = callback.data.startswith(("admin_topics_page_", "admin_case_studies_page_"))
-    kind = "case_study" if callback.data.startswith("admin_case_studies_page_") else ENTRY_LISTS.get(callback.data, "topic")
+    paginated = callback.data.startswith("admin_case_studies_page_")
+    kind = "case_study" if paginated else ENTRY_LISTS[callback.data]
     if is_localized_resource(kind) and kind != "content" and not await authoring_enabled_for(callback):
         raise SkipHandler()
     await state.clear()
@@ -762,7 +858,7 @@ async def list_entry(callback: CallbackQuery, state):
     await callback.answer()
 
 
-DETAIL_ROUTES = ((r"edit_topic_(\d+)", "topic"), (r"admin_edit_plan_(\d+)", "plan"), (r"edit_content_(?!btn_)(.+)", "content"))
+DETAIL_ROUTES = ((r"admin_edit_plan_(\d+)", "plan"), (r"edit_content_(?!btn_)(.+)", "content"))
 
 
 @router.callback_query(lambda event: any(re.fullmatch(pattern, event.data or "") for pattern, _ in DETAIL_ROUTES))
@@ -781,9 +877,6 @@ async def detail_entry(callback: CallbackQuery, state):
 
 
 FIELD_ROUTES = (
-    (r"edit_topic_name_(\d+)", "topic", 0),
-    (r"edit_topic_intro_(\d+)", "topic", 2),
-    (r"edit_topic_btn_text_(\d+)", "topic", 3),
     (r"edit_plan_field_name_(\d+)", "plan", 0),
     (r"edit_plan_field_description_(\d+)", "plan", 1),
     (r"admin_ref_tpl_edit_(\d+)", "referral_template", 0),
@@ -797,26 +890,33 @@ SINGLE_FIELDS = {
 }
 
 
-@router.callback_query(lambda event: event.data in SINGLE_FIELDS or any(re.fullmatch(pattern, event.data or "") for pattern, _, _ in FIELD_ROUTES))
+@router.callback_query(lambda event: split_topic_page(event.data)[0] in SINGLE_FIELDS or any(re.fullmatch(pattern, event.data or "") for pattern, _, _ in FIELD_ROUTES))
 async def field_entry(callback: CallbackQuery, state):
     if not await allowed(callback):
         return
     if not await authoring_enabled_for(callback):
         raise SkipHandler()
-    if callback.data in SINGLE_FIELDS:
-        kind, index = SINGLE_FIELDS[callback.data]
+    await _clear_authoring_state(state)
+    shown = True
+    base_data, topic_page = split_topic_page(callback.data)
+    if base_data in SINGLE_FIELDS:
+        kind, index = SINGLE_FIELDS[base_data]
         if kind not in AUTHORING_RESOURCES:
             raise SkipHandler()
-        await resource_card(callback, kind, "1")
+        if base_data == "admin_rename_topics_btn":
+            shown = await resource_card(callback, kind, "1", page=topic_page, return_context="topics")
+        else:
+            shown = await resource_card(callback, kind, "1")
     else:
         for pattern, kind, index in FIELD_ROUTES:
             match = re.fullmatch(pattern, callback.data)
             if match:
                 if kind not in AUTHORING_RESOURCES:
                     raise SkipHandler()
-                await resource_card(callback, kind, match[1])
+                shown = await resource_card(callback, kind, match[1])
                 break
-    await callback.answer()
+    if shown:
+        await callback.answer()
 
 
 async def show_answers(callback, question_id, page=0):

@@ -1841,7 +1841,7 @@ async def test_item_6_admin_key_rotation_via_real_dispatcher_router_fsm_e2e(test
 
     monkeypatch.setattr(handlers, "async_session_maker", test_db_session_maker)
     monkeypatch.setattr("ai_incident_manager.async_session_maker", test_db_session_maker)
-    monkeypatch.setattr(handlers, "is_admin", lambda user_id: True)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     monkeypatch.setenv("BOT_INSTANCE_ID", "tg_veraveda777_bot_legacy")
     monkeypatch.setenv("BOT_TOKEN", "8224473896:AAFtest_token_veraveda")
 
@@ -5334,7 +5334,7 @@ async def test_real_dispatcher_key_rotation_fail_closed_on_missing_instance_id(t
 
     monkeypatch.setattr(handlers, "async_session_maker", test_db_session_maker)
     monkeypatch.setattr("ai_incident_manager.async_session_maker", test_db_session_maker)
-    monkeypatch.setattr(handlers, "is_admin", lambda user_id: True)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     # Initial AIConfig with an existing valid key
     async with test_db_session_maker() as session:

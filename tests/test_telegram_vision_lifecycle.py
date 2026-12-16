@@ -224,7 +224,8 @@ class TelegramVisionLifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gemini_contents[-1]["parts"][0]["text"], caption)
 
         # Claude serializer verification
-        with patch("anthropic.resources.messages.AsyncMessages.create", new_callable=AsyncMock) as mock_claude_create:
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages() as mock_claude_create:
             mock_claude_create.return_value = MagicMock(content=[MagicMock(type="text", text="Claude response")])
             await ai_integration._call_claude_vision(
                 "claude-key", "claude-sonnet-5", image_bytes, "prompt",
@@ -752,7 +753,8 @@ class TelegramVisionLifecycleIntegrationTests(unittest.IsolatedAsyncioTestCase):
             captured_claude.append(kwargs)
             return MagicMock(content=[MagicMock(type="text", text="Ответ Claude default")])
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude_create), \
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages(side_effect=fake_claude_create), \
              patch("handlers.is_admin", new_callable=AsyncMock, return_value=True):
             await handlers.handle_photo_message(mock_msg, state=None, bot=mock_bot)
 

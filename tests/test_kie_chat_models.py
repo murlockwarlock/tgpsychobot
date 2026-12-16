@@ -135,7 +135,6 @@ def test_claude_messages_request_shape_and_headers():
             {"role": "assistant", "content": "предыдущий ответ"},
             {"role": "user", "content": "текущий вопрос"},
         ],
-        "max_tokens": 4096,
         "temperature": 0.4,
         "stream": False,
     }
