@@ -1886,3 +1886,205 @@ async def test_telegram_different_templates_dates_real_topic_switch_new_dialogue
             assert mx_rec.status == STATUS_CERT_SENT and mx_rec.event_status == EVENT_PENDING
     finally:
         await _close_dispatcher(bot, dp)
+
+
+@pytest.mark.asyncio
+async def test_telegram_restart_same_event_replay_across_date_and_params_vs_new_message(session_factory, media_setup, monkeypatch):
+    """After restart, replaying the same source event must never re-issue on date rollover or altered AI params; new user turns still issue."""
+    from ai_request_singleflight import single_flight
+    from ai_retry_policy import clear_retry_claims
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+    from event_service import _user_tx_locks
+
+    source, _ = await seed_template(session_factory)
+    clock = {"now": datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc)}  # 07.11.2026 MSK
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: clock["now"])
+
+    fail_next_send = {"value": False}
+
+    class FlakyReplayTransport(ValidatingCertTelegramTransport):
+        async def make_request(self, bot, method, timeout=None):
+            if isinstance(method, SendDocument) and fail_next_send["value"]:
+                fail_next_send["value"] = False
+                raise TelegramBadRequest(method=method, message="Bad Request: temporary bad file")
+            return await super().make_request(bot, method, timeout)
+
+    stream_calls = {"count": 0}
+    transport = FlakyReplayTransport()
+
+    async def stream(*args, **kwargs):
+        stream_calls["count"] += 1
+        yield source
+
+    monkeypatch.setattr(transport, "stream_content", stream)
+
+    def _clear_in_memory():
+        clear_retry_claims()
+        handlers.user_message_buffers.clear()
+        handlers.user_message_buffer_event_ids.clear()
+        handlers.user_message_buffer_leases.clear()
+        handlers.user_processing_tasks.clear()
+        handlers.user_isolated_turn_queues.clear()
+        handlers.user_scheduling_locks.clear()
+        handlers._ai_button_claims.clear()
+        handlers.user_locks.clear()
+        single_flight._active_leases.clear()
+        _user_tx_locks.clear()
+
+    async def _restart(cur_bot, cur_dp):
+        await _close_dispatcher(cur_bot, cur_dp)
+        _clear_in_memory()
+        new_bot, new_dp = _make_dispatcher(transport, include_automation=True)
+        return new_bot, new_dp
+
+    bot, dp = _make_dispatcher(transport, include_automation=True)
+    try:
+        # 1. Initial successful issuance on 07.11.2026 MSK (update_id/message_id = 6001)
+        model = AsyncMock(side_effect=[
+            f'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]',
+            "Первое продолжение!",
+        ])
+        monkeypatch.setattr(ai_integration, "_call_gemini_api", model)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=6001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        assert stream_calls["count"] == 1
+        async with session_factory() as session:
+            receipts_1 = (await session.scalars(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.user_id == media_setup))).all()
+            assert len(receipts_1) == 1 and receipts_1[0].status == STATUS_COMPLETED
+            users_1 = len((await session.scalars(select(DBMessage).where(DBMessage.user_id == media_setup, DBMessage.role == "user"))).all())
+
+        # 2. Restart + replay of the exact same source event AFTER server MSK date rollover (08.11.2026)
+        bot, dp = await _restart(bot, dp)
+        clock["now"] = datetime(2026, 11, 7, 21, 5, 0, tzinfo=timezone.utc)  # 08.11.2026 MSK
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            f'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]',
+        ]
+        s2 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=6001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1, "Date-rollover replay must not re-issue"
+        assert [c for c in transport.calls[s2:] if isinstance(c, SendMessage)] == []
+        assert stream_calls["count"] == 1
+
+        # 3. Restart + replay of the exact same source event when AI returns altered params + DATA (and even broken directive / topic switch)
+        bot, dp = await _restart(bot, dp)
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Иван И. Солдатов"}]\n<DATA>{"current_state": {"replay_leak": true}}</DATA>',
+        ]
+        s3 = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=6001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1, "Altered-params replay must not re-issue"
+        assert [c for c in transport.calls[s3:] if isinstance(c, SendMessage)] == []
+        assert stream_calls["count"] == 1
+
+        # 3b. Replay after restart with invalid RENDER_IMG_MEDIA payload -> still silent, no TemplateRenderError
+        bot, dp = await _restart(bot, dp)
+        model.reset_mock(side_effect=True)
+        model.side_effect = ["[RENDER_IMG_MEDIA: panda_certificate | {}]"]
+        s3b = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=6001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        assert [c for c in transport.calls[s3b:] if isinstance(c, SendMessage)] == []
+
+        # 3c. Replay after switching topic -> still suppressed against original source event
+        async with session_factory() as session:
+            (await session.get(User, media_setup)).current_topic_id = 2
+            await session.commit()
+        bot, dp = await _restart(bot, dp)
+        model.reset_mock(side_effect=True)
+        model.side_effect = ['[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Другой После Темы"}]']
+        s3c = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=6001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 1
+        assert [c for c in transport.calls[s3c:] if isinstance(c, SendMessage)] == []
+        async with session_factory() as session:
+            (await session.get(User, media_setup)).current_topic_id = 1
+            await session.commit()
+            assert len((await session.scalars(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.user_id == media_setup))).all()) == 1
+            assert len((await session.scalars(select(DBMessage).where(DBMessage.user_id == media_setup, DBMessage.role == "user"))).all()) == users_1
+            assert await session.scalar(select(AutomationConversationState)) is None
+
+        # 3d. Callback (ai_btn:) issuance + restart + same callback.id replay on new date/params -> suppressed
+        kb_markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Выдать", callback_data="ai_btn:cert_go")]])
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Кнопка Повтор"}]',
+            "После кнопки!",
+        ]
+        await dp.feed_update(bot, Update(update_id=6010, callback_query=CallbackQuery(
+            id="cb-replay-6010", from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"),
+            chat_instance="ci", data="ai_btn:cert_go",
+            message=Message(message_id=6010, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"), text="go", reply_markup=kb_markup),
+        )))
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+
+        bot, dp = await _restart(bot, dp)
+        model.reset_mock(side_effect=True)
+        model.side_effect = ['[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Кнопка Другое Имя"}]']
+        s3d = len(transport.calls)
+        await dp.feed_update(bot, Update(update_id=6010, callback_query=CallbackQuery(
+            id="cb-replay-6010", from_user=TelegramUser(id=media_setup, is_bot=False, first_name="A"),
+            chat_instance="ci", data="ai_btn:cert_go",
+            message=Message(message_id=6010, date=datetime.now(timezone.utc), chat=Chat(id=media_setup, type="private"), text="go", reply_markup=kb_markup),
+        )))
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 2
+        assert [c for c in transport.calls[s3d:] if isinstance(c, SendMessage) and c.text != "Ответ принят: Выдать"] == []
+        assert stream_calls["count"] == 2
+
+        # 4. New real user messages with altered params and with new date -> legitimate new issuances
+        bot, dp = await _restart(bot, dp)
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Мария Смирнова"}]',
+            "Для Марии готово!",
+        ]
+        s4a = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Теперь для Марии Смирновой", update_id=6002)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 3
+        assert any(isinstance(c, SendMessage) and "Для Марии готово!" in (c.text or "") for c in transport.calls[s4a:])
+
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            f'[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]',
+            "Новый за 08.11.2026 готов!",
+        ]
+        s4b = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Сделай новый для Ивана на сегодня", update_id=6003)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 4
+        assert any(isinstance(c, SendMessage) and "Новый за 08.11.2026 готов!" in (c.text or "") for c in transport.calls[s4b:])
+
+        # 4b. Replay of 6001 when AI picks an already-completed OTHER doc (Мария Смирнова) -> still silent same_event (not a new-turn reply)
+        bot, dp = await _restart(bot, dp)
+        model.reset_mock(side_effect=True)
+        model.side_effect = ['[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Мария Смирнова"}]']
+        s4c = len(transport.calls)
+        await _send_user_text(dp, bot, media_setup, "Иван Солдатов", update_id=6001)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 4
+        assert [c for c in transport.calls[s4c:] if isinstance(c, SendMessage)] == []
+
+        # 5. failed_before_send on 6004 -> restart + date rollover + altered params -> single retryable issuance updates issuance_key
+        fail_next_send["value"] = True
+        model.reset_mock(side_effect=True)
+        model.side_effect = ['[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Олег Черновик"}]']
+        await _send_user_text(dp, bot, media_setup, "Олег", update_id=6004)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 4
+
+        bot, dp = await _restart(bot, dp)
+        clock["now"] = datetime(2026, 11, 8, 21, 5, 0, tzinfo=timezone.utc)  # 09.11.2026 MSK
+        model.reset_mock(side_effect=True)
+        model.side_effect = [
+            '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Олег Итоговый"}]',
+            "Олегу выдано!",
+        ]
+        await _send_user_text(dp, bot, media_setup, "Олег", update_id=6004)
+        assert sum(1 for c in transport.calls if isinstance(c, SendDocument)) == 5
+        async with session_factory() as session:
+            k_final = make_issuance_key(3, media_setup, {"recipient": "Олег Итоговый", "issue_date": "09.11.2026"}, date="09.11.2026")
+            k_old = make_issuance_key(3, media_setup, {"recipient": "Олег Черновик", "issue_date": "08.11.2026"}, date="08.11.2026")
+            rec_final = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k_final))
+            rec_old = await session.scalar(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.issuance_key == k_old))
+            assert rec_final is not None and rec_final.status == STATUS_COMPLETED
+            assert rec_old is None
+    finally:
+        await _close_dispatcher(bot, dp)

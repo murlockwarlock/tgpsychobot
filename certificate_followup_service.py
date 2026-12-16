@@ -457,6 +457,101 @@ def _build_event_text_for_receipt(receipt_id: int, snapshot: Mapping[str, Any] |
     return f"[СИСТЕМНОЕ СООБЩЕНИЕ: Выдан документ по шаблону (историческая запись #{receipt_id})]"
 
 
+def _extract_source_event_identity(
+    snapshot_json: str | None,
+    *,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
+) -> tuple[tuple[str, ...], int | None]:
+    """Resolve canonical source event identifiers from explicit args or snapshot JSON."""
+    eids = tuple(str(eid) for eid in (source_event_ids or ()) if eid)
+    db_id: Any = source_db_message_id
+    if (not eids or db_id is None) and snapshot_json:
+        snap = deserialize_issued_snapshot(snapshot_json)
+        if snap:
+            if not eids and isinstance(snap.get("source_event_ids"), list):
+                eids = tuple(str(eid) for eid in snap["source_event_ids"] if eid)
+            if db_id is None and snap.get("source_db_message_id") is not None:
+                db_id = snap.get("source_db_message_id")
+    norm_db_id: int | None = None
+    if db_id is not None:
+        try:
+            norm_db_id = int(db_id)
+        except (TypeError, ValueError):
+            norm_db_id = None
+    return eids, norm_db_id
+
+
+async def _find_source_event_receipt_ids(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    event_ids: Sequence[str],
+    db_message_id: int | None,
+    only_non_claimable: bool = False,
+) -> tuple[int | None, int | None]:
+    """Return ``(non_claimable_id, claimable_id)`` for the newest receipts matching a source event."""
+    if not event_ids and db_message_id is None:
+        return None, None
+    conds = [
+        CertificateIssuanceReceipt.user_id == user_id,
+        CertificateIssuanceReceipt.issued_snapshot_json.is_not(None),
+    ]
+    if only_non_claimable:
+        conds.append(CertificateIssuanceReceipt.status.notin_(CLAIMABLE_SEND_STATUSES))
+    rows = (
+        await session.execute(
+            select(
+                CertificateIssuanceReceipt.id,
+                CertificateIssuanceReceipt.status,
+                CertificateIssuanceReceipt.issued_snapshot_json,
+            )
+            .where(*conds)
+            .order_by(CertificateIssuanceReceipt.id.desc())
+        )
+    ).all()
+    claimable_id: int | None = None
+    for rid, status, snap_json in rows:
+        if not is_same_source_event(snap_json, event_ids=event_ids, db_message_id=db_message_id):
+            continue
+        if status not in CLAIMABLE_SEND_STATUSES:
+            return int(rid), claimable_id
+        if claimable_id is None:
+            claimable_id = int(rid)
+    return None, claimable_id
+
+
+async def find_non_claimable_receipt_by_source_event(
+    session_maker: Any,
+    *,
+    user_id: int,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
+) -> ReceiptSnapshot | None:
+    """Return the newest non-claimable receipt triggered by the exact same source event, if any."""
+    eids, db_id = _extract_source_event_identity(
+        None,
+        source_event_ids=source_event_ids,
+        source_db_message_id=source_db_message_id,
+    )
+    if not eids and db_id is None:
+        return None
+    async with session_maker() as session:
+        non_claimable_id, _ = await _find_source_event_receipt_ids(
+            session,
+            user_id=user_id,
+            event_ids=eids,
+            db_message_id=db_id,
+            only_non_claimable=True,
+        )
+        if non_claimable_id is None:
+            return None
+        row = await session.get(CertificateIssuanceReceipt, non_claimable_id)
+        if row is None:
+            return None
+        return _to_receipt_snapshot(row, now=datetime.utcnow())
+
+
 async def get_or_create_receipt(
     session_maker: Any,
     *,
@@ -468,13 +563,40 @@ async def get_or_create_receipt(
     chat_id: int | None = None,
     deferred_data_json: str | None = None,
     issued_snapshot_json: str | None = None,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
 ) -> tuple[ReceiptSnapshot, bool]:
-    """Find or create a durable receipt without prematurely altering in-flight statuses."""
+    """Find or create a durable receipt without prematurely altering in-flight statuses.
+
+    Lookup priority (all serialized inside ``run_user_transaction``):
+    1. Existing non-claimable receipt for the exact same source event (regardless of
+       date rollover, altered AI parameters, template, or topic/dialogue change).
+    2. Existing receipt matching ``(user_id, topic_id, dialogue_id, issuance_key)``
+       or read-only ``legacy_issuance_key``.
+    3. Existing claimable receipt (``started`` / ``failed_before_send``) for the exact
+       same source event, so concurrent attempts serialize and retries reuse one row.
+    """
     from event_service import run_user_transaction
 
     norm_topic = scope_topic_id(topic_id)
+    cur_eids, cur_db_id = _extract_source_event_identity(
+        issued_snapshot_json,
+        source_event_ids=source_event_ids,
+        source_db_message_id=source_db_message_id,
+    )
 
-    async def _find_existing(session: AsyncSession) -> CertificateIssuanceReceipt | None:
+    async def _find_existing(session: AsyncSession) -> tuple[CertificateIssuanceReceipt | None, bool]:
+        non_claimable_id, claimable_id = await _find_source_event_receipt_ids(
+            session,
+            user_id=user_id,
+            event_ids=cur_eids,
+            db_message_id=cur_db_id,
+        )
+        if non_claimable_id is not None:
+            matched = await session.get(CertificateIssuanceReceipt, non_claimable_id)
+            if matched is not None:
+                return matched, True
+
         existing = await session.scalar(
             select(CertificateIssuanceReceipt).where(
                 CertificateIssuanceReceipt.user_id == user_id,
@@ -484,9 +606,9 @@ async def get_or_create_receipt(
             )
         )
         if existing is not None:
-            return existing
+            return existing, False
         if legacy_issuance_key and legacy_issuance_key != issuance_key:
-            return await session.scalar(
+            legacy = await session.scalar(
                 select(CertificateIssuanceReceipt).where(
                     CertificateIssuanceReceipt.user_id == user_id,
                     CertificateIssuanceReceipt.topic_id == norm_topic,
@@ -495,18 +617,31 @@ async def get_or_create_receipt(
                     ~CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX),
                 )
             )
-        return None
+            if legacy is not None:
+                return legacy, False
+
+        if claimable_id is not None:
+            claimable = await session.get(CertificateIssuanceReceipt, claimable_id)
+            if claimable is not None:
+                return claimable, True
+        return None, False
 
     async def _op(session: AsyncSession, _user: User) -> tuple[ReceiptSnapshot, bool]:
         now = datetime.utcnow()
-        existing = await _find_existing(session)
+        existing, matched_by_source_event = await _find_existing(session)
         if existing is not None:
             if existing.status in CLAIMABLE_SEND_STATUSES:
                 if chat_id is not None:
                     existing.chat_id = chat_id
-                existing.deferred_data_json = deferred_data_json
-                if issued_snapshot_json is not None:
-                    existing.issued_snapshot_json = issued_snapshot_json
+                key_changed = (
+                    int(existing.topic_id),
+                    int(existing.dialogue_id),
+                    str(existing.issuance_key),
+                ) != (norm_topic, dialogue_id, issuance_key)
+                if not (matched_by_source_event and key_changed):
+                    existing.deferred_data_json = deferred_data_json
+                    if issued_snapshot_json is not None:
+                        existing.issued_snapshot_json = issued_snapshot_json
                 existing.updated_at = now
                 await session.flush()
             elif existing.chat_id is None and chat_id is not None:
@@ -534,7 +669,7 @@ async def get_or_create_receipt(
         return await run_user_transaction(session_maker, user_id, _op)
     except IntegrityError:
         async with session_maker() as session:
-            existing = await _find_existing(session)
+            existing, _ = await _find_existing(session)
             if existing is not None:
                 return _to_receipt_snapshot(existing, now=datetime.utcnow()), False
             raise
@@ -551,34 +686,93 @@ async def claim_receipt_for_sending(
     chat_id: int | None = None,
     deferred_data_json: str | None | object = _UNSET,
     issued_snapshot_json: str | None | object = _UNSET,
+    issuance_key: str | None = None,
+    legacy_issuance_key: str | None = None,
+    topic_id: int | None | object = _UNSET,
+    dialogue_id: int | None | object = _UNSET,
     lease_seconds: float = DEFAULT_LEASE_SECONDS,
 ) -> str | None:
     """Atomically claim ``started`` or ``failed_before_send`` receipt with a fenced lease.
 
     Never claims legacy ``failed``, ``sending_cert``, ``uncertain``, ``cert_sent``, or ``completed``.
+    When optional ``issuance_key`` / ``topic_id`` / ``dialogue_id`` are supplied (e.g. retrying a
+    ``failed_before_send`` source event after a date rollover or altered AI fields), updates them
+    atomically alongside ``issued_snapshot_json`` after verifying no conflicting receipt exists.
     """
     from event_service import run_user_transaction
 
     token = uuid.uuid4().hex
-    now = datetime.utcnow()
-    lease_until = now + timedelta(seconds=lease_seconds)
-
-    values: dict[str, Any] = {
+    base_values: dict[str, Any] = {
         "status": STATUS_SENDING,
         "claim_token": token,
-        "lease_until": lease_until,
-        "send_started_at": now,
         "error_details": None,
-        "updated_at": now,
     }
     if chat_id is not None:
-        values["chat_id"] = chat_id
+        base_values["chat_id"] = chat_id
     if deferred_data_json is not _UNSET:
-        values["deferred_data_json"] = deferred_data_json
+        base_values["deferred_data_json"] = deferred_data_json
     if issued_snapshot_json is not _UNSET:
-        values["issued_snapshot_json"] = issued_snapshot_json
+        base_values["issued_snapshot_json"] = issued_snapshot_json
 
     async def _op(session: AsyncSession, _user: User) -> str | None:
+        now = datetime.utcnow()
+        op_values = {
+            **base_values,
+            "lease_until": now + timedelta(seconds=lease_seconds),
+            "send_started_at": now,
+            "updated_at": now,
+        }
+        if issuance_key is not None or topic_id is not _UNSET or dialogue_id is not _UNSET:
+            current = await session.get(CertificateIssuanceReceipt, receipt_id)
+            if current is None or int(current.user_id) != int(user_id) or current.status not in CLAIMABLE_SEND_STATUSES:
+                return None
+            target_topic = scope_topic_id(topic_id) if topic_id is not _UNSET else int(current.topic_id)
+            target_dialogue = int(dialogue_id) if dialogue_id is not _UNSET else int(current.dialogue_id)
+            target_key = str(issuance_key) if issuance_key is not None else str(current.issuance_key)
+            if (target_topic, target_dialogue, target_key) != (
+                int(current.topic_id),
+                int(current.dialogue_id),
+                str(current.issuance_key),
+            ):
+                conflict = await session.scalar(
+                    select(CertificateIssuanceReceipt.id).where(
+                        CertificateIssuanceReceipt.user_id == user_id,
+                        CertificateIssuanceReceipt.topic_id == target_topic,
+                        CertificateIssuanceReceipt.dialogue_id == target_dialogue,
+                        CertificateIssuanceReceipt.issuance_key == target_key,
+                        CertificateIssuanceReceipt.id != receipt_id,
+                    )
+                )
+                if conflict is not None:
+                    return None
+                if legacy_issuance_key and legacy_issuance_key != target_key:
+                    legacy_conflict = await session.scalar(
+                        select(CertificateIssuanceReceipt.id).where(
+                            CertificateIssuanceReceipt.user_id == user_id,
+                            CertificateIssuanceReceipt.topic_id == target_topic,
+                            CertificateIssuanceReceipt.dialogue_id == target_dialogue,
+                            CertificateIssuanceReceipt.issuance_key == legacy_issuance_key,
+                            ~CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX),
+                            CertificateIssuanceReceipt.id != receipt_id,
+                        )
+                    )
+                    if legacy_conflict is not None:
+                        return None
+                op_values["topic_id"] = target_topic
+                op_values["dialogue_id"] = target_dialogue
+                op_values["issuance_key"] = target_key
+        if issued_snapshot_json is not _UNSET and isinstance(issued_snapshot_json, str):
+            claim_eids, claim_db_id = _extract_source_event_identity(issued_snapshot_json)
+            if claim_eids or claim_db_id is not None:
+                other_nc_id, _ = await _find_source_event_receipt_ids(
+                    session,
+                    user_id=user_id,
+                    event_ids=claim_eids,
+                    db_message_id=claim_db_id,
+                    only_non_claimable=True,
+                )
+                if other_nc_id is not None and other_nc_id != int(receipt_id):
+                    return None
         res = await session.execute(
             update(CertificateIssuanceReceipt)
             .where(
@@ -586,7 +780,7 @@ async def claim_receipt_for_sending(
                 CertificateIssuanceReceipt.user_id == user_id,
                 CertificateIssuanceReceipt.status.in_(CLAIMABLE_SEND_STATUSES),
             )
-            .values(**values)
+            .values(**op_values)
         )
         return token if (getattr(res, "rowcount", 0) or 0) > 0 else None
 

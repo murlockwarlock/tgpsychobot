@@ -305,6 +305,7 @@ from certificate_followup_service import (
     commit_scoped_service_data_blocks,
     finalize_receipt_continuation,
     find_due_pending_receipts,
+    find_non_claimable_receipt_by_source_event,
     flush_legacy_deferred_data_if_any,
     get_or_create_receipt,
     is_post_issuance_continuation_enabled,
@@ -320,6 +321,7 @@ from certificate_followup_service import (
     receipt_lease_heartbeat,
     reconcile_stuck_receipts,
     record_issuance_event_and_data,
+    scope_topic_id,
     serialize_issued_snapshot,
     serialize_service_blocks,
     settle_pending_receipts_on_user_message,
@@ -2301,72 +2303,96 @@ async def _deliver_media_template(
         return MediaEditDelivery(None)
     directive, clean = extract_template_directive(response)
     try:
-        if directive is None:
-            raise TemplateRenderError('Не удалось распознать запрос на заполнение шаблона.')
-        rendered = await render_media_template(
-            directive,
-            session_factory=async_session_maker,
+        rendered = None
+        html_caption = ""
+        assistant_history_text = '[Шаблон изображения]'
+        presentation = None
+        legacy_key = None
+        serialized_deferred = None
+        serialized_snapshot = None
+        dup_fields: tuple = ()
+
+        existing_by_event = await find_non_claimable_receipt_by_source_event(
+            async_session_maker,
             user_id=user_id,
-            dialogue_id=dialogue_id,
-            topic_id=topic_id,
-            telegram_bot=bot,
+            source_event_ids=source_event_ids,
+            source_db_message_id=source_db_message_id,
         )
-        if not rendered or not await current():
-            return MediaEditDelivery(None)
-
-        clean = synchronize_template_caption(clean, rendered.actual_issue_date)
-        clean, rows = extract_response_buttons(clean)
-        presentation = await _prepare_telegram_response_buttons(user_id, rows)
-        await validate_rendered_template(async_session_maker, rendered, topic_id)
-        if not await current():
-            return MediaEditDelivery(None)
-
-        html_caption = _truncate_html_utf16(markdown_to_html(clean), 1024) if clean else ""
-        assistant_history_text = clean or '[Шаблон изображения]'
-
-        issuance_key = make_issuance_key(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
-        legacy_key = legacy_lookup_key_if_applicable(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
-        serialized_deferred = serialize_service_blocks(deferred_service_blocks)
-        serialized_snapshot = serialize_issued_snapshot(
-            build_issued_snapshot(
-                media_id=rendered.media_id,
-                template_name=rendered.file_name,
-                config_identity=rendered.config_identity,
-                source_sha256=rendered.source_sha256,
+        if existing_by_event is not None:
+            receipt = existing_by_event
+            issuance_key = receipt.issuance_key
+            same_event = True
+        else:
+            if directive is None:
+                raise TemplateRenderError('Не удалось распознать запрос на заполнение шаблона.')
+            rendered = await render_media_template(
+                directive,
+                session_factory=async_session_maker,
                 user_id=user_id,
-                platform="telegram",
-                chat_id=user_id,
                 dialogue_id=dialogue_id,
                 topic_id=topic_id,
-                issue_date=rendered.actual_issue_date,
-                values=rendered.values,
-                field_labels=rendered.field_labels,
-                assistant_history_text=assistant_history_text,
-                pending_user_text=pending_user_text,
-                pending_user_ai_context=pending_user_ai_context,
+                telegram_bot=bot,
+            )
+            if not rendered or not await current():
+                return MediaEditDelivery(None)
+
+            clean = synchronize_template_caption(clean, rendered.actual_issue_date)
+            clean, rows = extract_response_buttons(clean)
+            presentation = await _prepare_telegram_response_buttons(user_id, rows)
+            await validate_rendered_template(async_session_maker, rendered, topic_id)
+            if not await current():
+                return MediaEditDelivery(None)
+
+            html_caption = _truncate_html_utf16(markdown_to_html(clean), 1024) if clean else ""
+            assistant_history_text = clean or '[Шаблон изображения]'
+
+            issuance_key = make_issuance_key(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+            legacy_key = legacy_lookup_key_if_applicable(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+            serialized_deferred = serialize_service_blocks(deferred_service_blocks)
+            serialized_snapshot = serialize_issued_snapshot(
+                build_issued_snapshot(
+                    media_id=rendered.media_id,
+                    template_name=rendered.file_name,
+                    config_identity=rendered.config_identity,
+                    source_sha256=rendered.source_sha256,
+                    user_id=user_id,
+                    platform="telegram",
+                    chat_id=user_id,
+                    dialogue_id=dialogue_id,
+                    topic_id=topic_id,
+                    issue_date=rendered.actual_issue_date,
+                    values=rendered.values,
+                    field_labels=rendered.field_labels,
+                    assistant_history_text=assistant_history_text,
+                    pending_user_text=pending_user_text,
+                    pending_user_ai_context=pending_user_ai_context,
+                    source_event_ids=source_event_ids,
+                    source_db_message_id=source_db_message_id,
+                )
+            )
+
+            receipt, created = await get_or_create_receipt(
+                async_session_maker,
+                user_id=user_id,
+                topic_id=topic_id,
+                dialogue_id=dialogue_id,
+                issuance_key=issuance_key,
+                legacy_issuance_key=legacy_key,
+                chat_id=user_id,
+                deferred_data_json=serialized_deferred,
+                issued_snapshot_json=serialized_snapshot,
                 source_event_ids=source_event_ids,
                 source_db_message_id=source_db_message_id,
             )
-        )
 
-        receipt, _ = await get_or_create_receipt(
-            async_session_maker,
-            user_id=user_id,
-            topic_id=topic_id,
-            dialogue_id=dialogue_id,
-            issuance_key=issuance_key,
-            legacy_issuance_key=legacy_key,
-            chat_id=user_id,
-            deferred_data_json=serialized_deferred,
-            issued_snapshot_json=serialized_snapshot,
-        )
+            same_event = (not created) and is_same_source_event(
+                receipt.issued_snapshot_json,
+                event_ids=source_event_ids,
+                db_message_id=source_db_message_id,
+            )
+            dup_fields = tuple(ordered_snapshot_fields(rendered.values, rendered.field_labels))
 
-        same_event = is_same_source_event(
-            receipt.issued_snapshot_json,
-            event_ids=source_event_ids,
-            db_message_id=source_db_message_id,
-        )
-        dup_fields = tuple(ordered_snapshot_fields(rendered.values, rendered.field_labels))
+        dup_template_name = rendered.file_name if rendered is not None else None
 
         if receipt.status == STATUS_COMPLETED:
             log.info("Template document already delivered and completed for user %s, key %s", user_id, issuance_key)
@@ -2383,13 +2409,13 @@ async def _deliver_media_template(
                 user_history_persisted=same_event,
                 assistant_history_persisted=True,
                 duplicate_reply_kind=reply_kind,
-                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_template_name=dup_template_name if reply_kind else None,
                 duplicate_fields=dup_fields if reply_kind else (),
             )
 
         if receipt.status == STATUS_CERT_SENT:
             log.info("Template document already delivered (cert_sent) for user %s, receipt=%s", user_id, receipt.id)
-            scope_ok = True
+            scope_ok = receipt.topic_id == scope_topic_id(topic_id) and receipt.dialogue_id == dialogue_id
             event_record_failed = False
             if receipt.event_status != EVENT_RECORDED:
                 try:
@@ -2428,7 +2454,7 @@ async def _deliver_media_template(
                 assistant_history_persisted=True,
                 continuation_receipt_id=cont_id,
                 duplicate_reply_kind=reply_kind,
-                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_template_name=dup_template_name if reply_kind else None,
                 duplicate_fields=dup_fields if reply_kind else (),
             )
 
@@ -2449,7 +2475,7 @@ async def _deliver_media_template(
                 user_history_persisted=same_event,
                 assistant_history_persisted=True,
                 duplicate_reply_kind=reply_kind,
-                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_template_name=dup_template_name if reply_kind else None,
                 duplicate_fields=dup_fields if reply_kind else (),
             )
 
@@ -2460,6 +2486,10 @@ async def _deliver_media_template(
             chat_id=user_id,
             deferred_data_json=serialized_deferred,
             issued_snapshot_json=serialized_snapshot,
+            issuance_key=issuance_key,
+            legacy_issuance_key=legacy_key,
+            topic_id=topic_id,
+            dialogue_id=dialogue_id,
         )
         if not claim_token:
             log.info("Template sending already claimed concurrently for receipt %s", receipt.id)

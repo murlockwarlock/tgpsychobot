@@ -877,3 +877,145 @@ async def test_max_general_dialogue_entry_points_continuation_shapes_and_fallbac
         "message": {"sender": {"user_id": 1, "name": "Bot"}, "recipient": {"chat_id": 100}, "body": {"mid": "m-t9", "text": "old"}},
     })
     client.answer_callback.assert_awaited_once_with("cb-t9", notification=LEGACY_CERT_TEST_BUTTON_MESSAGE)
+
+
+@pytest.mark.asyncio
+async def test_max_restart_same_event_replay_across_date_and_params_vs_new_message(session_factory, media_setup, monkeypatch):
+    """MAX: after restart, replaying the same source event (mid or retry original_message_id) never re-issues on date rollover or altered AI params."""
+    from ai_request_singleflight import single_flight
+    from ai_retry_policy import clear_retry_claims
+    from event_service import _user_tx_locks
+
+    source, _ = await _seed_max_template(session_factory)
+    clock = {"now": datetime(2026, 11, 7, 10, 0, 0, tzinfo=timezone.utc)}  # 07.11.2026 MSK
+    monkeypatch.setattr(media_templates, "_TEST_CLOCK", lambda: clock["now"])
+
+    dl_mock = AsyncMock(return_value=source)
+    client = MaxTransport()
+    monkeypatch.setattr(client, "download_attachment_url", dl_mock)
+
+    def _restart_app():
+        clear_retry_claims()
+        single_flight._active_leases.clear()
+        _user_tx_locks.clear()
+        return max_app.MaxBotApplication(client)
+
+    def _non_thinking_texts(start_idx: int) -> list[str]:
+        return [
+            t
+            for m, p, kw in client.wire[start_idx:]
+            if m == "POST" and p == "/messages"
+            for t in [(kw.get("json_data") or {}).get("text", "")]
+            if "Думаю" not in t
+        ]
+
+    # 1. Initial successful issuance on 07.11.2026 MSK (body.mid = 'mid-6001')
+    model = AsyncMock(side_effect=[
+        f'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]',
+        "Первое MAX продолжение!",
+    ])
+    monkeypatch.setattr(max_ai, "_dispatch_provider", model)
+    app = max_app.MaxBotApplication(client)
+    await app.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-r-1",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-6001", "text": "Иван Солдатов"}},
+    })
+    await _wait_tasks(app)
+    assert len(client.uploads) == 1
+    assert dl_mock.await_count == 1
+    async with session_factory() as session:
+        orig_msg = await session.scalar(select(DBMessage).where(DBMessage.user_id == MAX_UID, DBMessage.role == "user").order_by(DBMessage.id.asc()))
+        orig_msg_id = orig_msg.id
+        assert len((await session.scalars(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.user_id == MAX_UID))).all()) == 1
+
+    # 2. Restart + replay of mid-6001 AFTER server MSK date rollover (08.11.2026)
+    app = _restart_app()
+    clock["now"] = datetime(2026, 11, 7, 21, 5, 0, tzinfo=timezone.utc)  # 08.11.2026 MSK
+    model.reset_mock(side_effect=True)
+    model.side_effect = [f'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]']
+    w2 = len(client.wire)
+    await app.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-r-2",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-6001", "text": "Иван Солдатов"}},
+    })
+    await _wait_tasks(app)
+    assert len(client.uploads) == 1, "MAX date-rollover replay must not re-issue"
+    assert _non_thinking_texts(w2) == []
+    assert dl_mock.await_count == 1
+
+    # 3. Restart + replay of mid-6001 when AI returns altered params + DATA
+    app = _restart_app()
+    model.reset_mock(side_effect=True)
+    model.side_effect = [
+        'Готово!\n[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Иван И. Солдатов"}]\n<DATA>{"current_state": {"mx_replay_leak": true}}</DATA>',
+    ]
+    w3 = len(client.wire)
+    await app.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-r-3",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-6001", "text": "Иван Солдатов"}},
+    })
+    await _wait_tasks(app)
+    assert len(client.uploads) == 1, "MAX altered-params replay must not re-issue"
+    assert _non_thinking_texts(w3) == []
+    assert dl_mock.await_count == 1
+
+    # 3b. Restart + replay with invalid directive -> silent, no render error
+    app = _restart_app()
+    model.reset_mock(side_effect=True)
+    model.side_effect = ["[RENDER_IMG_MEDIA: panda_certificate | {}]"]
+    w3b = len(client.wire)
+    await app.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-r-3b",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-6001", "text": "Иван Солдатов"}},
+    })
+    await _wait_tasks(app)
+    assert len(client.uploads) == 1
+    assert _non_thinking_texts(w3b) == []
+
+    # 3c. retry_ai_dialogue on original DB message_id after date rollover & altered params -> suppressed
+    model.reset_mock(side_effect=True)
+    model.side_effect = ['[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Иван Ретрай"}]']
+    w3c = len(client.wire)
+    await common.retry_ai_dialogue(client, 100, MAX_UID, orig_msg_id)
+    assert len(client.uploads) == 1
+    assert _non_thinking_texts(w3c) == []
+
+    async with session_factory() as session:
+        assert len((await session.scalars(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.user_id == MAX_UID))).all()) == 1
+        assert await session.scalar(select(AutomationConversationState)) is None
+
+    # 4. New real user messages with altered params and with new date -> legitimate new issuances
+    app = _restart_app()
+    model.reset_mock(side_effect=True)
+    model.side_effect = [
+        '[RENDER_IMG_MEDIA: panda_certificate | {"recipient": "Мария Смирнова"}]',
+        "MAX для Марии готово!",
+    ]
+    w4a = len(client.wire)
+    await app.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-r-4a",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-6002", "text": "Мария Смирнова"}},
+    })
+    await _wait_tasks(app)
+    assert len(client.uploads) == 2
+    assert any("MAX для Марии готово!" in t for t in _non_thinking_texts(w4a))
+
+    model.reset_mock(side_effect=True)
+    model.side_effect = [
+        f'[RENDER_IMG_MEDIA: panda_certificate | {json.dumps(VALUES, ensure_ascii=False)}]',
+        "MAX новый за 08.11.2026!",
+    ]
+    w4b = len(client.wire)
+    await app.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-r-4b",
+        "message": {"sender": {"user_id": MAX_RAW_UID, "name": "U"}, "recipient": {"chat_id": 100}, "body": {"mid": "mid-6003", "text": "Новый на сегодня"}},
+    })
+    await _wait_tasks(app)
+    assert len(client.uploads) == 3
+    assert any("MAX новый за 08.11.2026!" in t for t in _non_thinking_texts(w4b))

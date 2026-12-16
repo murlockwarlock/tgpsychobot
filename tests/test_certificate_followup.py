@@ -768,17 +768,79 @@ async def test_source_event_dedup_classify_reply_and_scoped_data_commit(session_
     assert "сертификат" not in DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE.lower()
     assert "сертификат" not in DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE.lower()
 
-    # commit_scoped_service_data_blocks + topic_id=None CAS separation
+    # commit_scoped_service_data_blocks + topic_id=None CAS separation (distinct source events)
+    from certificate_followup_service import find_non_claimable_receipt_by_source_event
+
     uid = 5011
     await _ensure_user(session_factory, uid, dialogue_id=1, topic_id=None)
+    snap_main = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=3, template_name="tpl", config_identity="c1", source_sha256=None,
+            user_id=uid, platform="telegram", chat_id=uid, dialogue_id=1, topic_id=None,
+            issue_date="07.11.2026", values={"guest": "Анна"}, source_event_ids=["tg:100"], source_db_message_id=100,
+        )
+    )
+    snap_t1 = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=3, template_name="tpl", config_identity="c1", source_sha256=None,
+            user_id=uid, platform="telegram", chat_id=uid, dialogue_id=1, topic_id=1,
+            issue_date="07.11.2026", values={"guest": "Анна"}, source_event_ids=["tg:101"], source_db_message_id=101,
+        )
+    )
     rec_main, created = await get_or_create_receipt(
-        session_factory, user_id=uid, topic_id=None, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap,
+        session_factory, user_id=uid, topic_id=None, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap_main,
     )
     assert created is True and rec_main.topic_id == 0
     rec_t1, created_t1 = await get_or_create_receipt(
-        session_factory, user_id=uid, topic_id=1, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap,
+        session_factory, user_id=uid, topic_id=1, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap_t1,
     )
     assert created_t1 is True and rec_t1.id != rec_main.id
+
+    # While claimable (started), find_non_claimable_receipt_by_source_event returns None,
+    # and get_or_create_receipt with the same source event & different key/topic reuses rec_main without mutating its key.
+    assert await find_non_claimable_receipt_by_source_event(session_factory, user_id=uid, source_event_ids=["tg:100"]) is None
+    snap_main_alt = serialize_issued_snapshot(
+        build_issued_snapshot(
+            media_id=3, template_name="tpl", config_identity="c1", source_sha256=None,
+            user_id=uid, platform="telegram", chat_id=uid, dialogue_id=1, topic_id=None,
+            issue_date="08.11.2026", values={"guest": "Анна Новая"}, source_event_ids=["tg:100"],
+        )
+    )
+    reused, reused_created = await get_or_create_receipt(
+        session_factory, user_id=uid, topic_id=2, dialogue_id=1, issuance_key="v2:alt-key", issued_snapshot_json=snap_main_alt,
+    )
+    assert reused_created is False and reused.id == rec_main.id and reused.issuance_key == "v2:main-scope"
+
+    # Priority: while rec_main (tg:100) is still claimable, a conflicting issuance_key already owned by rec_t1 wins over claimable source_event.
+    conflict_rec, conflict_created = await get_or_create_receipt(
+        session_factory, user_id=uid, topic_id=1, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap_main_alt,
+    )
+    assert conflict_created is False and conflict_rec.id == rec_t1.id
+
+    # claim_receipt_for_sending refuses to update rec_main into a conflicting (topic, dialogue, issuance_key), returning None without IntegrityError.
+    assert await claim_receipt_for_sending(
+        session_factory, rec_main.id, user_id=uid, issuance_key="v2:main-scope", topic_id=1, dialogue_id=1,
+    ) is None
+
+    # Once rec_main transitions to failed_before_send, claiming with a new non-conflicting key updates it atomically.
+    assert await mark_receipt_failed_before_send(session_factory, rec_main.id, user_id=uid, claim_token=None, error="pre") is True
+    tok = await claim_receipt_for_sending(
+        session_factory, rec_main.id, user_id=uid, issuance_key="v2:alt-key", topic_id=2, dialogue_id=1, issued_snapshot_json=snap_main_alt,
+    )
+    assert tok is not None
+    found_nc = await find_non_claimable_receipt_by_source_event(session_factory, user_id=uid, source_event_ids=["tg:100"])
+    assert found_nc is not None and found_nc.id == rec_main.id and found_nc.issuance_key == "v2:alt-key" and found_nc.topic_id == 2
+
+    # Priority: once rec_main (tg:100) is non-claimable, it beats another receipt's issuance_key (rec_t1).
+    beat_rec, beat_created = await get_or_create_receipt(
+        session_factory, user_id=uid, topic_id=1, dialogue_id=1, issuance_key="v2:main-scope", issued_snapshot_json=snap_main_alt,
+    )
+    assert beat_created is False and beat_rec.id == rec_main.id
+
+    # Guard against 3-way race: claiming rec_t1 (still started) with a snapshot carrying tg:100 (already non-claimable on rec_main) returns None.
+    assert await claim_receipt_for_sending(
+        session_factory, rec_t1.id, user_id=uid, issued_snapshot_json=snap_main_alt,
+    ) is None
 
     reasons: list[str] = []
     ev_out: list[str] = []

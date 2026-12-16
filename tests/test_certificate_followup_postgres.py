@@ -682,3 +682,104 @@ async def test_pg_two_isolated_instances_concurrent_issuance_and_continuation(mo
     finally:
         await pg_engine_b.dispose()
         await pg_engine_a.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres_integration
+async def test_pg_concurrent_same_source_event_different_keys_single_receipt_and_claim():
+    """Two isolated PG pools racing on the same source event with different issuance_keys must share one receipt and allow only one claim."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker as _asm, create_async_engine as _cae
+    from event_service import _user_tx_locks
+    from ai_request_singleflight import single_flight
+
+    pg_engine_a, skip_reason = await _get_safe_postgres_engine()
+    if pg_engine_a is None:
+        pytest.skip(skip_reason)
+    pg_engine_b = _cae(pg_engine_a.url, future=True)
+    sessions_a = _asm(pg_engine_a, expire_on_commit=False)
+    sessions_b = _asm(pg_engine_b, expire_on_commit=False)
+    try:
+        await _clean_pg_schema(pg_engine_a)
+        await _seed_pg_user_and_template(sessions_a, user_id=7801)
+
+        snap_a = serialize_issued_snapshot(
+            build_issued_snapshot(
+                media_id=10, template_name="panda_certificate", config_identity="c1", source_sha256=None,
+                user_id=7801, platform="telegram", chat_id=7801, dialogue_id=1, topic_id=1,
+                issue_date="07.11.2026", values={"recipient": "Иван А", "issue_date": "07.11.2026"},
+                source_event_ids=["tg:pg-race-1"],
+            )
+        )
+        snap_b = serialize_issued_snapshot(
+            build_issued_snapshot(
+                media_id=10, template_name="panda_certificate", config_identity="c1", source_sha256=None,
+                user_id=7801, platform="telegram", chat_id=7801, dialogue_id=1, topic_id=1,
+                issue_date="08.11.2026", values={"recipient": "Иван Б", "issue_date": "08.11.2026"},
+                source_event_ids=["tg:pg-race-1"],
+            )
+        )
+        key_a = make_issuance_key(10, 7801, {"recipient": "Иван А", "issue_date": "07.11.2026"}, date="07.11.2026")
+        key_b = make_issuance_key(10, 7801, {"recipient": "Иван Б", "issue_date": "08.11.2026"}, date="08.11.2026")
+
+        async def worker(sf, key, snap, label):
+            _user_tx_locks.clear()
+            single_flight._active_leases.clear()
+            rec, created = await get_or_create_receipt(
+                sf, user_id=7801, topic_id=1, dialogue_id=1, issuance_key=key, issued_snapshot_json=snap,
+            )
+            _user_tx_locks.clear()
+            tok = await claim_receipt_for_sending(
+                sf, rec.id, user_id=7801, issuance_key=key, topic_id=1, dialogue_id=1, issued_snapshot_json=snap,
+            )
+            return rec.id, created, tok, label, key
+
+        ra, rb = await asyncio.gather(
+            worker(sessions_a, key_a, snap_a, "a"),
+            worker(sessions_b, key_b, snap_b, "b"),
+        )
+        assert ra[0] == rb[0], (ra, rb)
+        assert sorted([ra[1], rb[1]]) == [False, True]
+        winners = [r for r in (ra, rb) if r[2] is not None]
+        assert len(winners) == 1
+        winner = winners[0]
+        async with sessions_a() as session:
+            all_rows = (await session.scalars(select(CertificateIssuanceReceipt).where(CertificateIssuanceReceipt.user_id == 7801))).all()
+            assert len(all_rows) == 1
+            assert all_rows[0].issuance_key == winner[4]
+            assert ("Иван А" if winner[3] == "a" else "Иван Б") in (all_rows[0].issued_snapshot_json or "")
+
+        # After completion, same source event with a 3rd key still resolves to the same row; new source event creates row #2.
+        assert await mark_receipt_cert_sent(sessions_a, winner[0], user_id=7801, claim_token=winner[2], message_id="991") is True
+        await record_issuance_event_and_data(sessions_a, winner[0], user_id=7801)
+        async with sessions_a() as session:
+            (await session.get(CertificateIssuanceReceipt, winner[0])).status = "completed"
+            await session.commit()
+
+        snap_c_replay = serialize_issued_snapshot(
+            build_issued_snapshot(
+                media_id=10, template_name="panda_certificate", config_identity="c1", source_sha256=None,
+                user_id=7801, platform="telegram", chat_id=7801, dialogue_id=1, topic_id=1,
+                issue_date="09.11.2026", values={"recipient": "Иван В", "issue_date": "09.11.2026"},
+                source_event_ids=["tg:pg-race-1"],
+            )
+        )
+        snap_c_new = serialize_issued_snapshot(
+            build_issued_snapshot(
+                media_id=10, template_name="panda_certificate", config_identity="c1", source_sha256=None,
+                user_id=7801, platform="telegram", chat_id=7801, dialogue_id=1, topic_id=1,
+                issue_date="09.11.2026", values={"recipient": "Иван В", "issue_date": "09.11.2026"},
+                source_event_ids=["tg:pg-race-2"],
+            )
+        )
+        key_c = make_issuance_key(10, 7801, {"recipient": "Иван В", "issue_date": "09.11.2026"}, date="09.11.2026")
+        rep_rec, rep_created = await get_or_create_receipt(
+            sessions_b, user_id=7801, topic_id=1, dialogue_id=1, issuance_key=key_c, issued_snapshot_json=snap_c_replay,
+        )
+        assert rep_created is False and rep_rec.id == winner[0] and rep_rec.status == "completed"
+        new_rec, new_created = await get_or_create_receipt(
+            sessions_b, user_id=7801, topic_id=1, dialogue_id=1, issuance_key=key_c, issued_snapshot_json=snap_c_new,
+        )
+        assert new_created is True and new_rec.id != winner[0]
+    finally:
+        await pg_engine_b.dispose()
+        await pg_engine_a.dispose()

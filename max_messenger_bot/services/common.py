@@ -55,6 +55,7 @@ from certificate_followup_service import (
     classify_existing_receipt_reply,
     commit_scoped_service_data_blocks,
     finalize_receipt_continuation,
+    find_non_claimable_receipt_by_source_event,
     flush_legacy_deferred_data_if_any,
     get_or_create_receipt,
     is_post_issuance_continuation_enabled,
@@ -68,6 +69,7 @@ from certificate_followup_service import (
     ordered_snapshot_fields,
     receipt_lease_heartbeat,
     record_issuance_event_and_data,
+    scope_topic_id,
     serialize_issued_snapshot,
     serialize_service_blocks,
     settle_pending_receipts_on_user_message,
@@ -1361,68 +1363,90 @@ async def _deliver_media_template(
         return MaxMediaDelivery()
     directive, clean = extract_template_directive(response)
     try:
-        if directive is None:
-            raise TemplateRenderError('Не удалось распознать запрос на заполнение шаблона.')
-        rendered = await render_media_template(
-            directive,
-            session_factory=async_session_maker,
+        rendered = None
+        max_caption = ""
+        legacy_key = None
+        serialized_deferred = None
+        serialized_snapshot = None
+        dup_fields: tuple = ()
+
+        existing_by_event = await find_non_claimable_receipt_by_source_event(
+            async_session_maker,
             user_id=user_id,
-            dialogue_id=dialogue_id,
-            topic_id=topic_id,
-            max_client=client,
+            source_event_ids=source_event_ids,
+            source_db_message_id=source_db_message_id,
         )
-        if not rendered or not await current():
-            return MaxMediaDelivery()
-        await validate_rendered_template(async_session_maker, rendered, topic_id)
-
-        clean, _buttons = extract_response_buttons(clean)
-        clean = synchronize_template_caption(clean, rendered.actual_issue_date)
-        max_caption = markdown_to_html(clean) if clean else ""
-        if max_caption:
-            max_caption = split_text(max_caption, 1024)[0]
-        assistant_history_text = clean or '[Шаблон изображения]'
-
-        issuance_key = make_issuance_key(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
-        legacy_key = legacy_lookup_key_if_applicable(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
-        serialized_deferred = serialize_service_blocks(deferred_service_blocks)
-        serialized_snapshot = serialize_issued_snapshot(
-            build_issued_snapshot(
-                media_id=rendered.media_id,
-                template_name=rendered.file_name,
-                config_identity=rendered.config_identity,
-                source_sha256=rendered.source_sha256,
+        if existing_by_event is not None:
+            receipt = existing_by_event
+            issuance_key = receipt.issuance_key
+            same_event = True
+        else:
+            if directive is None:
+                raise TemplateRenderError('Не удалось распознать запрос на заполнение шаблона.')
+            rendered = await render_media_template(
+                directive,
+                session_factory=async_session_maker,
                 user_id=user_id,
-                platform="max",
-                chat_id=chat_id,
                 dialogue_id=dialogue_id,
                 topic_id=topic_id,
-                issue_date=rendered.actual_issue_date,
-                values=rendered.values,
-                field_labels=rendered.field_labels,
-                assistant_history_text=assistant_history_text,
+                max_client=client,
+            )
+            if not rendered or not await current():
+                return MaxMediaDelivery()
+            await validate_rendered_template(async_session_maker, rendered, topic_id)
+
+            clean, _buttons = extract_response_buttons(clean)
+            clean = synchronize_template_caption(clean, rendered.actual_issue_date)
+            max_caption = markdown_to_html(clean) if clean else ""
+            if max_caption:
+                max_caption = split_text(max_caption, 1024)[0]
+            assistant_history_text = clean or '[Шаблон изображения]'
+
+            issuance_key = make_issuance_key(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+            legacy_key = legacy_lookup_key_if_applicable(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+            serialized_deferred = serialize_service_blocks(deferred_service_blocks)
+            serialized_snapshot = serialize_issued_snapshot(
+                build_issued_snapshot(
+                    media_id=rendered.media_id,
+                    template_name=rendered.file_name,
+                    config_identity=rendered.config_identity,
+                    source_sha256=rendered.source_sha256,
+                    user_id=user_id,
+                    platform="max",
+                    chat_id=chat_id,
+                    dialogue_id=dialogue_id,
+                    topic_id=topic_id,
+                    issue_date=rendered.actual_issue_date,
+                    values=rendered.values,
+                    field_labels=rendered.field_labels,
+                    assistant_history_text=assistant_history_text,
+                    source_event_ids=source_event_ids,
+                    source_db_message_id=source_db_message_id,
+                )
+            )
+
+            receipt, created = await get_or_create_receipt(
+                async_session_maker,
+                user_id=user_id,
+                topic_id=topic_id,
+                dialogue_id=dialogue_id,
+                issuance_key=issuance_key,
+                legacy_issuance_key=legacy_key,
+                chat_id=chat_id,
+                deferred_data_json=serialized_deferred,
+                issued_snapshot_json=serialized_snapshot,
                 source_event_ids=source_event_ids,
                 source_db_message_id=source_db_message_id,
             )
-        )
 
-        receipt, _ = await get_or_create_receipt(
-            async_session_maker,
-            user_id=user_id,
-            topic_id=topic_id,
-            dialogue_id=dialogue_id,
-            issuance_key=issuance_key,
-            legacy_issuance_key=legacy_key,
-            chat_id=chat_id,
-            deferred_data_json=serialized_deferred,
-            issued_snapshot_json=serialized_snapshot,
-        )
+            same_event = (not created) and is_same_source_event(
+                receipt.issued_snapshot_json,
+                event_ids=source_event_ids,
+                db_message_id=source_db_message_id,
+            )
+            dup_fields = tuple(ordered_snapshot_fields(rendered.values, rendered.field_labels))
 
-        same_event = is_same_source_event(
-            receipt.issued_snapshot_json,
-            event_ids=source_event_ids,
-            db_message_id=source_db_message_id,
-        )
-        dup_fields = tuple(ordered_snapshot_fields(rendered.values, rendered.field_labels))
+        dup_template_name = rendered.file_name if rendered is not None else None
 
         if receipt.status == STATUS_COMPLETED:
             log.info("MAX template document already delivered and completed for user %s, key %s", user_id, issuance_key)
@@ -1434,13 +1458,13 @@ async def _deliver_media_template(
             )
             return MaxMediaDelivery(
                 duplicate_reply_kind=reply_kind,
-                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_template_name=dup_template_name if reply_kind else None,
                 duplicate_fields=dup_fields if reply_kind else (),
             )
 
         if receipt.status == STATUS_CERT_SENT:
             log.info("MAX template document already delivered (cert_sent) for user %s, receipt=%s", user_id, receipt.id)
-            scope_ok = True
+            scope_ok = receipt.topic_id == scope_topic_id(topic_id) and receipt.dialogue_id == dialogue_id
             event_record_failed = False
             if receipt.event_status != EVENT_RECORDED:
                 try:
@@ -1474,7 +1498,7 @@ async def _deliver_media_template(
             return MaxMediaDelivery(
                 continuation_receipt_id=cont_id,
                 duplicate_reply_kind=reply_kind,
-                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_template_name=dup_template_name if reply_kind else None,
                 duplicate_fields=dup_fields if reply_kind else (),
             )
 
@@ -1492,7 +1516,7 @@ async def _deliver_media_template(
             )
             return MaxMediaDelivery(
                 duplicate_reply_kind=reply_kind,
-                duplicate_template_name=rendered.file_name if reply_kind else None,
+                duplicate_template_name=dup_template_name if reply_kind else None,
                 duplicate_fields=dup_fields if reply_kind else (),
             )
 
@@ -1541,6 +1565,10 @@ async def _deliver_media_template(
             chat_id=chat_id,
             deferred_data_json=serialized_deferred,
             issued_snapshot_json=serialized_snapshot,
+            issuance_key=issuance_key,
+            legacy_issuance_key=legacy_key,
+            topic_id=topic_id,
+            dialogue_id=dialogue_id,
         )
         if not claim_token:
             log.info("MAX template sending already claimed concurrently for receipt %s", receipt.id)
