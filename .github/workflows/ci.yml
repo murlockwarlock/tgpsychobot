@@ -48,6 +48,11 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-ci.txt
+      - name: Install system media tools (ffmpeg/ffprobe)
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Install test dependencies
         run: python -m pip install -r requirements-ci.txt
       - name: Run Fast CI Suite
@@ -98,6 +103,11 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-ci.txt
+      - name: Install system media tools (ffmpeg/ffprobe)
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Install test dependencies
         run: python -m pip install -r requirements-ci.txt
       - name: Run test shard (SQLite only)
