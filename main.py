@@ -11,6 +11,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from aiogram.client.default import DefaultBotProperties
 
 from config import BOT_TOKEN, OWNER_IDS
+import handlers
 from handlers import router
 from automation_admin import router as automation_admin_router
 from admin_content_authoring import router as content_authoring_router
@@ -406,6 +407,7 @@ async def on_shutdown(bot: Bot, dispatcher: Dispatcher):
         with suppress(Exception):
             await max_followup_client.__aexit__(None, None, None)
 
+    await handlers.cancel_pending_message_cleanups()
     await bot.session.close()
     logging.info("Shutdown complete.")
 

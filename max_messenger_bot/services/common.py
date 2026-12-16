@@ -90,10 +90,63 @@ from media_templates import extract_template_directive, render_media_template, v
 from media_template_renderer import TemplateRenderError
 from media_image_edit import extract_media_edit_directive, edit_media_image, media_edit_context_is_current, validate_edited_media_source, MediaSourceError
 from system_messages import limit_callback_answer, resolve_system_text
+from message_cleanup import BackgroundCleanupTracker, DEFAULT_MESSAGE_CLEANUP_TIMEOUT_SEC
 
 
 log = get_bot_logger("common")
 current_source_message_id: ContextVar[str | None] = ContextVar("max_current_source_message_id", default=None)
+
+MAX_MESSAGE_CLEANUP_TIMEOUT_SEC = DEFAULT_MESSAGE_CLEANUP_TIMEOUT_SEC
+_message_cleanup_tracker = BackgroundCleanupTracker("max", logger=log)
+
+
+def schedule_max_message_cleanup(
+    client: MaxApiClient | None,
+    message_id: str | None,
+    *,
+    user_id: int | None = None,
+    chat_id: int | None = None,
+    context: str = "",
+    timeout: float | None = None,
+):
+    if client is None or not message_id:
+        return None
+    target_client = client
+    target_message_id = message_id
+
+    async def _op() -> None:
+        await target_client.delete_message(target_message_id)
+
+    dedup_key = (id(target_client), target_message_id) if isinstance(target_message_id, str) else None
+    label_parts = [
+        part
+        for part in (
+            context or None,
+            f"user_id={user_id}" if user_id is not None else None,
+            f"chat_id={chat_id}" if chat_id is not None else None,
+            f"message_id={target_message_id}",
+        )
+        if part
+    ]
+    effective_timeout = MAX_MESSAGE_CLEANUP_TIMEOUT_SEC if timeout is None else timeout
+    return _message_cleanup_tracker.schedule(
+        _op,
+        label=" ".join(label_parts),
+        timeout=effective_timeout,
+        dedup_key=dedup_key,
+    )
+
+
+def pending_message_cleanup_count() -> int:
+    return _message_cleanup_tracker.pending_count()
+
+
+async def wait_pending_message_cleanups(timeout: float = 5.0) -> None:
+    await _message_cleanup_tracker.wait_all(timeout=timeout)
+
+
+async def cancel_pending_message_cleanups(timeout: float = 5.0) -> int:
+    return await _message_cleanup_tracker.cancel_pending(timeout=timeout)
 
 
 MSK = timezone(timedelta(hours=3))
@@ -175,10 +228,13 @@ async def _send_ai_text(
     chunks = [c for c in chunks if c.strip()]
     if not chunks:
         if thinking_message_id:
-            try:
-                await client.delete_message(thinking_message_id)
-            except Exception:
-                pass
+            schedule_max_message_cleanup(
+                client,
+                thinking_message_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                context="_send_ai_text.empty_chunks",
+            )
         return None, False
 
     send_target: dict = {"chat_id": chat_id} if chat_id is not None else {"user_id": raw_max_user_id(user_id)} if user_id is not None else {"chat_id": chat_id}
@@ -1743,20 +1799,20 @@ async def _execute_ai_dialogue_turn(
     )
     thinking_message_id = extract_sent_message_id(thinking)
 
-    topic_phrase = None
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        request_dialogue_id = user.current_dialogue_id if user else None
-        request_topic_id = user.current_topic_id if user else None
-        if user and user.current_topic_id:
-            topic_phrase = await get_random_message_by_topic(user.current_topic_id)
-    final_prompt = prompt_text
-    if topic_phrase:
-        final_prompt = f"{prompt_text}\n\nКонтекст для ответа: {topic_phrase}"
-
-    await _settle_max_pending_receipts(user_id, request_dialogue_id, request_topic_id)
-
     try:
+        topic_phrase = None
+        async with async_session_maker() as session:
+            user = await session.get(User, user_id)
+            request_dialogue_id = user.current_dialogue_id if user else None
+            request_topic_id = user.current_topic_id if user else None
+            if user and user.current_topic_id:
+                topic_phrase = await get_random_message_by_topic(user.current_topic_id)
+        final_prompt = prompt_text
+        if topic_phrase:
+            final_prompt = f"{prompt_text}\n\nКонтекст для ответа: {topic_phrase}"
+
+        await _settle_max_pending_receipts(user_id, request_dialogue_id, request_topic_id)
+
         resp_capture = {}
         response_text = await get_ai_response(
             user_id,
@@ -1780,7 +1836,13 @@ async def _execute_ai_dialogue_turn(
         )
         if media_delivery:
             if thinking_message_id:
-                await client.delete_message(thinking_message_id)
+                schedule_max_message_cleanup(
+                    client,
+                    thinking_message_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    context="_execute_ai_dialogue_turn.media_delivery",
+                )
                 thinking_message_id = None
             if isinstance(media_delivery, MaxMediaDelivery) and media_delivery.continuation_receipt_id is not None:
                 await _run_max_certificate_continuation(
@@ -1902,10 +1964,13 @@ async def _execute_ai_dialogue_turn(
                 await client.send_message(chat_id=chat_id, text="⚠️ Не удалось создать изображение. Попробуйте позже.")
             finally:
                 if gen_status_id:
-                    try:
-                        await client.delete_message(gen_status_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        gen_status_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="_execute_ai_dialogue_turn.gen_status",
+                    )
                     gen_status_id = None
 
             if response_buttons and not buttons_sent:
@@ -1923,12 +1988,15 @@ async def _execute_ai_dialogue_turn(
             clean_response_text = await localized_system_text(user_id, "ui.ai.choose_action", "Выберите действие:")
         html_text = markdown_to_html(clean_response_text)
         chunks = split_text(html_text)
-        thinking_message_id, _ = await _send_ai_text(client, chat_id, thinking_message_id, chunks, response_buttons)
+        thinking_message_id, _ = await _send_ai_text(client, chat_id, thinking_message_id, chunks, response_buttons, user_id=user_id)
         if thinking_message_id:
-            try:
-                await client.delete_message(thinking_message_id)
-            except Exception:
-                pass
+            schedule_max_message_cleanup(
+                client,
+                thinking_message_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                context="_execute_ai_dialogue_turn.remaining_thinking",
+            )
             thinking_message_id = None
         log.info("AI dialogue completed user_id=%s chat_id=%s chunks=%s", user_id, chat_id, len(chunks))
     except AIServiceError as exc:
@@ -1969,6 +2037,16 @@ async def _execute_ai_dialogue_turn(
             thinking_message_id = None
         else:
             await client.send_message(chat_id=chat_id, text=error_text)
+    finally:
+        if thinking_message_id:
+            schedule_max_message_cleanup(
+                client,
+                thinking_message_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                context="_execute_ai_dialogue_turn.finally",
+            )
+            thinking_message_id = None
 
 
 async def run_ai_dialogue(
@@ -2102,14 +2180,14 @@ async def run_hidden_ai_kickoff(
         )
         thinking_message_id = extract_sent_message_id(thinking)
 
-    topic_phrase = None
-    if expected_topic_id:
-        topic_phrase = await get_random_message_by_topic(expected_topic_id)
-    final_prompt = synthetic_prompt
-    if topic_phrase:
-        final_prompt = f"{synthetic_prompt}\n\nКонтекст для ответа: {topic_phrase}"
-
     try:
+        topic_phrase = None
+        if expected_topic_id:
+            topic_phrase = await get_random_message_by_topic(expected_topic_id)
+        final_prompt = synthetic_prompt
+        if topic_phrase:
+            final_prompt = f"{synthetic_prompt}\n\nКонтекст для ответа: {topic_phrase}"
+
         resp_capture = {}
         ai_kwargs: dict = {
             "exclude_message_id": exclude_message_id,
@@ -2134,34 +2212,49 @@ async def run_hidden_ai_kickoff(
             if expected_dialogue_id is not None and db_user.current_dialogue_id != expected_dialogue_id:
                 log.info("Post-call drop: dialogue_id mismatch (user=%s, expected=%s)", db_user.current_dialogue_id, expected_dialogue_id)
                 if thinking_message_id:
-                    try:
-                        await client.delete_message(thinking_message_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        thinking_message_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_hidden_ai_kickoff.dialogue_mismatch",
+                    )
+                    thinking_message_id = None
                 return MaxKickoffOutcome("scope_changed")
             if expected_topic_id is not None and db_user.current_topic_id != expected_topic_id:
                 log.info("Post-call drop: topic_id mismatch (user=%s, expected=%s)", db_user.current_topic_id, expected_topic_id)
                 if thinking_message_id:
-                    try:
-                        await client.delete_message(thinking_message_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        thinking_message_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_hidden_ai_kickoff.topic_mismatch",
+                    )
+                    thinking_message_id = None
                 return MaxKickoffOutcome("scope_changed")
             if expected_topic_id is None and db_user.current_topic_id is not None:
                 log.info("Post-call drop: expected main (None) but user.current_topic_id=%s", db_user.current_topic_id)
                 if thinking_message_id:
-                    try:
-                        await client.delete_message(thinking_message_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        thinking_message_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_hidden_ai_kickoff.main_topic_mismatch",
+                    )
+                    thinking_message_id = None
                 return MaxKickoffOutcome("scope_changed")
 
         if is_continuation_turn and re.search(r'\bRENDER_IMG_MEDIA\b', response_text, re.I):
             if thinking_message_id:
-                try:
-                    await client.delete_message(thinking_message_id)
-                except Exception:
-                    pass
+                schedule_max_message_cleanup(
+                    client,
+                    thinking_message_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    context="run_hidden_ai_kickoff.suppressed_template",
+                )
                 thinking_message_id = None
             log.warning(
                 "Suppressed unexpected RENDER_IMG_MEDIA directive during MAX continuation turn "
@@ -2178,10 +2271,14 @@ async def run_hidden_ai_kickoff(
         if is_continuation_turn and re.search(r'\bEDIT_IMG_MEDIA\b', response_text, re.I):
             if chat_id is None or not await _enter_send_gate():
                 if thinking_message_id:
-                    try:
-                        await client.delete_message(thinking_message_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        thinking_message_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_hidden_ai_kickoff.edit_gate_failed",
+                    )
+                    thinking_message_id = None
                 return MaxKickoffOutcome(last_gate_fail_status if chat_id is not None else "failed_before_send", error="MAX chat_id unavailable for EDIT_IMG_MEDIA" if chat_id is None else None)
 
         if chat_id is not None:
@@ -2197,10 +2294,13 @@ async def run_hidden_ai_kickoff(
             )
             if media_delivery:
                 if thinking_message_id:
-                    try:
-                        await client.delete_message(thinking_message_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        thinking_message_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_hidden_ai_kickoff.media_delivery",
+                    )
                     thinking_message_id = None
                 if isinstance(media_delivery, MaxMediaDelivery) and media_delivery.continuation_receipt_id is not None:
                     await _run_max_certificate_continuation(
@@ -2219,10 +2319,14 @@ async def run_hidden_ai_kickoff(
 
         if not await _enter_send_gate():
             if thinking_message_id:
-                try:
-                    await client.delete_message(thinking_message_id)
-                except Exception:
-                    pass
+                schedule_max_message_cleanup(
+                    client,
+                    thinking_message_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    context="run_hidden_ai_kickoff.send_gate_failed",
+                )
+                thinking_message_id = None
             return MaxKickoffOutcome(last_gate_fail_status)
 
         await save_ai_message(user_id, response_without_test_directive, dialogue_id=expected_dialogue_id, topic_id=expected_topic_id)
@@ -2323,10 +2427,13 @@ async def run_hidden_ai_kickoff(
                 await client.send_message(chat_id=chat_id, text="⚠️ Не удалось создать изображение. Попробуйте позже.")
             finally:
                 if gen_status_id:
-                    try:
-                        await client.delete_message(gen_status_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        gen_status_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_hidden_ai_kickoff.gen_status",
+                    )
                     gen_status_id = None
 
             if response_buttons and not buttons_sent:
@@ -2355,10 +2462,13 @@ async def run_hidden_ai_kickoff(
             raise_on_error=is_continuation_turn,
         )
         if thinking_message_id:
-            try:
-                await client.delete_message(thinking_message_id)
-            except Exception:
-                pass
+            schedule_max_message_cleanup(
+                client,
+                thinking_message_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                context="run_hidden_ai_kickoff.remaining_thinking",
+            )
             thinking_message_id = None
         log.info("Hidden AI kickoff completed user_id=%s chat_id=%s chunks=%s", user_id, chat_id, len(chunks))
         return MaxKickoffOutcome("delivered", message_id=used_mid)
@@ -2366,10 +2476,14 @@ async def run_hidden_ai_kickoff(
         log.exception("AIServiceError: %s", exc)
         if suppress_error_message:
             if thinking_message_id:
-                try:
-                    await client.delete_message(thinking_message_id)
-                except Exception:
-                    pass
+                schedule_max_message_cleanup(
+                    client,
+                    thinking_message_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    context="run_hidden_ai_kickoff.ai_service_error",
+                )
+                thinking_message_id = None
             return MaxKickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(exc))
         error_text = await localized_system_text(
             user_id,
@@ -2386,10 +2500,14 @@ async def run_hidden_ai_kickoff(
         log.exception("Unexpected bot dialogue failure user_id=%s chat_id=%s", user_id, chat_id)
         if suppress_error_message:
             if thinking_message_id:
-                try:
-                    await client.delete_message(thinking_message_id)
-                except Exception:
-                    pass
+                schedule_max_message_cleanup(
+                    client,
+                    thinking_message_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    context="run_hidden_ai_kickoff.unexpected_error",
+                )
+                thinking_message_id = None
             return MaxKickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(exc))
         error_text = await localized_system_text(
             user_id,
@@ -2402,6 +2520,16 @@ async def run_hidden_ai_kickoff(
         else:
             await client.send_message(text=error_text, **send_target)
         return MaxKickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(exc))
+    finally:
+        if thinking_message_id:
+            schedule_max_message_cleanup(
+                client,
+                thinking_message_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                context="run_hidden_ai_kickoff.finally",
+            )
+            thinking_message_id = None
 
 
 def _extract_ai_directive_payload(text: str, directive: str) -> tuple[str | None, str]:
@@ -2476,7 +2604,13 @@ async def run_ai_dialogue_with_image(
         )
         if media_delivery:
             if thinking_message_id:
-                await client.delete_message(thinking_message_id)
+                schedule_max_message_cleanup(
+                    client,
+                    thinking_message_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    context="run_ai_dialogue_with_image.media_delivery",
+                )
                 thinking_message_id = None
             if isinstance(media_delivery, MaxMediaDelivery) and media_delivery.continuation_receipt_id is not None:
                 await _run_max_certificate_continuation(
@@ -2540,10 +2674,13 @@ async def run_ai_dialogue_with_image(
                 await client.send_message(chat_id=chat_id, text="⚠️ Не удалось изменить изображение.")
             finally:
                 if edit_status_id:
-                    try:
-                        await client.delete_message(edit_status_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        edit_status_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_ai_dialogue_with_image.edit_status",
+                    )
                     edit_status_id = None
 
         elif gen_prompt:
@@ -2575,17 +2712,23 @@ async def run_ai_dialogue_with_image(
                 await client.send_message(chat_id=chat_id, text="⚠️ Не удалось сгенерировать изображение.")
             finally:
                 if gen_status_id:
-                    try:
-                        await client.delete_message(gen_status_id)
-                    except Exception:
-                        pass
+                    schedule_max_message_cleanup(
+                        client,
+                        gen_status_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_ai_dialogue_with_image.gen_status",
+                    )
                     gen_status_id = None
         else:
             if thinking_message_id:
-                try:
-                    await client.delete_message(thinking_message_id)
-                except Exception:
-                    pass
+                schedule_max_message_cleanup(
+                    client,
+                    thinking_message_id,
+                    user_id=user_id,
+                    chat_id=chat_id,
+                    context="run_ai_dialogue_with_image.remaining_thinking",
+                )
                 thinking_message_id = None
 
     except AIServiceError as exc:
@@ -2602,6 +2745,16 @@ async def run_ai_dialogue_with_image(
             thinking_message_id = None
         else:
             await client.send_message(chat_id=chat_id, text="Произошла ошибка при анализе изображения.")
+    finally:
+        if thinking_message_id:
+            schedule_max_message_cleanup(
+                client,
+                thinking_message_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                context="run_ai_dialogue_with_image.finally",
+            )
+            thinking_message_id = None
 
 
 async def run_ai_dialogue_with_voice(client: MaxApiClient, chat_id: int, user_id: int, audio_bytes: bytes, filename: str = "audio.ogg") -> None:
@@ -2638,6 +2791,16 @@ async def run_ai_dialogue_with_voice(client: MaxApiClient, chat_id: int, user_id
         else:
             await client.send_message(chat_id=chat_id, text=msg)
         return
+    finally:
+        if thinking_message_id:
+            schedule_max_message_cleanup(
+                client,
+                thinking_message_id,
+                user_id=user_id,
+                chat_id=chat_id,
+                context="run_ai_dialogue_with_voice.finally",
+            )
+            thinking_message_id = None
 
     async with async_session_maker() as session:
         user = await session.get(User, user_id, options=[selectinload(User.subscription)])

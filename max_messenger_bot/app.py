@@ -4256,6 +4256,7 @@ async def create_web_app() -> web.Application:
             for bg_task in remaining_tasks:
                 bg_task.cancel()
             await asyncio.gather(*remaining_tasks, return_exceptions=True)
+        await common.cancel_pending_message_cleanups()
         await client.__aexit__(None, None, None)
         max_log.info("MAX application shutdown completed")
 
