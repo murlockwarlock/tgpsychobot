@@ -145,8 +145,16 @@ async def wait_pending_message_cleanups(timeout: float = 5.0) -> None:
     await _message_cleanup_tracker.wait_all(timeout=timeout)
 
 
-async def cancel_pending_message_cleanups(timeout: float = 5.0) -> int:
-    return await _message_cleanup_tracker.cancel_pending(timeout=timeout)
+def begin_message_cleanup_shutdown() -> None:
+    _message_cleanup_tracker.begin_shutdown()
+
+
+def reopen_message_cleanups() -> None:
+    _message_cleanup_tracker.reopen()
+
+
+async def cancel_pending_message_cleanups(timeout: float = 5.0, *, close: bool = False) -> int:
+    return await _message_cleanup_tracker.cancel_pending(timeout=timeout, close=close)
 
 
 MSK = timezone(timedelta(hours=3))

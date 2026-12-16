@@ -15,6 +15,7 @@ import textwrap
 import json
 import zipfile
 import time
+import weakref
 from typing import Any
 from collections import OrderedDict, deque
 import secrets
@@ -1810,6 +1811,10 @@ async def _send_ai_processing_message(
 
 AI_PROCESSING_MESSAGE_CLEANUP_TIMEOUT_SEC = DEFAULT_MESSAGE_CLEANUP_TIMEOUT_SEC
 _message_cleanup_tracker = BackgroundCleanupTracker("telegram", logger=logging.getLogger(__name__))
+_telegram_runtime_closing_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+_active_certificate_recovery_tasks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, set[asyncio.Task[Any]]
+] = weakref.WeakKeyDictionary()
 
 
 async def _delete_ai_processing_message(processing_message) -> None:
@@ -1910,8 +1915,93 @@ async def wait_pending_message_cleanups(timeout: float = 5.0) -> None:
     await _message_cleanup_tracker.wait_all(timeout=timeout)
 
 
-async def cancel_pending_message_cleanups(timeout: float = 5.0) -> int:
-    return await _message_cleanup_tracker.cancel_pending(timeout=timeout)
+async def cancel_pending_message_cleanups(timeout: float = 5.0, *, close: bool = False) -> int:
+    return await _message_cleanup_tracker.cancel_pending(timeout=timeout, close=close)
+
+
+def _telegram_runtime_is_closing() -> bool:
+    try:
+        return asyncio.get_running_loop() in _telegram_runtime_closing_loops
+    except RuntimeError:
+        return False
+
+
+def reset_telegram_ai_runtime_shutdown() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _telegram_runtime_closing_loops.discard(loop)
+    _message_cleanup_tracker.reopen(loop)
+
+
+async def shutdown_telegram_ai_runtime(timeout: float = 5.0) -> None:
+    """Stop new Telegram AI scheduling, drain active user/recovery tasks, then cancel pending cleanups."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _telegram_runtime_closing_loops.add(loop)
+    _message_cleanup_tracker.begin_shutdown(loop)
+
+    total_timeout = max(0.0, float(timeout))
+    deadline = time.monotonic() + total_timeout
+    current_task = asyncio.current_task()
+    for _ in range(5):
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        seen: set[int] = set()
+        recovery_tasks = _active_certificate_recovery_tasks.get(loop)
+        candidates = list(user_processing_tasks.values()) + (list(recovery_tasks) if recovery_tasks else [])
+        for task in candidates:
+            if (
+                task is not None
+                and task is not current_task
+                and id(task) not in seen
+                and task.get_loop() is loop
+                and not task.done()
+            ):
+                seen.add(id(task))
+                tasks_to_cancel.append(task)
+        if not tasks_to_cancel:
+            break
+        for task in tasks_to_cancel:
+            task.cancel()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logging.warning(
+                "Timed out cancelling %s active Telegram AI/recovery task(s) during shutdown",
+                len(tasks_to_cancel),
+            )
+            break
+        done, still_pending = await asyncio.wait(tasks_to_cancel, timeout=remaining)
+        for done_task in done:
+            if not done_task.cancelled():
+                try:
+                    done_task.exception()
+                except BaseException:
+                    pass
+        if still_pending:
+            logging.warning(
+                "Timed out cancelling %s active Telegram AI/recovery task(s) during shutdown",
+                len(still_pending),
+            )
+            break
+
+    for uid in list(user_message_buffer_leases.keys()):
+        lease = user_message_buffer_leases.pop(uid, None)
+        if lease is not None:
+            single_flight.release(lease)
+    for uid in list(user_processing_tasks.keys()):
+        task = user_processing_tasks.get(uid)
+        if task is None or (task.get_loop() is loop and task.done()):
+            user_processing_tasks.pop(uid, None)
+    user_message_buffers.clear()
+    user_message_buffer_event_ids.clear()
+    user_isolated_turn_queues.clear()
+
+    remaining_cleanup = max(0.0, deadline - time.monotonic())
+    cleanup_timeout = max(remaining_cleanup, min(1.0, total_timeout))
+    await cancel_pending_message_cleanups(timeout=cleanup_timeout, close=True)
 
 
 async def _cancel_task(task: asyncio.Task | None) -> None:
@@ -3245,54 +3335,67 @@ async def process_pending_telegram_certificate_continuations(
     limit: int = 20,
 ) -> int:
     """Reconcile expired Telegram receipt leases and recover unstarted post-issuance work."""
-    try:
-        await reconcile_stuck_receipts(async_session_maker, platform="telegram")
-    except Exception:
-        log.exception("Telegram receipt reconciliation failed")
-
-    try:
-        items = await find_due_pending_receipts(
-            async_session_maker,
-            platform="telegram",
-            grace_seconds=grace_seconds,
-            limit=limit,
-        )
-    except Exception:
-        log.exception("Failed to query due Telegram template receipts")
+    if _telegram_runtime_is_closing():
         return 0
-
-    processed = 0
-    for item in items:
-        active_task = user_processing_tasks.get(item.user_id)
-        if active_task is not None and not active_task.done():
-            continue
-        lease = single_flight.try_claim("telegram", item.user_id)
-        if lease is None:
-            continue
+    loop = asyncio.get_running_loop()
+    current_task = asyncio.current_task()
+    recovery_tasks = _active_certificate_recovery_tasks.setdefault(loop, set())
+    if current_task is not None:
+        recovery_tasks.add(current_task)
+    try:
         try:
-            if item.needs_event:
-                ev_res = await record_issuance_event_and_data(
-                    async_session_maker,
-                    item.receipt_id,
-                    user_id=item.user_id,
-                )
-                if ev_res.event_names:
-                    await _process_pending_automation_events_best_effort(bot, item.user_id)
-                if not ev_res.recorded or not ev_res.scope_current:
-                    processed += 1
-                    continue
-            if item.needs_continuation:
-                await _run_telegram_certificate_continuation(bot, item.user_id, item.receipt_id)
-                processed += 1
+            await reconcile_stuck_receipts(async_session_maker, platform="telegram")
         except Exception:
-            log.exception(
-                "Telegram template receipt recovery failed receipt_id=%s user_id=%s",
-                item.receipt_id,
-                item.user_id,
+            log.exception("Telegram receipt reconciliation failed")
+
+        try:
+            items = await find_due_pending_receipts(
+                async_session_maker,
+                platform="telegram",
+                grace_seconds=grace_seconds,
+                limit=limit,
             )
-        finally:
-            single_flight.release(lease)
-    return processed
+        except Exception:
+            log.exception("Failed to query due Telegram template receipts")
+            return 0
+
+        processed = 0
+        for item in items:
+            if _telegram_runtime_is_closing():
+                break
+            active_task = user_processing_tasks.get(item.user_id)
+            if active_task is not None and not active_task.done():
+                continue
+            lease = single_flight.try_claim("telegram", item.user_id)
+            if lease is None:
+                continue
+            try:
+                if item.needs_event:
+                    ev_res = await record_issuance_event_and_data(
+                        async_session_maker,
+                        item.receipt_id,
+                        user_id=item.user_id,
+                    )
+                    if ev_res.event_names:
+                        await _process_pending_automation_events_best_effort(bot, item.user_id)
+                    if not ev_res.recorded or not ev_res.scope_current:
+                        processed += 1
+                        continue
+                if item.needs_continuation:
+                    await _run_telegram_certificate_continuation(bot, item.user_id, item.receipt_id)
+                    processed += 1
+            except Exception:
+                log.exception(
+                    "Telegram template receipt recovery failed receipt_id=%s user_id=%s",
+                    item.receipt_id,
+                    item.user_id,
+                )
+            finally:
+                single_flight.release(lease)
+        return processed
+    finally:
+        if current_task is not None:
+            recovery_tasks.discard(current_task)
 
 
 async def _telegram_scoped_kickoff_is_current(
@@ -4094,6 +4197,14 @@ def _schedule_telegram_drain_runner_locked(
     *,
     initial_delay: float = 0.0,
 ) -> asyncio.Task | None:
+    if _telegram_runtime_is_closing():
+        leftover_lease = user_message_buffer_leases.pop(user_id, None)
+        if leftover_lease is not None:
+            single_flight.release(leftover_lease)
+        user_message_buffers.pop(user_id, None)
+        user_message_buffer_event_ids.pop(user_id, None)
+        user_isolated_turn_queues.pop(user_id, None)
+        return None
     task = user_processing_tasks.get(user_id)
     if task and not task.done():
         return task

@@ -43,6 +43,7 @@ def is_benign_delete_error(exc: BaseException) -> bool:
 class _LoopCleanupState:
     tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     in_flight_keys: dict[Hashable, asyncio.Task[Any]] = field(default_factory=dict)
+    closing: bool = False
 
 
 def _create_eager_task(
@@ -98,6 +99,25 @@ class BackgroundCleanupTracker:
         state = self._states.get(loop)
         return len(state.tasks) if state is not None else 0
 
+    def begin_shutdown(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        if not loop.is_closed():
+            self._get_state(loop).closing = True
+
+    def reopen(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        state = self._states.get(loop)
+        if state is not None:
+            state.closing = False
+
     def schedule(
         self,
         operation_factory: Callable[[], Awaitable[Any]],
@@ -120,6 +140,13 @@ class BackgroundCleanupTracker:
             return None
 
         state = self._get_state(loop)
+        if state.closing:
+            self.logger.debug(
+                "Skipped %s message cleanup (%s): shutdown in progress",
+                self.platform,
+                label,
+            )
+            return None
         if dedup_key is not None:
             existing = state.in_flight_keys.get(dedup_key)
             if existing is not None and not existing.done():
@@ -241,13 +268,17 @@ class BackgroundCleanupTracker:
                     f"Timed out waiting for {len(pending)} {self.platform} message cleanup task(s)"
                 )
 
-    async def cancel_pending(self, *, timeout: float = 5.0) -> int:
+    async def cancel_pending(self, *, timeout: float = 5.0, close: bool = False) -> int:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return 0
-        state = self._states.get(loop)
-        if state is None or not state.tasks:
+        state = self._get_state(loop) if close else self._states.get(loop)
+        if state is None:
+            return 0
+        if close:
+            state.closing = True
+        if not state.tasks:
             return 0
 
         cancelled_tasks: set[asyncio.Task[Any]] = set()

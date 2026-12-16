@@ -193,6 +193,7 @@ def setup_scheduler(
 
 async def on_startup(bot: Bot, dispatcher: Dispatcher):
     logging.info("Configuring startup...")
+    handlers.reset_telegram_ai_runtime_shutdown()
     try:
         from notification_routing import validate_process_notification_configuration_async
         is_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
@@ -401,13 +402,14 @@ async def on_shutdown(bot: Bot, dispatcher: Dispatcher):
     if scheduler is not None and scheduler.running:
         scheduler.shutdown(wait=False)
 
+    await handlers.shutdown_telegram_ai_runtime()
+
     max_followup_client = dispatcher.get("_followup_max_client")
     set_runtime_max_client(None)
     if max_followup_client is not None:
         with suppress(Exception):
             await max_followup_client.__aexit__(None, None, None)
 
-    await handlers.cancel_pending_message_cleanups()
     await bot.session.close()
     logging.info("Shutdown complete.")
 

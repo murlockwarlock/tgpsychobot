@@ -99,6 +99,8 @@ def _reset_runtime_state() -> None:
 @pytest_asyncio.fixture
 async def clean_env(monkeypatch):
     _reset_runtime_state()
+    handlers.reset_telegram_ai_runtime_shutdown()
+    max_common.reopen_message_cleanups()
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -184,6 +186,8 @@ async def clean_env(monkeypatch):
     yield sf
     await handlers.cancel_pending_message_cleanups(timeout=2.0)
     await max_common.cancel_pending_message_cleanups(timeout=2.0)
+    handlers.reset_telegram_ai_runtime_shutdown()
+    max_common.reopen_message_cleanups()
     assert handlers.pending_message_cleanup_count() == 0
     assert max_common.pending_message_cleanup_count() == 0
     _reset_runtime_state()
@@ -1556,3 +1560,116 @@ def test_uvloop_eager_start_and_non_blocking_cleanup():
         assert tracker.pending_count() == 0
 
     uvloop.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_telegram_shutdown_drains_active_ai_and_recovery_tasks_and_blocks_late_cleanups(clean_env, monkeypatch):
+    """Codex P2 regression: on_shutdown stops scheduling, cancels active user_processing_tasks & cert recovery, and blocks late cleanups before closing bot.session."""
+    import main as tg_main
+
+    tg = ControlledTelegramSession()
+    bot, dp = _make_tg_dispatcher(tg)
+    ai_started = asyncio.Event()
+    ai_hang = asyncio.Event()
+    rec_started = asyncio.Event()
+    rec_hang = asyncio.Event()
+    shutdown_started = False
+    deletes_after_shutdown: list[int] = []
+    close_snapshots: list[dict] = []
+
+    orig_make_request = tg.make_request
+
+    async def tracking_make_request(b, method, timeout=None):
+        if shutdown_started and isinstance(method, DeleteMessage):
+            deletes_after_shutdown.append(int(method.message_id))
+        return await orig_make_request(b, method, timeout=timeout)
+
+    monkeypatch.setattr(tg, "make_request", tracking_make_request)
+
+    async def slow_ai(*args, **kwargs):
+        ai_started.set()
+        await ai_hang.wait()
+        return "never"
+
+    async def slow_reconcile(*args, **kwargs):
+        rec_started.set()
+        await rec_hang.wait()
+
+    monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=slow_ai))
+    monkeypatch.setattr(handlers, "reconcile_stuck_receipts", slow_reconcile)
+
+    try:
+        # 1. Start active Telegram AI turn (processing_message 1001 already sent, awaiting AI)
+        await _feed_tg_text(dp, bot, 101, "Долгий запрос", update_id=200)
+        await asyncio.wait_for(ai_started.wait(), timeout=2.0)
+        user_task = handlers.user_processing_tasks.get(101)
+        assert user_task is not None and not user_task.done()
+        assert single_flight.is_busy("telegram", 101)
+
+        # 2. Start active certificate recovery task
+        recovery_task = asyncio.create_task(handlers.process_pending_telegram_certificate_continuations(bot))
+        await asyncio.wait_for(rec_started.wait(), timeout=2.0)
+
+        # 3. Also schedule a previously hung cleanup task
+        tg.delete_release[3002] = asyncio.Event()
+        hung_msg = Message(
+            message_id=3002,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=101, type="private"),
+            from_user=TelegramUser(id=999, is_bot=True, first_name="Bot"),
+            text="tmp",
+        ).as_(bot)
+        hung_cleanup = handlers._schedule_ai_processing_message_cleanup(hung_msg, user_id=101, context="pre_shutdown", timeout=60.0)
+        assert handlers.pending_message_cleanup_count() == 1
+
+        tg.on_close_hook = lambda: close_snapshots.append(
+            {
+                "user_task_done": user_task.done(),
+                "recovery_task_done": recovery_task.done(),
+                "hung_cleanup_cancelled": hung_cleanup.cancelled(),
+                "tracked_user_tasks": len(handlers.user_processing_tasks),
+                "pending_cleanups": handlers.pending_message_cleanup_count(),
+                "is_busy_101": single_flight.is_busy("telegram", 101),
+            }
+        )
+
+        shutdown_started = True
+        await tg_main.on_shutdown(bot, dp)
+
+        assert close_snapshots == [
+            {
+                "user_task_done": True,
+                "recovery_task_done": True,
+                "hung_cleanup_cancelled": True,
+                "tracked_user_tasks": 0,
+                "pending_cleanups": 0,
+                "is_busy_101": False,
+            }
+        ]
+        # Neither the unwinding user_task's processing_message (1001) nor a late cleanup may hit deleteMessage after shutdown starts.
+        assert deletes_after_shutdown == []
+        late_msg = Message(
+            message_id=3003,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=101, type="private"),
+            from_user=TelegramUser(id=999, is_bot=True, first_name="Bot"),
+            text="late",
+        ).as_(bot)
+        assert handlers._schedule_ai_processing_message_cleanup(late_msg, user_id=101, context="late") is None
+        assert handlers.pending_message_cleanup_count() == 0
+
+        # Scheduling a new drain_runner after shutdown refuses cleanly and releases its buffered lease.
+        late_lease = single_flight.try_claim("telegram", 102)
+        assert late_lease is not None
+        handlers.user_message_buffers[102] = ["after shutdown"]
+        handlers.user_message_buffer_leases[102] = late_lease
+        assert handlers._schedule_telegram_drain_runner_locked(102, bot) is None
+        assert not single_flight.is_busy("telegram", 102)
+        assert 102 not in handlers.user_processing_tasks
+        assert 102 not in handlers.user_message_buffers
+    finally:
+        ai_hang.set()
+        rec_hang.set()
+        handlers.reset_telegram_ai_runtime_shutdown()
+        dp.sub_routers.clear()
+        handlers.router._parent_router = None
