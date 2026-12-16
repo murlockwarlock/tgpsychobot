@@ -1812,9 +1812,10 @@ async def _send_ai_processing_message(
 AI_PROCESSING_MESSAGE_CLEANUP_TIMEOUT_SEC = DEFAULT_MESSAGE_CLEANUP_TIMEOUT_SEC
 _message_cleanup_tracker = BackgroundCleanupTracker("telegram", logger=logging.getLogger(__name__))
 _telegram_runtime_closing_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
-_active_certificate_recovery_tasks: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, set[asyncio.Task[Any]]
+_active_telegram_ai_tasks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[asyncio.Task[Any], int]
 ] = weakref.WeakKeyDictionary()
+_TRACKED_NO_TASK = object()
 
 
 async def _delete_ai_processing_message(processing_message) -> None:
@@ -1926,6 +1927,36 @@ def _telegram_runtime_is_closing() -> bool:
         return False
 
 
+def _enter_active_telegram_ai_task():
+    """Register the current asyncio task for shutdown draining, or return None if shutting down."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if loop in _telegram_runtime_closing_loops:
+        return None
+    current_task = asyncio.current_task()
+    if current_task is None:
+        return _TRACKED_NO_TASK
+    tasks = _active_telegram_ai_tasks.setdefault(loop, {})
+    tasks[current_task] = tasks.get(current_task, 0) + 1
+    return (loop, current_task)
+
+
+def _exit_active_telegram_ai_task(token) -> None:
+    if token is None or token is _TRACKED_NO_TASK:
+        return
+    loop, current_task = token
+    tasks = _active_telegram_ai_tasks.get(loop)
+    if tasks is None:
+        return
+    remaining = tasks.get(current_task, 0) - 1
+    if remaining <= 0:
+        tasks.pop(current_task, None)
+    else:
+        tasks[current_task] = remaining
+
+
 def reset_telegram_ai_runtime_shutdown() -> None:
     try:
         loop = asyncio.get_running_loop()
@@ -1950,8 +1981,8 @@ async def shutdown_telegram_ai_runtime(timeout: float = 5.0) -> None:
     for _ in range(5):
         tasks_to_cancel: list[asyncio.Task[Any]] = []
         seen: set[int] = set()
-        recovery_tasks = _active_certificate_recovery_tasks.get(loop)
-        candidates = list(user_processing_tasks.values()) + (list(recovery_tasks) if recovery_tasks else [])
+        active_tasks = _active_telegram_ai_tasks.get(loop)
+        candidates = list(user_processing_tasks.values()) + (list(active_tasks.keys()) if active_tasks else [])
         for task in candidates:
             if (
                 task is not None
@@ -3335,13 +3366,9 @@ async def process_pending_telegram_certificate_continuations(
     limit: int = 20,
 ) -> int:
     """Reconcile expired Telegram receipt leases and recover unstarted post-issuance work."""
-    if _telegram_runtime_is_closing():
+    tracked_task = _enter_active_telegram_ai_task()
+    if tracked_task is None:
         return 0
-    loop = asyncio.get_running_loop()
-    current_task = asyncio.current_task()
-    recovery_tasks = _active_certificate_recovery_tasks.setdefault(loop, set())
-    if current_task is not None:
-        recovery_tasks.add(current_task)
     try:
         try:
             await reconcile_stuck_receipts(async_session_maker, platform="telegram")
@@ -3394,8 +3421,7 @@ async def process_pending_telegram_certificate_continuations(
                 single_flight.release(lease)
         return processed
     finally:
-        if current_task is not None:
-            recovery_tasks.discard(current_task)
+        _exit_active_telegram_ai_task(tracked_task)
 
 
 async def _telegram_scoped_kickoff_is_current(
@@ -4696,7 +4722,10 @@ async def process_response_button(callback: CallbackQuery, state: FSMContext, bo
         )
         return
 
+    tracked_task = _enter_active_telegram_ai_task()
     try:
+        if tracked_task is None:
+            return
         accepted, button_text = await _prepare_ai_button_submission(
             callback,
             bot,
@@ -4718,6 +4747,7 @@ async def process_response_button(callback: CallbackQuery, state: FSMContext, bo
             visible_user_text=button_text,
         )
     finally:
+        _exit_active_telegram_ai_task(tracked_task)
         single_flight.release(lease)
 
 
@@ -4795,6 +4825,8 @@ async def process_ai_retry(callback: CallbackQuery, state: FSMContext, bot: Bot)
             )
             return
 
+        if _telegram_runtime_is_closing():
+            return
         lease = single_flight.try_claim("telegram", user_id)
         if lease is None:
             busy = True
@@ -11376,9 +11408,13 @@ async def disclaimer_accepted_handler(callback: CallbackQuery, state: FSMContext
                 )
             )
             return
+        tracked_task = _enter_active_telegram_ai_task()
         try:
+            if tracked_task is None:
+                return
             await process_user_prompt(callback.message, user_id, prompt_text, bot, state)
         finally:
+            _exit_active_telegram_ai_task(tracked_task)
             single_flight.release(lease)
     else:
         locale = await _get_user_locale(user_id)
@@ -13089,9 +13125,13 @@ async def _resume_after_profile_onboarding(
                 )
             )
             return
+        tracked_task = _enter_active_telegram_ai_task()
         try:
+            if tracked_task is None:
+                return
             await process_user_prompt(message, user_id, prompt_text, bot, state)
         finally:
+            _exit_active_telegram_ai_task(tracked_task)
             single_flight.release(lease)
 
 
@@ -20689,7 +20729,10 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
 
     thinking_msg = None
     transcription_msg = None
+    tracked_task = _enter_active_telegram_ai_task()
     try:
+        if tracked_task is None:
+            return
         async with async_session_maker() as session:
             ai_config = await session.get(AIConfig, 1)
             if not ai_config:
@@ -20938,6 +20981,7 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                 context="handle_voice_message.finally",
             )
             thinking_msg = None
+        _exit_active_telegram_ai_task(tracked_task)
         single_flight.release(lease)
 
 
@@ -21906,9 +21950,13 @@ async def process_test_gender(callback: CallbackQuery, state: FSMContext, bot: B
                     await _resolve_user_system_text(user_id, "ui.ai.busy", locale, fallback=AI_BUSY_MESSAGE)
                 )
                 return
+            tracked_task = _enter_active_telegram_ai_task()
             try:
+                if tracked_task is None:
+                    return
                 await process_user_prompt(callback.message, user_id, prompt_text, bot, state)
             finally:
+                _exit_active_telegram_ai_task(tracked_task)
                 single_flight.release(lease)
         return
 
@@ -25662,7 +25710,10 @@ async def handle_action_button_click(callback: CallbackQuery, state: FSMContext,
             )
             return
 
+        tracked_task = _enter_active_telegram_ai_task()
         try:
+            if tracked_task is None:
+                return
             await callback.answer()
             await callback.message.edit_reply_markup(reply_markup=None)
             await _clear_card_spread_state(user_id)
@@ -25689,6 +25740,7 @@ async def handle_action_button_click(callback: CallbackQuery, state: FSMContext,
 
             await process_user_prompt(mock_message, user_id, payload_text, bot, state)
         finally:
+            _exit_active_telegram_ai_task(tracked_task)
             single_flight.release(lease)
     else:
         await callback.answer(
@@ -26375,9 +26427,12 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
         return
 
     locale = "ru"
+    processing_msg = None
+    typing_task = None
+    tracked_task = _enter_active_telegram_ai_task()
     try:
-        processing_msg = None
-        typing_task = None
+        if tracked_task is None:
+            return
 
         async def keep_typing():
             try:
@@ -26999,6 +27054,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                 context="handle_photo_message.finally",
             )
             processing_msg = None
+        _exit_active_telegram_ai_task(tracked_task)
         single_flight.release(lease)
 
 
@@ -27354,6 +27410,8 @@ async def handle_ai_chat(message: Message, state: FSMContext, bot: Bot):
 
     busy = False
     async with _get_user_scheduling_lock(user_id):
+        if _telegram_runtime_is_closing():
+            return
         lease = single_flight.try_claim("telegram", user_id)
         if lease is None:
             busy = True

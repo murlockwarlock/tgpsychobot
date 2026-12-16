@@ -1673,3 +1673,142 @@ async def test_telegram_shutdown_drains_active_ai_and_recovery_tasks_and_blocks_
         handlers.reset_telegram_ai_runtime_shutdown()
         dp.sub_routers.clear()
         handlers.router._parent_router = None
+
+
+@pytest.mark.asyncio
+async def test_telegram_shutdown_drains_direct_voice_photo_and_button_handlers(clean_env, monkeypatch):
+    """Verify on_shutdown cancels & awaits direct Telegram AI handlers (voice, photo, ai_btn) and releases their leases before closing bot.session."""
+    import main as tg_main
+
+    async with clean_env() as session:
+        cfg = await session.get(AIConfig, 1)
+        cfg.transcription_provider = "OpenAI"
+        cfg.max_voice_duration_sec = 180
+        session.add(
+            User(
+                id=103,
+                name="Carol",
+                first_name="Carol",
+                accepted_disclaimer=True,
+                current_dialogue_id=1,
+                current_topic_id=1,
+            )
+        )
+        await session.commit()
+
+    tg = ControlledTelegramSession()
+    tg.file_bytes = source_png()
+    bot, dp = _make_tg_dispatcher(tg)
+
+    voice_started, voice_hang = asyncio.Event(), asyncio.Event()
+    photo_started, photo_hang = asyncio.Event(), asyncio.Event()
+    btn_started, btn_hang = asyncio.Event(), asyncio.Event()
+    shutdown_started = False
+    deletes_after_shutdown: list[int] = []
+    close_snapshots: list[dict] = []
+
+    orig_make_request = tg.make_request
+
+    async def tracking_make_request(b, method, timeout=None):
+        if shutdown_started and isinstance(method, DeleteMessage):
+            deletes_after_shutdown.append(int(method.message_id))
+        return await orig_make_request(b, method, timeout=timeout)
+
+    monkeypatch.setattr(tg, "make_request", tracking_make_request)
+
+    async def slow_transcribe(*args, **kwargs):
+        voice_started.set()
+        await voice_hang.wait()
+        return "never"
+
+    async def slow_vision(*args, **kwargs):
+        photo_started.set()
+        await photo_hang.wait()
+        return "never"
+
+    async def slow_btn_ai(*args, **kwargs):
+        btn_started.set()
+        await btn_hang.wait()
+        return "never"
+
+    transcribe_mock = AsyncMock(side_effect=slow_transcribe)
+    monkeypatch.setattr(handlers, "transcribe_voice_message", transcribe_mock)
+    monkeypatch.setattr(ai_integration, "analyze_image_content", AsyncMock(side_effect=slow_vision))
+    monkeypatch.setattr(ai_integration, "_call_gemini_api", AsyncMock(side_effect=slow_btn_ai))
+
+    loop = asyncio.get_running_loop()
+    try:
+        voice_update = Update(
+            update_id=301,
+            message=Message(
+                message_id=301,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=101, type="private"),
+                from_user=TelegramUser(id=101, is_bot=False, first_name="Alice"),
+                voice=Voice(file_id="v-shut", file_unique_id="vu-shut", duration=3),
+            ),
+        )
+        photo_update = Update(
+            update_id=302,
+            message=Message(
+                message_id=302,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=102, type="private"),
+                from_user=TelegramUser(id=102, is_bot=False, first_name="Bob"),
+                photo=[PhotoSize(file_id="p-shut", file_unique_id="pu-shut", width=64, height=64)],
+            ),
+        )
+        cb_data = build_action_callback_data("go_next", 0)
+        btn_markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Go", callback_data=cb_data)]])
+
+        t_voice = asyncio.create_task(dp.feed_update(bot, voice_update))
+        t_photo = asyncio.create_task(dp.feed_update(bot, photo_update))
+        t_btn = asyncio.create_task(_feed_tg_callback(dp, bot, 103, cb_data, update_id=303, message_id=901, markup=btn_markup))
+
+        await asyncio.wait_for(asyncio.gather(voice_started.wait(), photo_started.wait(), btn_started.wait()), timeout=3.0)
+        assert single_flight.is_busy("telegram", 101)
+        assert single_flight.is_busy("telegram", 102)
+        assert single_flight.is_busy("telegram", 103)
+
+        tg.on_close_hook = lambda: close_snapshots.append(
+            {
+                "voice_done": t_voice.done(),
+                "photo_done": t_photo.done(),
+                "btn_done": t_btn.done(),
+                "busy": (
+                    single_flight.is_busy("telegram", 101),
+                    single_flight.is_busy("telegram", 102),
+                    single_flight.is_busy("telegram", 103),
+                ),
+                "active_registry": len(handlers._active_telegram_ai_tasks.get(loop, {})),
+                "pending_cleanups": handlers.pending_message_cleanup_count(),
+            }
+        )
+
+        shutdown_started = True
+        await tg_main.on_shutdown(bot, dp)
+
+        assert close_snapshots == [
+            {
+                "voice_done": True,
+                "photo_done": True,
+                "btn_done": True,
+                "busy": (False, False, False),
+                "active_registry": 0,
+                "pending_cleanups": 0,
+            }
+        ]
+        assert deletes_after_shutdown == []
+
+        # New direct voice request after shutdown exits cleanly without transcribing or leaking single_flight lease.
+        calls_before = transcribe_mock.await_count
+        await dp.feed_update(bot, voice_update.model_copy(update={"update_id": 304}))
+        assert transcribe_mock.await_count == calls_before
+        assert not single_flight.is_busy("telegram", 101)
+    finally:
+        voice_hang.set()
+        photo_hang.set()
+        btn_hang.set()
+        handlers.reset_telegram_ai_runtime_shutdown()
+        dp.sub_routers.clear()
+        handlers.router._parent_router = None
