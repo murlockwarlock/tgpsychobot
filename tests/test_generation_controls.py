@@ -81,12 +81,13 @@ def test_output_budget_defaults_and_validation():
     assert validate_chat_output_tokens(PROVIDER_OPENAI, "gpt-5.6-terra", None) is None
     assert validate_chat_output_tokens(PROVIDER_OPENAI, "gpt-5.6-terra", "12000") == 12000
     with pytest.raises(ValueError, match="максимальное значение"):
-        validate_chat_output_tokens(PROVIDER_GEMINI, "gemini-3.7-flash", "20000")
+        validate_chat_output_tokens(PROVIDER_GEMINI, "gemini-3.7-flash", "70000")
     with pytest.raises(ValueError):
         validate_chat_output_tokens(PROVIDER_OPENAI, "gpt-5.6-terra", "0")
     with pytest.raises(ValueError):
         validate_chat_output_tokens(PROVIDER_OPENAI, "gpt-5.6-terra", "not-a-number")
-    assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "fast", 50000) == 8192
+    assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "fast", 50000) == 50000
+    assert effective_chat_output_tokens(PROVIDER_PERPLEXITY, "fast", 200000) == 128000
 
 
 def test_admin_exposes_deepseek_thinking_only_for_deepseek():

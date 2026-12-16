@@ -565,7 +565,9 @@ async def test_claude_sampling_omitted_for_sonnet_and_opus_telegram(model_name):
     mock_client = AsyncMock()
     mock_resp = AsyncMock()
     mock_resp.content = [AsyncMock(text="Claude test answer")]
+    from tests.anthropic_stream_helpers import attach_anthropic_stream
     mock_client.messages.create.return_value = mock_resp
+    attach_anthropic_stream(mock_client)
 
     with patch("ai_integration.anthropic.AsyncAnthropic", return_value=mock_client):
         await ai_integration._call_claude_api(
@@ -595,7 +597,9 @@ async def test_claude_sampling_omitted_for_sonnet_and_opus_max(model_name):
     mock_client = AsyncMock()
     mock_resp = AsyncMock()
     mock_resp.content = [AsyncMock(text="Max Claude answer")]
+    from tests.anthropic_stream_helpers import attach_anthropic_stream
     mock_client.messages.create.return_value = mock_resp
+    attach_anthropic_stream(mock_client)
 
     with patch("max_messenger_bot.ai.anthropic.AsyncAnthropic", return_value=mock_client):
         await max_ai._call_claude(
@@ -623,7 +627,9 @@ async def test_claude_sampling_preserved_for_haiku_4_5_telegram_and_max():
     mock_tg_client = AsyncMock()
     mock_tg_resp = AsyncMock()
     mock_tg_resp.content = [AsyncMock(text="Haiku answer")]
+    from tests.anthropic_stream_helpers import attach_anthropic_stream
     mock_tg_client.messages.create.return_value = mock_tg_resp
+    attach_anthropic_stream(mock_tg_client)
 
     with patch("ai_integration.anthropic.AsyncAnthropic", return_value=mock_tg_client):
         await ai_integration._call_claude_api(
@@ -645,7 +651,9 @@ async def test_claude_sampling_preserved_for_haiku_4_5_telegram_and_max():
     mock_max_client = AsyncMock()
     mock_max_resp = AsyncMock()
     mock_max_resp.content = [AsyncMock(text="Max Haiku answer")]
+    from tests.anthropic_stream_helpers import attach_anthropic_stream
     mock_max_client.messages.create.return_value = mock_max_resp
+    attach_anthropic_stream(mock_max_client)
 
     with patch("max_messenger_bot.ai.anthropic.AsyncAnthropic", return_value=mock_max_client):
         await max_ai._call_claude(
@@ -698,7 +706,7 @@ async def test_openai_gpt56_payload_shape_telegram_and_max():
 
     tg_payload = capture.get("payload", {})
     assert tg_payload["model"] == "gpt-5.6-terra"
-    assert "max_completion_tokens" in tg_payload
+    assert "max_completion_tokens" not in tg_payload
     assert "temperature" not in tg_payload, "temperature must be omitted for gpt-5.6 models"
     # Current user remains final message
     assert tg_payload["messages"][-1]["role"] == "user"
@@ -721,7 +729,7 @@ async def test_openai_gpt56_payload_shape_telegram_and_max():
 
     max_kwargs = mock_max_client.chat.completions.create.call_args.kwargs
     assert max_kwargs["model"] == "gpt-5.6-terra"
-    assert "max_completion_tokens" in max_kwargs
+    assert "max_completion_tokens" not in max_kwargs
     assert "temperature" not in max_kwargs, "MAX temperature must be omitted for gpt-5.6 models"
     assert max_kwargs["messages"][-1]["role"] == "user"
     assert max_kwargs["messages"][-1]["content"] == "Current question"

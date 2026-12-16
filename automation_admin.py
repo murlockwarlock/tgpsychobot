@@ -7,6 +7,7 @@ import json
 import re
 from content_authoring import admin_value
 from datetime import datetime
+from topic_navigation import append_topic_page, normalize_topic_page, split_topic_page, topic_edit_callback
 
 from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.filters import Filter
@@ -160,15 +161,31 @@ async def _navigation_topic_id(state: FSMContext | None, key: str) -> int | None
     return int(value) if value is not None else None
 
 
+async def _navigation_topic_page(state: FSMContext | None, key: str) -> int:
+    if state is None:
+        return 0
+    data = await state.get_data()
+    return normalize_topic_page(data.get(f"{key}_page", 0))
+
+
 async def _reset_navigation_context(
     state: FSMContext | None,
     key: str,
     topic_id: int | None,
+    *,
+    topic_page: int | None = None,
 ) -> None:
     if state is None:
         return
+    preserved_page = 0
+    if topic_id is not None:
+        if topic_page is not None:
+            preserved_page = normalize_topic_page(topic_page)
+        else:
+            existing = await state.get_data()
+            preserved_page = normalize_topic_page(existing.get(f"{key}_page", 0))
     await state.clear()
-    await state.update_data(**{key: topic_id})
+    await state.update_data(**{key: topic_id, f"{key}_page": preserved_page})
 
 
 def _automation_menu_keyboard():
@@ -261,25 +278,33 @@ async def admin_automation_stage_stats_page(callback: CallbackQuery):
     )
 
 
-@router.callback_query(F.data.regexp(r"^topic_automation_stats_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^topic_automation_stats_(\d+)(?:_p_(\d+))?$"))
 async def topic_automation_stage_stats(callback: CallbackQuery):
-    await _show_automation_stage_stats(callback, topic_id=int(callback.data.rsplit("_", 1)[1]))
+    base, topic_page = split_topic_page(callback.data)
+    await _show_automation_stage_stats(
+        callback,
+        topic_id=int(base.rsplit("_", 1)[1]),
+        topic_page=topic_page,
+    )
 
 
-@router.callback_query(F.data.regexp(r"^topic_automation_stats_page_(\d+)_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^topic_automation_stats_page_(\d+)_(\d+)(?:_p_(\d+))?$"))
 async def topic_automation_stage_stats_page(callback: CallbackQuery):
-    topic_id, page = map(int, callback.data.rsplit("_", 2)[-2:])
-    await _show_automation_stage_stats(callback, topic_id=topic_id, page=page)
+    base, topic_page = split_topic_page(callback.data)
+    topic_id, page = map(int, base.rsplit("_", 2)[-2:])
+    await _show_automation_stage_stats(callback, topic_id=topic_id, page=page, topic_page=topic_page)
 
 
-@router.callback_query(F.data.regexp(r"^automation_stage_users_(\d+)_(\d+)_(g|t|a)$"))
+@router.callback_query(F.data.regexp(r"^automation_stage_users_(\d+)_(\d+)_(g|t|a)(?:_p_(\d+))?$"))
 async def automation_stage_users(callback: CallbackQuery):
-    _, _, _, anchor_id, page, origin = callback.data.split("_")
+    base, topic_page = split_topic_page(callback.data)
+    _, _, _, anchor_id, page, origin = base.split("_")
     await _show_automation_stage_users(
         callback,
         anchor_id=int(anchor_id),
         page=int(page),
         origin=origin,
+        topic_page=topic_page,
     )
 
 
@@ -288,8 +313,10 @@ async def _show_automation_stage_stats(
     topic_id: int | None = None,
     page: int = 0,
     origin: str = "g",
+    topic_page: int = 0,
 ):
     selected_topic_id = topic_id
+    topic_page = normalize_topic_page(topic_page)
     async with async_session_maker() as session:
         transition_stmt = select(
             AutomationStepTransition.topic_id,
@@ -360,16 +387,19 @@ async def _show_automation_stage_stats(
                 f"👥 Вошли: <b>{users}</b>   ·   🔁 Переходы: <b>{entries}</b>   ·   📍 Сейчас: <b>{current}</b>",
             ])
             button_step = step if len(step) <= 30 else f"{step[:27]}…"
+            stage_users_cb = f"automation_stage_users_{anchor_id}_0_{'t' if selected_topic_id is not None else origin}"
+            if selected_topic_id is not None:
+                stage_users_cb = append_topic_page(stage_users_cb, topic_page)
             builder.row(InlineKeyboardButton(
                 text=f"👥 {button_step} · {users}",
-                callback_data=f"automation_stage_users_{anchor_id}_0_{'t' if selected_topic_id is not None else origin}",
+                callback_data=stage_users_cb,
             ))
         text = "\n".join(lines)
 
     pagination = []
     if page > 0:
         previous_callback = (
-            f"topic_automation_stats_page_{selected_topic_id}_{page - 1}"
+            append_topic_page(f"topic_automation_stats_page_{selected_topic_id}_{page - 1}", topic_page)
             if selected_topic_id is not None
             else (
                 f"admin_automation_stats_page_{page - 1}"
@@ -380,7 +410,7 @@ async def _show_automation_stage_stats(
         pagination.append(InlineKeyboardButton(text="⬅️", callback_data=previous_callback))
     if page + 1 < total_pages:
         next_callback = (
-            f"topic_automation_stats_page_{selected_topic_id}_{page + 1}"
+            append_topic_page(f"topic_automation_stats_page_{selected_topic_id}_{page + 1}", topic_page)
             if selected_topic_id is not None
             else (
                 f"admin_automation_stats_page_{page + 1}"
@@ -392,7 +422,7 @@ async def _show_automation_stage_stats(
     if pagination:
         builder.row(*pagination)
     back_callback = (
-        f"edit_topic_{selected_topic_id}"
+        topic_edit_callback(selected_topic_id, topic_page)
         if selected_topic_id is not None
         else ("admin_stats" if origin == "a" else "automation_menu")
     )
@@ -409,7 +439,9 @@ async def _show_automation_stage_users(
     anchor_id: int,
     page: int,
     origin: str,
+    topic_page: int = 0,
 ):
+    topic_page = normalize_topic_page(topic_page)
     async with async_session_maker() as session:
         anchor = await session.get(AutomationStepTransition, anchor_id)
         if anchor is None:
@@ -484,19 +516,25 @@ async def _show_automation_stage_users(
     builder = InlineKeyboardBuilder()
     pagination = []
     if page > 0:
+        prev_users_cb = f"automation_stage_users_{anchor_id}_{page - 1}_{origin}"
+        if origin == "t":
+            prev_users_cb = append_topic_page(prev_users_cb, topic_page)
         pagination.append(InlineKeyboardButton(
             text="⬅️",
-            callback_data=f"automation_stage_users_{anchor_id}_{page - 1}_{origin}",
+            callback_data=prev_users_cb,
         ))
     if page + 1 < total_pages:
+        next_users_cb = f"automation_stage_users_{anchor_id}_{page + 1}_{origin}"
+        if origin == "t":
+            next_users_cb = append_topic_page(next_users_cb, topic_page)
         pagination.append(InlineKeyboardButton(
             text="➡️",
-            callback_data=f"automation_stage_users_{anchor_id}_{page + 1}_{origin}",
+            callback_data=next_users_cb,
         ))
     if pagination:
         builder.row(*pagination)
     if origin == "t":
-        stats_callback = f"topic_automation_stats_{topic_id}"
+        stats_callback = append_topic_page(f"topic_automation_stats_{topic_id}", topic_page)
     elif origin == "a":
         stats_callback = "admin_automation_stage_stats"
     else:
@@ -543,12 +581,14 @@ async def automation_handlers(callback: CallbackQuery, state: FSMContext | None 
     await _show_automation_handlers(callback, state=state)
 
 
-@router.callback_query(F.data.regexp(r"^topic_automation_handlers_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^topic_automation_handlers_(\d+)(?:_p_(\d+))?$"))
 async def topic_automation_handlers(callback: CallbackQuery, state: FSMContext | None = None):
+    base, topic_page = split_topic_page(callback.data)
     await _show_automation_handlers(
         callback,
         state=state,
-        topic_id=int(callback.data.rsplit("_", 1)[1]),
+        topic_id=int(base.rsplit("_", 1)[1]),
+        topic_page=topic_page,
     )
 
 
@@ -561,8 +601,16 @@ async def _show_automation_handlers(
     *,
     state: FSMContext | None = None,
     topic_id: int | None = None,
+    topic_page: int | None = None,
 ):
-    await _reset_navigation_context(state, "automation_return_topic_id", topic_id)
+    resolved_page = 0
+    if topic_id is not None:
+        resolved_page = (
+            normalize_topic_page(topic_page)
+            if topic_page is not None
+            else await _navigation_topic_page(state, "automation_return_topic_id")
+        )
+    await _reset_navigation_context(state, "automation_return_topic_id", topic_id, topic_page=resolved_page)
     async with async_session_maker() as session:
         handlers = (
             await session.execute(
@@ -586,13 +634,17 @@ async def _show_automation_handlers(
                 view_button,
                 InlineKeyboardButton(
                     text="✖️ Отвязать",
-                    callback_data=f"topic_automation_handler_unlink_{topic_id}_{item.id}",
+                    callback_data=append_topic_page(f"topic_automation_handler_unlink_{topic_id}_{item.id}", resolved_page),
                 ),
             )
         else:
             builder.row(view_button)
-    add_callback = f"topic_automation_handler_add_{topic_id}" if topic_id is not None else "automation_handler_add"
-    back_callback = f"edit_topic_{topic_id}" if topic_id is not None else "automation_menu"
+    add_callback = (
+        append_topic_page(f"topic_automation_handler_add_{topic_id}", resolved_page)
+        if topic_id is not None
+        else "automation_handler_add"
+    )
+    back_callback = topic_edit_callback(topic_id, resolved_page) if topic_id is not None else "automation_menu"
     builder.row(InlineKeyboardButton(text="➕ Новый обработчик", callback_data=add_callback))
     builder.row(_back(back_callback))
     await _safe_edit_text_or_markup(
@@ -606,9 +658,10 @@ async def _show_automation_handlers(
     )
 
 
-@router.callback_query(F.data.regexp(r"^topic_automation_handler_unlink_(\d+)_(\d+)$"))
-async def topic_automation_handler_unlink(callback: CallbackQuery):
-    topic_id, handler_id = map(int, callback.data.rsplit("_", 2)[-2:])
+@router.callback_query(F.data.regexp(r"^topic_automation_handler_unlink_(\d+)_(\d+)(?:_p_(\d+))?$"))
+async def topic_automation_handler_unlink(callback: CallbackQuery, state: FSMContext | None = None):
+    base, topic_page = split_topic_page(callback.data)
+    topic_id, handler_id = map(int, base.rsplit("_", 2)[-2:])
     async with async_session_maker() as session:
         async with translation_coordination_lock(session):
             item = await session.get(AutomationHandler, handler_id)
@@ -628,8 +681,7 @@ async def topic_automation_handler_unlink(callback: CallbackQuery):
                     item.is_active = False
                 await session.commit()
     await _answer_callback(callback, "Обработчик отвязан от темы.")
-    callback.data = f"topic_automation_handlers_{topic_id}"
-    await topic_automation_handlers(callback)
+    await _show_automation_handlers(callback, state=state, topic_id=topic_id, topic_page=topic_page)
 
 
 @router.callback_query(F.data == "automation_handler_add")
@@ -637,12 +689,14 @@ async def automation_handler_add(callback: CallbackQuery, state: FSMContext):
     await _start_automation_handler_add(callback, state)
 
 
-@router.callback_query(F.data.regexp(r"^topic_automation_handler_add_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^topic_automation_handler_add_(\d+)(?:_p_(\d+))?$"))
 async def topic_automation_handler_add(callback: CallbackQuery, state: FSMContext):
+    base, topic_page = split_topic_page(callback.data)
     await _start_automation_handler_add(
         callback,
         state,
-        topic_id=int(callback.data.rsplit("_", 1)[1]),
+        topic_id=int(base.rsplit("_", 1)[1]),
+        topic_page=topic_page,
     )
 
 
@@ -650,10 +704,16 @@ async def _start_automation_handler_add(
     callback: CallbackQuery,
     state: FSMContext,
     topic_id: int | None = None,
+    topic_page: int = 0,
 ):
+    topic_page = normalize_topic_page(topic_page)
     await state.set_state(AutomationAdminStates.handler_name)
-    await state.update_data(preset_topic_id=topic_id)
-    back_callback = f"topic_automation_handlers_{topic_id}" if topic_id is not None else "automation_handlers"
+    await state.update_data(preset_topic_id=topic_id, preset_topic_page=topic_page)
+    back_callback = (
+        append_topic_page(f"topic_automation_handlers_{topic_id}", topic_page)
+        if topic_id is not None
+        else "automation_handlers"
+    )
     await callback.message.edit_text(
         "<b>Название обработчика</b>\n\n"
         "Введите понятное внутреннее название, например: «Лид готов к консультации». "
@@ -688,7 +748,8 @@ async def automation_handler_name_received(message: Message, state: FSMContext):
         await session.refresh(item)
         handler_id = item.id
     return_topic_id = int(preset_topic_id) if preset_topic_id is not None else None
-    await _reset_navigation_context(state, "automation_return_topic_id", return_topic_id)
+    return_topic_page = normalize_topic_page(data.get("preset_topic_page", 0)) if return_topic_id is not None else 0
+    await _reset_navigation_context(state, "automation_return_topic_id", return_topic_id, topic_page=return_topic_page)
     await message.answer("✅ Обработчик создан выключенным.")
     await _show_handler(message, handler_id, edit=False, state=state)
 
@@ -701,8 +762,9 @@ async def _show_handler(
     state: FSMContext | None = None,
 ):
     return_topic_id = await _navigation_topic_id(state, "automation_return_topic_id")
+    return_topic_page = await _navigation_topic_page(state, "automation_return_topic_id")
     back_callback = (
-        f"topic_automation_handlers_{return_topic_id}"
+        append_topic_page(f"topic_automation_handlers_{return_topic_id}", return_topic_page)
         if return_topic_id is not None
         else "automation_handlers"
     )
@@ -964,7 +1026,7 @@ async def automation_condition_edit_received(message: Message, state: FSMContext
                 condition.field_path = field_path
             await session.commit()
 
-    await state.clear()
+    await _reset_navigation_context(state, "automation_return_topic_id", data.get("automation_return_topic_id"))
     await message.answer("✅ Условие успешно обновлено!")
     await _show_handler(message, data["handler_id"], edit=False, state=state)
 
@@ -1199,7 +1261,7 @@ async def automation_action_edit_received(message: Message, state: FSMContext):
                 setattr(action, key, val)
             await commit_readiness_critical_mutation(session)
 
-    await state.clear()
+    await _reset_navigation_context(state, "automation_return_topic_id", data.get("automation_return_topic_id"))
     await message.answer("✅ Действие успешно обновлено!")
     await _show_handler(message, data["handler_id"], edit=False, state=state)
 
@@ -1392,12 +1454,14 @@ async def followup_campaigns(callback: CallbackQuery, state: FSMContext | None =
     await _show_followup_campaigns(callback, state=state)
 
 
-@router.callback_query(F.data.regexp(r"^topic_followup_campaigns_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^topic_followup_campaigns_(\d+)(?:_p_(\d+))?$"))
 async def topic_followup_campaigns(callback: CallbackQuery, state: FSMContext | None = None):
+    base, topic_page = split_topic_page(callback.data)
     await _show_followup_campaigns(
         callback,
         state=state,
-        topic_id=int(callback.data.rsplit("_", 1)[1]),
+        topic_id=int(base.rsplit("_", 1)[1]),
+        topic_page=topic_page,
     )
 
 
@@ -1410,8 +1474,16 @@ async def _show_followup_campaigns(
     *,
     state: FSMContext | None = None,
     topic_id: int | None = None,
+    topic_page: int | None = None,
 ):
-    await _reset_navigation_context(state, "followup_return_topic_id", topic_id)
+    resolved_page = 0
+    if topic_id is not None:
+        resolved_page = (
+            normalize_topic_page(topic_page)
+            if topic_page is not None
+            else await _navigation_topic_page(state, "followup_return_topic_id")
+        )
+    await _reset_navigation_context(state, "followup_return_topic_id", topic_id, topic_page=resolved_page)
     async with async_session_maker() as session:
         campaigns = (
             await session.execute(
@@ -1434,13 +1506,17 @@ async def _show_followup_campaigns(
                 view_button,
                 InlineKeyboardButton(
                     text="✖️ Отвязать",
-                    callback_data=f"topic_followup_campaign_unlink_{topic_id}_{item.id}",
+                    callback_data=append_topic_page(f"topic_followup_campaign_unlink_{topic_id}_{item.id}", resolved_page),
                 ),
             )
         else:
             builder.row(view_button)
-    add_callback = f"topic_followup_campaign_add_{topic_id}" if topic_id is not None else "followup_campaign_add"
-    back_callback = f"edit_topic_{topic_id}" if topic_id is not None else "automation_menu"
+    add_callback = (
+        append_topic_page(f"topic_followup_campaign_add_{topic_id}", resolved_page)
+        if topic_id is not None
+        else "followup_campaign_add"
+    )
+    back_callback = topic_edit_callback(topic_id, resolved_page) if topic_id is not None else "automation_menu"
     builder.row(InlineKeyboardButton(text="➕ Новая цепочка", callback_data=add_callback))
     builder.row(_back(back_callback))
     await _safe_edit_text_or_markup(
@@ -1452,9 +1528,10 @@ async def _show_followup_campaigns(
     )
 
 
-@router.callback_query(F.data.regexp(r"^topic_followup_campaign_unlink_(\d+)_(\d+)$"))
-async def topic_followup_campaign_unlink(callback: CallbackQuery):
-    topic_id, campaign_id = map(int, callback.data.rsplit("_", 2)[-2:])
+@router.callback_query(F.data.regexp(r"^topic_followup_campaign_unlink_(\d+)_(\d+)(?:_p_(\d+))?$"))
+async def topic_followup_campaign_unlink(callback: CallbackQuery, state: FSMContext | None = None):
+    base, topic_page = split_topic_page(callback.data)
+    topic_id, campaign_id = map(int, base.rsplit("_", 2)[-2:])
     async with async_session_maker() as session:
         async with translation_coordination_lock(session):
             item = await session.get(FollowupCampaign, campaign_id)
@@ -1474,8 +1551,7 @@ async def topic_followup_campaign_unlink(callback: CallbackQuery):
                     item.is_active = False
                 await session.commit()
     await _answer_callback(callback, "Цепочка отвязана от темы.")
-    callback.data = f"topic_followup_campaigns_{topic_id}"
-    await topic_followup_campaigns(callback)
+    await _show_followup_campaigns(callback, state=state, topic_id=topic_id, topic_page=topic_page)
 
 
 @router.callback_query(F.data == "followup_campaign_add")
@@ -1483,12 +1559,14 @@ async def followup_campaign_add(callback: CallbackQuery, state: FSMContext):
     await _start_followup_campaign_add(callback, state)
 
 
-@router.callback_query(F.data.regexp(r"^topic_followup_campaign_add_(\d+)$"))
+@router.callback_query(F.data.regexp(r"^topic_followup_campaign_add_(\d+)(?:_p_(\d+))?$"))
 async def topic_followup_campaign_add(callback: CallbackQuery, state: FSMContext):
+    base, topic_page = split_topic_page(callback.data)
     await _start_followup_campaign_add(
         callback,
         state,
-        topic_id=int(callback.data.rsplit("_", 1)[1]),
+        topic_id=int(base.rsplit("_", 1)[1]),
+        topic_page=topic_page,
     )
 
 
@@ -1496,10 +1574,16 @@ async def _start_followup_campaign_add(
     callback: CallbackQuery,
     state: FSMContext,
     topic_id: int | None = None,
+    topic_page: int = 0,
 ):
+    topic_page = normalize_topic_page(topic_page)
     await state.set_state(AutomationAdminStates.campaign_name)
-    await state.update_data(preset_topic_id=topic_id)
-    back_callback = f"topic_followup_campaigns_{topic_id}" if topic_id is not None else "followup_campaigns"
+    await state.update_data(preset_topic_id=topic_id, preset_topic_page=topic_page)
+    back_callback = (
+        append_topic_page(f"topic_followup_campaigns_{topic_id}", topic_page)
+        if topic_id is not None
+        else "followup_campaigns"
+    )
     await callback.message.edit_text(
         "Введите название цепочки. После создания она будет выключена, пока вы не добавите шаги.",
         reply_markup=InlineKeyboardBuilder().row(_back(back_callback)).as_markup(),
@@ -1532,7 +1616,8 @@ async def followup_campaign_name_received(message: Message, state: FSMContext):
         await session.refresh(item)
         campaign_id = item.id
     return_topic_id = int(preset_topic_id) if preset_topic_id is not None else None
-    await _reset_navigation_context(state, "followup_return_topic_id", return_topic_id)
+    return_topic_page = normalize_topic_page(data.get("preset_topic_page", 0)) if return_topic_id is not None else 0
+    await _reset_navigation_context(state, "followup_return_topic_id", return_topic_id, topic_page=return_topic_page)
     await message.answer("✅ Цепочка создана выключенной.")
     await _show_campaign(message, campaign_id, edit=False, state=state)
 
@@ -1545,8 +1630,9 @@ async def _show_campaign(
     state: FSMContext | None = None,
 ):
     return_topic_id = await _reset_followup_navigation(state)
+    return_topic_page = await _navigation_topic_page(state, "followup_return_topic_id")
     back_callback = (
-        f"topic_followup_campaigns_{return_topic_id}"
+        append_topic_page(f"topic_followup_campaigns_{return_topic_id}", return_topic_page)
         if return_topic_id is not None
         else "followup_campaigns"
     )
@@ -1971,6 +2057,7 @@ async def _prepare_followup_self_test_state(
     await state.clear()
     await state.update_data(
         followup_return_topic_id=data.get("followup_return_topic_id"),
+        followup_return_topic_id_page=normalize_topic_page(data.get("followup_return_topic_id_page", 0)),
         **{
             _MANUAL_FOLLOWUP_TEST_CAMPAIGN_KEY: campaign_id,
             _MANUAL_FOLLOWUP_TEST_STEP_KEY: step_index,

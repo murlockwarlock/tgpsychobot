@@ -164,7 +164,7 @@ def get_generation_capabilities(
     if normalized_provider == PROVIDER_KIE:
         return GenerationCapabilities(
             max_output_tokens=True,
-            max_output_tokens_required=True,
+            max_output_tokens_required=False,
             output_limit=get_chat_output_token_limit(normalized_provider, normalized_model),
             temperature=True,
             reasoning_effort=(),
@@ -188,10 +188,9 @@ def get_generation_capabilities(
         )
     if normalized_provider == PROVIDER_PERPLEXITY:
         is_preset = is_perplexity_preset(normalized_model)
-        is_anthropic = bool(normalized_model and normalized_model.startswith("anthropic/"))
         return GenerationCapabilities(
             max_output_tokens=True,
-            max_output_tokens_required=is_anthropic,
+            max_output_tokens_required=False,
             output_limit=get_chat_output_token_limit(normalized_provider, normalized_model),
             temperature=not is_preset,
             reasoning_effort=(),
@@ -422,6 +421,40 @@ async def get_or_create_model_settings(session, provider: str | None, model: str
     session.add(row)
     await session.flush()
     return row
+
+
+def extract_capture_output_budget(request_capture: Any) -> int | None:
+    """Return the explicit wire max-output-token integer recorded on request_capture, if any."""
+    if not isinstance(request_capture, dict):
+        return None
+    resolved = _parse_persisted_max_output_tokens(request_capture.get("_resolved_max_output_tokens"))
+    if resolved is not None:
+        return resolved
+    payload = request_capture.get("payload")
+    if isinstance(payload, dict):
+        for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+            candidate = _parse_persisted_max_output_tokens(payload.get(key))
+            if candidate is not None:
+                return candidate
+        gen_cfg = payload.get("generationConfig")
+        if isinstance(gen_cfg, dict):
+            candidate = _parse_persisted_max_output_tokens(gen_cfg.get("maxOutputTokens"))
+            if candidate is not None:
+                return candidate
+    return None
+
+
+def resolve_reported_output_budget(
+    request_capture: Any,
+    provider: str | None,
+    model: str | None,
+) -> int:
+    """Resolve the output-token limit to display in budget-exhausted alerts."""
+    captured = extract_capture_output_budget(request_capture)
+    if captured is not None:
+        return captured
+    reasoning = request_capture.get("_resolved_reasoning_effort") if isinstance(request_capture, dict) else None
+    return get_chat_output_token_limit(provider, model, reasoning)
 
 
 def wire_max_output_tokens(settings: ResolvedModelSettings) -> int | None:

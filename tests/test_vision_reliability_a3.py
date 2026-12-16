@@ -1138,7 +1138,8 @@ class VisionOrchestrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         fake_resp.stop_reason = "end_turn"
         fake_resp.usage = SimpleNamespace(input_tokens=120, output_tokens=60)
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", new_callable=AsyncMock, return_value=fake_resp):
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages(return_value=fake_resp):
             res = await analyze_image_content(b"fake_image_bytes", prompt="Analyze", execution_context=ctx)
             self.assertEqual(res, "Claude vision result")
 
@@ -1945,7 +1946,8 @@ class VisionOrchestrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
         fake_usage.model_dump.return_value = {"input_tokens": 20, "output_tokens": 50}
         fake_resp.usage = fake_usage
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", new_callable=AsyncMock) as mock_create:
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages() as mock_create:
             mock_create.return_value = fake_resp
             res = await max_ai.analyze_image(
                 user_id=7001 + MAX_ID_OFFSET,

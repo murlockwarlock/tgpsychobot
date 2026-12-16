@@ -539,10 +539,12 @@ async def test_timeout_reaches_openai_gemini_deepseek_claude_and_kie(monkeypatch
         )
     assert http_factory.call_args.kwargs["timeout"] == 37.0
 
+    from tests.anthropic_stream_helpers import attach_anthropic_stream
     claude_client = AsyncMock()
     claude_client.messages.create.return_value = SimpleNamespace(
         content=[SimpleNamespace(text="ok")]
     )
+    attach_anthropic_stream(claude_client)
     with patch.object(ai_integration.anthropic, "AsyncAnthropic", return_value=claude_client) as factory:
         await ai_integration._call_claude_api(
             "key", "claude-haiku-4-5-20251001", [], "", "", timeout=37.0

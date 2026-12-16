@@ -1,8 +1,25 @@
 from __future__ import annotations
 
-from typing import Iterable
+from datetime import date
+from typing import Collection, Iterable
 
 from sqlalchemy import select
+from ai_log_export import (
+    AI_LOGS_DATE_CANCEL_CALLBACK,
+    AI_LOGS_DATE_RESET_CALLBACK,
+    VALID_PRESET_PERIODS,
+    build_ai_log_detail_callback,
+    build_ai_logs_date_prompt_callback,
+    build_ai_logs_export_callback,
+    build_ai_logs_export_selected_callback,
+    build_ai_logs_list_callback,
+    build_ai_logs_select_clear_callback,
+    build_ai_logs_select_enter_callback,
+    build_ai_logs_select_exit_callback,
+    build_ai_logs_select_page_callback,
+    build_ai_logs_toggle_callback,
+    format_period_short_label,
+)
 from response_buttons import ResponseButton, build_action_callback_data
 
 from .legacy import Content, SubscriptionConfig, SubscriptionPlan, TestConfig, Topic, async_session_maker
@@ -1183,6 +1200,38 @@ def format_ai_log_button(log, max_length: int = 60) -> str:
     return f"{fixed}{provider_prefix}{_truncate_ai_log_model(model, model_limit)}{latency}"
 
 
+def max_ai_logs_list_callback(
+    *,
+    page: int = 0,
+    filter_user_id: int | None = None,
+    period: str = "all",
+    date_from: date | None = None,
+    date_to: date | None = None,
+    request_type: str = "all",
+    status: str = "all",
+    selecting: bool = False,
+) -> str:
+    """Build a MAX AI-logs list callback, preserving MAX's explicit 6-9 part legacy format for presets."""
+    norm_page = max(0, int(page))
+    uid = int(filter_user_id) if filter_user_id else 0
+    rt = request_type if request_type in {"all", "chat", "followup"} else "all"
+    st = status if status in {"all", "success", "error"} else "all"
+    if not selecting and period in VALID_PRESET_PERIODS:
+        if uid:
+            return f"admin_user_ai_logs_{uid}_{norm_page}_{period}_{rt}_{st}"
+        return f"admin_ai_logs_{norm_page}_{period}_{rt}_{st}"
+    return build_ai_logs_list_callback(
+        page=norm_page,
+        filter_user_id=filter_user_id,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
+        request_type=rt,
+        status=st,
+        selecting=selecting,
+    )
+
+
 def admin_ai_logs_keyboard(
     logs: list,
     page: int,
@@ -1191,46 +1240,94 @@ def admin_ai_logs_keyboard(
     period: str = "all",
     request_type: str = "all",
     status: str = "all",
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    selecting: bool = False,
+    selected_ids: Collection[int] = (),
 ) -> list[dict]:
-    period = period if period in {"today", "7d", "30d", "all"} else "all"
+    has_custom_dates = period == "custom" and date_from is not None and date_to is not None
+    effective_period = "custom" if has_custom_dates else (period if period in VALID_PRESET_PERIODS else "all")
+    eff_from = date_from if has_custom_dates else None
+    eff_to = date_to if has_custom_dates else None
     request_type = request_type if request_type in {"all", "chat", "followup"} else "all"
     status = status if status in {"all", "success", "error"} else "all"
+    selected_set = {int(item) for item in (selected_ids or ())}
+    uid = int(filter_user_id) if filter_user_id else 0
     rows: list[list[dict]] = []
 
+    def _list_cb(
+        target_page: int,
+        *,
+        target_period: str = effective_period,
+        target_from: date | None = eff_from,
+        target_to: date | None = eff_to,
+        target_type: str = request_type,
+        target_status: str = status,
+        target_selecting: bool = selecting,
+    ) -> str:
+        return max_ai_logs_list_callback(
+            page=target_page,
+            filter_user_id=filter_user_id,
+            period=target_period,
+            date_from=target_from,
+            date_to=target_to,
+            request_type=target_type,
+            status=target_status,
+            selecting=target_selecting,
+        )
+
     for log in logs:
-        cb = f"admin_ai_log_{log.id}_{page}_{filter_user_id or 0}_{period}_{request_type}_{status}"
-        rows.append([callback_button(format_ai_log_button(log), cb)])
+        if selecting:
+            prefix = "☑️ " if int(log.id) in selected_set else "⬜️ "
+            text = f"{prefix}{format_ai_log_button(log, max_length=57)}"
+            cb = build_ai_logs_toggle_callback(
+                int(log.id),
+                page=page,
+                filter_user_id=filter_user_id,
+                period=effective_period,
+                date_from=eff_from,
+                date_to=eff_to,
+                request_type=request_type,
+                status=status,
+            )
+        else:
+            text = format_ai_log_button(log)
+            if has_custom_dates:
+                cb = build_ai_log_detail_callback(
+                    int(log.id),
+                    page=page,
+                    filter_user_id=filter_user_id,
+                    period="custom",
+                    date_from=eff_from,
+                    date_to=eff_to,
+                    request_type=request_type,
+                    status=status,
+                )
+            else:
+                cb = f"admin_ai_log_{log.id}_{page}_{uid}_{effective_period}_{request_type}_{status}"
+        rows.append([callback_button(text, cb)])
 
     nav_row: list[dict] = []
     if page > 0:
-        prev_cb = (
-            f"admin_user_ai_logs_{filter_user_id}_{page - 1}_{period}_{request_type}_{status}"
-            if filter_user_id
-            else f"admin_ai_logs_{page - 1}_{period}_{request_type}_{status}"
-        )
-        nav_row.append(callback_button("◀️", prev_cb))
+        nav_row.append(callback_button("◀️", _list_cb(page - 1)))
     nav_row.append(callback_button(f"{page + 1}/{total_pages}", "noop"))
     if page < total_pages - 1:
-        next_cb = (
-            f"admin_user_ai_logs_{filter_user_id}_{page + 1}_{period}_{request_type}_{status}"
-            if filter_user_id
-            else f"admin_ai_logs_{page + 1}_{period}_{request_type}_{status}"
-        )
-        nav_row.append(callback_button("▶️", next_cb))
+        nav_row.append(callback_button("▶️", _list_cb(page + 1)))
     if nav_row:
         rows.append(nav_row)
 
     period_labels = (("Сегодня", "today"), ("7 дней", "7d"), ("30 дней", "30d"), ("Все", "all"))
     period_row = []
     for label, val in period_labels:
-        active_prefix = "· " if val == period else ""
-        active_suffix = " ·" if val == period else ""
-        cb = (
-            f"admin_user_ai_logs_{filter_user_id}_0_{val}_{request_type}_{status}"
-            if filter_user_id
-            else f"admin_ai_logs_0_{val}_{request_type}_{status}"
+        active_prefix = "· " if val == effective_period else ""
+        active_suffix = " ·" if val == effective_period else ""
+        period_row.append(
+            callback_button(
+                f"{active_prefix}{label}{active_suffix}",
+                _list_cb(0, target_period=val, target_from=None, target_to=None),
+            )
         )
-        period_row.append(callback_button(f"{active_prefix}{label}{active_suffix}", cb))
     rows.append(period_row)
 
     type_labels = (("Все типы", "all"), ("Обычные", "chat"), ("Догоняющие", "followup"))
@@ -1238,12 +1335,7 @@ def admin_ai_logs_keyboard(
     for label, val in type_labels:
         active_prefix = "· " if val == request_type else ""
         active_suffix = " ·" if val == request_type else ""
-        cb = (
-            f"admin_user_ai_logs_{filter_user_id}_0_{period}_{val}_{status}"
-            if filter_user_id
-            else f"admin_ai_logs_0_{period}_{val}_{status}"
-        )
-        type_row.append(callback_button(f"{active_prefix}{label}{active_suffix}", cb))
+        type_row.append(callback_button(f"{active_prefix}{label}{active_suffix}", _list_cb(0, target_type=val)))
     rows.append(type_row)
 
     status_labels = (("Все статусы", "all"), ("Успешные", "success"), ("Ошибки", "error"))
@@ -1251,22 +1343,116 @@ def admin_ai_logs_keyboard(
     for label, val in status_labels:
         active_prefix = "· " if val == status else ""
         active_suffix = " ·" if val == status else ""
-        cb = (
-            f"admin_user_ai_logs_{filter_user_id}_0_{period}_{request_type}_{val}"
-            if filter_user_id
-            else f"admin_ai_logs_0_{period}_{request_type}_{val}"
-        )
-        status_row.append(callback_button(f"{active_prefix}{label}{active_suffix}", cb))
+        status_row.append(callback_button(f"{active_prefix}{label}{active_suffix}", _list_cb(0, target_status=val)))
     rows.append(status_row)
 
-    rows.append([callback_button(
-        "📦 Скачать пакет логов",
-        f"export_ai_logs_{filter_user_id or 0}_{period}_{request_type}_{status}",
-    )])
+    date_btn_text = f"✅ {format_period_short_label(eff_from, eff_to)}" if has_custom_dates else "📅 Даты"
+    date_btn_cb = build_ai_logs_date_prompt_callback(
+        page=page,
+        filter_user_id=filter_user_id,
+        period=effective_period,
+        date_from=eff_from,
+        date_to=eff_to,
+        request_type=request_type,
+        status=status,
+        selecting=selecting,
+    )
+    if selecting:
+        select_btn_text = "✖️ Отмена выбора"
+        select_btn_cb = build_ai_logs_select_exit_callback(
+            page=page,
+            filter_user_id=filter_user_id,
+            period=effective_period,
+            date_from=eff_from,
+            date_to=eff_to,
+            request_type=request_type,
+            status=status,
+        )
+    else:
+        select_btn_text = "☑️ Выбрать"
+        select_btn_cb = build_ai_logs_select_enter_callback(
+            page=page,
+            filter_user_id=filter_user_id,
+            period=effective_period,
+            date_from=eff_from,
+            date_to=eff_to,
+            request_type=request_type,
+            status=status,
+        )
+    rows.append([callback_button(date_btn_text, date_btn_cb), callback_button(select_btn_text, select_btn_cb)])
+
+    if selecting:
+        sel_actions: list[dict] = []
+        if logs:
+            all_page_selected = all(int(log.id) in selected_set for log in logs)
+            sel_actions.append(
+                callback_button(
+                    "☐ Снять стр." if all_page_selected else "☑️ Выбрать стр.",
+                    build_ai_logs_select_page_callback(
+                        page=page,
+                        filter_user_id=filter_user_id,
+                        period=effective_period,
+                        date_from=eff_from,
+                        date_to=eff_to,
+                        request_type=request_type,
+                        status=status,
+                    ),
+                )
+            )
+        if selected_set:
+            sel_actions.append(
+                callback_button(
+                    "🗑 Очистить",
+                    build_ai_logs_select_clear_callback(
+                        page=page,
+                        filter_user_id=filter_user_id,
+                        period=effective_period,
+                        date_from=eff_from,
+                        date_to=eff_to,
+                        request_type=request_type,
+                        status=status,
+                    ),
+                )
+            )
+        if sel_actions:
+            rows.append(sel_actions)
+        rows.append([
+            callback_button(
+                f"📦 Скачать выбранные ({len(selected_set)})",
+                build_ai_logs_export_selected_callback(filter_user_id=filter_user_id),
+            )
+        ])
+    else:
+        export_cb = (
+            build_ai_logs_export_callback(
+                filter_user_id=filter_user_id,
+                period="custom",
+                date_from=eff_from,
+                date_to=eff_to,
+                request_type=request_type,
+                status=status,
+            )
+            if has_custom_dates
+            else f"export_ai_logs_{uid}_{effective_period}_{request_type}_{status}"
+        )
+        rows.append([callback_button("📦 Скачать пакет логов", export_cb)])
 
     back_cb = f"view_client_{filter_user_id}" if filter_user_id else "admin_ai_settings"
     rows.append([callback_button("⬅️ Назад", back_cb)])
 
+    return inline_keyboard(rows)
+
+
+def admin_ai_logs_date_prompt_keyboard(
+    *,
+    has_custom_dates: bool = False,
+    back_callback: str = AI_LOGS_DATE_CANCEL_CALLBACK,
+    reset_callback: str = AI_LOGS_DATE_RESET_CALLBACK,
+) -> list[dict]:
+    rows: list[list[dict]] = []
+    if has_custom_dates:
+        rows.append([callback_button("🔄 Сбросить даты", reset_callback)])
+    rows.append([callback_button("⬅️ Назад к логам", back_callback)])
     return inline_keyboard(rows)
 
 
@@ -1277,13 +1463,27 @@ def admin_ai_log_detail_keyboard(
     period: str = "all",
     request_type: str = "all",
     status: str = "all",
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
 ) -> list[dict]:
-    status_suffix = f"_{status}" if status != "all" else ""
-    back_cb = (
-        f"admin_user_ai_logs_{filter_user_id}_{page}_{period}_{request_type}{status_suffix}"
-        if filter_user_id
-        else f"admin_ai_logs_{page}_{period}_{request_type}{status_suffix}"
-    )
+    if period == "custom" and date_from is not None and date_to is not None:
+        back_cb = build_ai_logs_list_callback(
+            page=page,
+            filter_user_id=filter_user_id,
+            period="custom",
+            date_from=date_from,
+            date_to=date_to,
+            request_type=request_type,
+            status=status,
+        )
+    else:
+        status_suffix = f"_{status}" if status != "all" else ""
+        back_cb = (
+            f"admin_user_ai_logs_{filter_user_id}_{page}_{period}_{request_type}{status_suffix}"
+            if filter_user_id
+            else f"admin_ai_logs_{page}_{period}_{request_type}{status_suffix}"
+        )
     return inline_keyboard(
         [
             [callback_button("📄 Скачать .txt файл лога", f"admin_ai_log_file_{log_id}")],

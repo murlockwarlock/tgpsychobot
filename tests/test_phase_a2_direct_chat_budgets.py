@@ -195,7 +195,9 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             captured.append(kwargs)
             return mock_msg
 
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         mock_client.messages.create.side_effect = fake_create
+        attach_anthropic_stream(mock_client)
 
         with patch.object(ai_integration.anthropic, "AsyncAnthropic", return_value=mock_client):
             resp = await ai_integration.generate_response(user_id=7001, user_prompt="Вопрос к Claude TG")
@@ -203,7 +205,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(captured), 1)
         wire_payload = captured[0]
-        self.assertEqual(wire_payload["max_tokens"], 16384)
+        self.assertEqual(wire_payload["max_tokens"], 128000)
         self.assertEqual(wire_payload["max_tokens"], CLAUDE_CHAT_MAX_TOKENS)
         self.assertNotIn("max_completion_tokens", wire_payload)
 
@@ -212,7 +214,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             log_entry = await session.scalar(select(AILog).where(AILog.platform == "telegram").order_by(AILog.id.desc()))
             self.assertIsNotNone(log_entry)
             parsed = json.loads(log_entry.request_payload)
-            self.assertEqual(parsed["payload"]["max_tokens"], 16384)
+            self.assertEqual(parsed["payload"]["max_tokens"], 128000)
             self.assertNotIn("max_completion_tokens", parsed["payload"])
 
     # -------------------------------------------------------------------------
@@ -233,13 +235,14 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             resp.content = [part]
             return resp
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_create):
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages(side_effect=fake_create):
             resp = await max_ai.get_ai_response(7001, "Вопрос к Claude MAX", track_user_activity=True)
             self.assertEqual(resp, "MAX Claude OK")
 
         self.assertEqual(len(captured), 1)
         wire_payload = captured[0]
-        self.assertEqual(wire_payload["max_tokens"], 16384)
+        self.assertEqual(wire_payload["max_tokens"], 128000)
         self.assertEqual(wire_payload["max_tokens"], CLAUDE_CHAT_MAX_TOKENS)
         self.assertNotIn("max_completion_tokens", wire_payload)
 
@@ -248,7 +251,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             log_entry = await session.scalar(select(AILog).where(AILog.platform == "max").order_by(AILog.id.desc()))
             self.assertIsNotNone(log_entry)
             parsed = json.loads(log_entry.request_payload)
-            self.assertEqual(parsed["payload"]["max_tokens"], 16384)
+            self.assertEqual(parsed["payload"]["max_tokens"], 128000)
             self.assertNotIn("max_completion_tokens", parsed["payload"])
 
     # -------------------------------------------------------------------------
@@ -335,10 +338,10 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
     # 7, 8, 9: Provider-Specific Field Discipline Confirmed Above (and explicit tests)
     # -------------------------------------------------------------------------
     def test_provider_budget_constants(self):
-        self.assertEqual(OPENAI_CHAT_MAX_TOKENS, 16384)
-        self.assertEqual(CLAUDE_CHAT_MAX_TOKENS, 16384)
-        self.assertEqual(GEMINI_CHAT_MAX_TOKENS, 16384)
-        self.assertEqual(DEEPSEEK_CHAT_MAX_TOKENS, 65536)
+        self.assertEqual(OPENAI_CHAT_MAX_TOKENS, 128000)
+        self.assertEqual(CLAUDE_CHAT_MAX_TOKENS, 128000)
+        self.assertEqual(GEMINI_CHAT_MAX_TOKENS, 65536)
+        self.assertEqual(DEEPSEEK_CHAT_MAX_TOKENS, 393216)
 
     # -------------------------------------------------------------------------
     # 10. Telegram Fallback -> OpenAI (Auto leaves the output override unset)
@@ -360,8 +363,9 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             captured_fallback.append(kwargs)
             return FakeSDKCompletion(choices=[FakeSDKChoice(message=FakeSDKMessage(content="Fallback OpenAI OK"))])
 
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
         with (
-            patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude_fail),
+            patch_anthropic_messages(side_effect=fake_claude_fail),
             patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=fake_openai_fallback),
         ):
             resp = await ai_integration.generate_response(user_id=7001, user_prompt="Тест фолбэк на OpenAI TG")
@@ -397,7 +401,9 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             captured_fallback.append(kwargs)
             return mock_msg
 
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         mock_client.messages.create.side_effect = fake_claude_fallback
+        attach_anthropic_stream(mock_client)
 
         with (
             patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=fake_openai_fail),
@@ -407,7 +413,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp, "Fallback Claude OK")
 
         self.assertEqual(len(captured_fallback), 1)
-        self.assertEqual(captured_fallback[0]["max_tokens"], 16384)
+        self.assertEqual(captured_fallback[0]["max_tokens"], 128000)
         self.assertNotIn("max_completion_tokens", captured_fallback[0])
 
     # -------------------------------------------------------------------------
@@ -470,8 +476,9 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             captured_fallback.append(kwargs)
             return FakeSDKCompletion(choices=[FakeSDKChoice(message=FakeSDKMessage(content="MAX Fallback OpenAI OK"))])
 
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
         with (
-            patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude_fail),
+            patch_anthropic_messages(side_effect=fake_claude_fail),
             patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=fake_openai_fallback),
         ):
             resp = await max_ai.get_ai_response(7001, "Тест фолбэк на OpenAI MAX", track_user_activity=True)
@@ -505,15 +512,16 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             resp.content = [part]
             return resp
 
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
         with (
             patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=fake_openai_fail),
-            patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude_fallback),
+            patch_anthropic_messages(side_effect=fake_claude_fallback),
         ):
             resp = await max_ai.get_ai_response(7001, "Тест фолбэк на Claude MAX", track_user_activity=True)
             self.assertEqual(resp, "MAX Fallback Claude OK")
 
         self.assertEqual(len(captured_fallback), 1)
-        self.assertEqual(captured_fallback[0]["max_tokens"], 16384)
+        self.assertEqual(captured_fallback[0]["max_tokens"], 128000)
         self.assertNotIn("max_completion_tokens", captured_fallback[0])
 
     # -------------------------------------------------------------------------
@@ -611,7 +619,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             resp = await ai_integration.generate_response(user_id=7001, user_prompt="Вопрос к KIE")
             self.assertEqual(resp, "KIE OK")
 
-        self.assertEqual(captured[0]["json"]["max_tokens"], 4096)
+        self.assertNotIn("max_tokens", captured[0]["json"])
 
     # -------------------------------------------------------------------------
     # 20, 21, 22. Telegram Vision Remains 4096
@@ -633,7 +641,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             resp = await ai_integration.analyze_image_content(b"fake_image", prompt="Describe")
             self.assertEqual(resp, "TG V OpenAI OK")
 
-        self.assertEqual(captured_tg_v_openai[0]["max_completion_tokens"], 16384)
+        self.assertEqual(captured_tg_v_openai[0]["max_completion_tokens"], 128000)
 
         # Telegram Claude Vision: 16384
         mock_client = AsyncMock()
@@ -648,7 +656,9 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             captured_tg_v_claude.append(kwargs)
             return mock_msg
 
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         mock_client.messages.create.side_effect = fake_v_claude
+        attach_anthropic_stream(mock_client)
 
         with patch.object(ai_integration.anthropic, "AsyncAnthropic", return_value=mock_client):
             resp = await ai_integration._call_claude_vision(
@@ -659,7 +669,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp, "TG V Claude OK")
 
-        self.assertEqual(captured_tg_v_claude[0]["max_tokens"], 16384)
+        self.assertEqual(captured_tg_v_claude[0]["max_tokens"], 128000)
 
         # Telegram Gemini Vision: 16384
         captured_tg_v_gemini = []
@@ -686,7 +696,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp, "TG V Gemini OK")
 
-        self.assertEqual(captured_tg_v_gemini[0]["json"]["generationConfig"]["maxOutputTokens"], 16384)
+        self.assertEqual(captured_tg_v_gemini[0]["json"]["generationConfig"]["maxOutputTokens"], 65536)
 
     # -------------------------------------------------------------------------
     # 23, 24, 25. MAX Direct Vision is 16384 (A3)
@@ -709,7 +719,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp, "MAX V OpenAI OK")
 
-        self.assertEqual(captured_max_v_openai[0]["max_completion_tokens"], 16384)
+        self.assertEqual(captured_max_v_openai[0]["max_completion_tokens"], 128000)
 
         # MAX Claude Vision: 16384
         captured_max_v_claude = []
@@ -721,7 +731,8 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             resp.content = [part]
             return resp
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_v_claude):
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages(side_effect=fake_v_claude):
             resp = await max_ai._analyze_claude(
                 api_key="sk-test",
                 model="claude-sonnet-5",
@@ -732,7 +743,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp, "MAX V Claude OK")
 
-        self.assertEqual(captured_max_v_claude[0]["max_tokens"], 16384)
+        self.assertEqual(captured_max_v_claude[0]["max_tokens"], 128000)
 
         # MAX Gemini Vision: 16384
         captured_max_v_gemini = []
@@ -757,7 +768,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resp, "MAX V Gemini OK")
 
-        self.assertEqual(captured_max_v_gemini[0]["json"]["generationConfig"]["maxOutputTokens"], 16384)
+        self.assertEqual(captured_max_v_gemini[0]["json"]["generationConfig"]["maxOutputTokens"], 65536)
 
     # -------------------------------------------------------------------------
     # 26, 27, 28. request_capture & AILog Schemas Unchanged & Value Reflection
@@ -913,7 +924,7 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp, "Default OK")
 
         self.assertEqual(len(captured), 1)
-        self.assertEqual(captured[0]["max_completion_tokens"], 4096)
+        self.assertNotIn("max_completion_tokens", captured[0])
 
     # -------------------------------------------------------------------------
     # 33. request_capture Reflects Final Successful Attempt Only (no failed attempt leakage)
@@ -940,7 +951,9 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
         async def fake_claude_success(**kwargs):
             return mock_msg
 
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         mock_client.messages.create.side_effect = fake_claude_success
+        attach_anthropic_stream(mock_client)
 
         with (
             patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=fake_openai_fail),
@@ -959,5 +972,5 @@ class PhaseA2DirectChatBudgetsTests(unittest.IsolatedAsyncioTestCase):
             parsed = json.loads(log_entry.request_payload)
             self.assertEqual(parsed["provider"], "Claude")
             self.assertEqual(parsed["endpoint"], "https://api.anthropic.com/v1/messages")
-            self.assertEqual(parsed["payload"]["max_tokens"], 16384)
+            self.assertEqual(parsed["payload"]["max_tokens"], 128000)
             self.assertNotIn("max_completion_tokens", parsed["payload"])

@@ -63,8 +63,9 @@ class _MockAnthropicClient:
     response_content = "Mocked Claude response"
 
     def __init__(self, api_key=None, **kwargs):
+        from tests.anthropic_stream_helpers import make_stream_callable
         self.api_key = api_key
-        self.messages = SimpleNamespace(create=self._create)
+        self.messages = SimpleNamespace(create=self._create, stream=make_stream_callable(self._create))
 
     async def _create(self, **kwargs):
         _MockAnthropicClient.calls.append({"kwargs": kwargs, "api_key": self.api_key})
@@ -1004,7 +1005,7 @@ async def test_max_claude_request_payload_shape_and_sanitized(monkeypatch):
     assert parsed["provider"] == "Claude"
     assert parsed["endpoint"] == "https://api.anthropic.com/v1/messages"
     assert parsed["payload"]["model"] == "claude-sonnet-5"
-    assert parsed["payload"]["max_tokens"] == 16384
+    assert parsed["payload"]["max_tokens"] == 128000
     assert isinstance(parsed["payload"]["system"], list)
     assert any("Ты мудрый терапевт" in block.get("text", "") for block in parsed["payload"]["system"])
     assert parsed["payload"]["messages"][-1] == {"role": "user", "content": "Вопрос к Клоду"}

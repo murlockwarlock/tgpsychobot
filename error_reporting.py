@@ -2823,7 +2823,7 @@ async def send_output_budget_exhausted_alert(
     )
 
     safe_finish = str(finish_reason or "length").strip().lower()
-    if safe_finish not in {"length", "max_tokens", "token_limit", "context_length", "model_context_limit"}:
+    if safe_finish not in {"length", "max_tokens", "max_output_tokens", "token_limit", "context_length", "model_context_limit"}:
         safe_finish = "length"
 
     safe_vis_len = int(visible_content_length) if str(visible_content_length).isdigit() else 0

@@ -49,12 +49,28 @@ DEEPSEEK_LEGACY_MODELS = (
     "deepseek-reasoner",
     "deepseek-coder",
 )
-DEEPSEEK_CHAT_MAX_TOKENS = 65536
+DEEPSEEK_CHAT_MAX_TOKENS = 393216
 DEEPSEEK_REASONING_MAX_TOKENS = 393216
-OPENAI_CHAT_MAX_TOKENS = 16384
-CLAUDE_CHAT_MAX_TOKENS = 16384
-GEMINI_CHAT_MAX_TOKENS = 16384
-KIE_CHAT_MAX_TOKENS = 4096
+OPENAI_CHAT_MAX_TOKENS = 128000
+CLAUDE_CHAT_MAX_TOKENS = 128000
+CLAUDE_HAIKU_4_5_MAX_TOKENS = 64000
+CLAUDE_NONSTREAMING_MAX_TOKENS = 21333
+CLAUDE_MODEL_MAX_TOKENS: dict[str, int] = {
+    "claude-sonnet-5": 128000,
+    "claude-opus-5": 128000,
+    "claude-haiku-4-5-20251001": CLAUDE_HAIKU_4_5_MAX_TOKENS,
+    "claude-haiku-4-5": CLAUDE_HAIKU_4_5_MAX_TOKENS,
+}
+GEMINI_CHAT_MAX_TOKENS = 65536
+KIE_CHAT_MODEL_MAX_TOKENS: dict[str, int] = {
+    "gemini-3-flash": GEMINI_CHAT_MAX_TOKENS,
+    "gemini-2.5-flash": GEMINI_CHAT_MAX_TOKENS,
+    "gemini-3-7-flash": GEMINI_CHAT_MAX_TOKENS,
+    "claude-haiku-4-5": CLAUDE_HAIKU_4_5_MAX_TOKENS,
+    "gpt-5-6-luna": OPENAI_CHAT_MAX_TOKENS,
+    "grok-4-3": 1000000,
+}
+KIE_CHAT_MAX_TOKENS = GEMINI_CHAT_MAX_TOKENS
 PERPLEXITY_CHAT_MAX_TOKENS = 128000
 DEEPGRAM_TRANSCRIPTION_MODELS = (
     "nova-3",
@@ -62,11 +78,11 @@ DEEPGRAM_TRANSCRIPTION_MODELS = (
 )
 DEEPGRAM_DEFAULT_MODEL = "nova-3"
 PERPLEXITY_MODE_OUTPUT_LIMITS = {
-    "fast": 8192,
-    "low": 32768,
-    "medium": 128000,
-    "high": 128000,
-    "xhigh": 128000,
+    "fast": PERPLEXITY_CHAT_MAX_TOKENS,
+    "low": PERPLEXITY_CHAT_MAX_TOKENS,
+    "medium": PERPLEXITY_CHAT_MAX_TOKENS,
+    "high": PERPLEXITY_CHAT_MAX_TOKENS,
+    "xhigh": PERPLEXITY_CHAT_MAX_TOKENS,
 }
 PERPLEXITY_MODE_INFO = {
     "fast": {
@@ -1147,27 +1163,33 @@ def get_default_model(provider: str | None, channel: str = "chat") -> str:
 
 def get_chat_output_token_limit(provider: str | None, model: str | None, reasoning_effort: str | None = None) -> int:
     p_name = canonical_provider_name(provider)
+    normalized_model = (model or "").strip()
     if p_name == PROVIDER_DEEPSEEK:
-        mode = str(reasoning_effort).strip().lower() if reasoning_effort is not None else ""
-        if mode in {"auto", "low", "high", "max"}:
-            return DEEPSEEK_REASONING_MAX_TOKENS
-        return DEEPSEEK_CHAT_MAX_TOKENS
+        return DEEPSEEK_REASONING_MAX_TOKENS
     if p_name == PROVIDER_OPENAI:
         return OPENAI_CHAT_MAX_TOKENS
     if p_name == PROVIDER_CLAUDE:
+        if normalized_model in CLAUDE_MODEL_MAX_TOKENS:
+            return CLAUDE_MODEL_MAX_TOKENS[normalized_model]
+        if normalized_model.startswith("claude-haiku-4-5"):
+            return CLAUDE_HAIKU_4_5_MAX_TOKENS
         return CLAUDE_CHAT_MAX_TOKENS
     if p_name == PROVIDER_GEMINI:
         return GEMINI_CHAT_MAX_TOKENS
     if p_name == PROVIDER_KIE:
+        if normalized_model in KIE_CHAT_MODEL_MAX_TOKENS:
+            return KIE_CHAT_MODEL_MAX_TOKENS[normalized_model]
         return KIE_CHAT_MAX_TOKENS
     if p_name == PROVIDER_OPENROUTER:
-        spec = OPENROUTER_MODEL_SPECS.get((model or "").strip())
+        spec = OPENROUTER_MODEL_SPECS.get(normalized_model)
         return spec.output_limit if spec else max(spec.output_limit for spec in OPENROUTER_MODEL_SPECS.values())
     if p_name == PROVIDER_PERPLEXITY:
-        if is_perplexity_preset(model):
-            return PERPLEXITY_MODE_OUTPUT_LIMITS.get((model or "").strip(), PERPLEXITY_CHAT_MAX_TOKENS)
-        if (model or "").startswith("anthropic/"):
-            return 8192
+        if is_perplexity_preset(normalized_model):
+            return PERPLEXITY_MODE_OUTPUT_LIMITS.get(normalized_model, PERPLEXITY_CHAT_MAX_TOKENS)
+        if normalized_model.startswith("anthropic/"):
+            anthropic_slug = normalized_model.split("/", 1)[1].lower()
+            if anthropic_slug.startswith(("claude-haiku-4-5", "claude-haiku-4.5")):
+                return CLAUDE_HAIKU_4_5_MAX_TOKENS
         return PERPLEXITY_CHAT_MAX_TOKENS
     return 4096
 
@@ -1176,8 +1198,9 @@ def effective_chat_output_tokens(
     provider: str | None,
     model: str | None,
     configured_value: int | None,
+    reasoning_effort: str | None = None,
 ) -> int:
-    limit = get_chat_output_token_limit(provider, model)
+    limit = get_chat_output_token_limit(provider, model, reasoning_effort)
     try:
         value = int(configured_value) if configured_value is not None else None
     except (TypeError, ValueError):
@@ -1191,6 +1214,7 @@ def validate_chat_output_tokens(
     provider: str | None,
     model: str | None,
     value: int | str | None,
+    reasoning_effort: str | None = None,
 ) -> int | None:
     if value is None:
         return None
@@ -1200,7 +1224,7 @@ def validate_chat_output_tokens(
         raise ValueError("Введите целое число токенов.") from exc
     if parsed < 1:
         raise ValueError("Минимальное значение — 1 токен.")
-    limit = get_chat_output_token_limit(provider, model)
+    limit = get_chat_output_token_limit(provider, model, reasoning_effort)
     if parsed > limit:
         raise ValueError(f"Для выбранной модели максимальное значение — {limit} токенов.")
     return parsed
@@ -1329,17 +1353,17 @@ def inspect_deepseek_response(
 # 8. VISION TOKEN BUDGETS (SINGLE SOURCE OF TRUTH)
 # ==========================================
 
-KIE_VISION_INITIAL_MAX_TOKENS: int = 4096
-DIRECT_VISION_MAX_TOKENS: int = 16384
+KIE_VISION_INITIAL_MAX_TOKENS: int = KIE_CHAT_MAX_TOKENS
+DIRECT_VISION_MAX_TOKENS: int = OPENAI_CHAT_MAX_TOKENS
 
 
 def get_provider_vision_max_tokens(provider: str | None, model: str | None = None) -> int:
-    """Return max token budget for vision requests by provider."""
+    """Return max token budget for vision requests by provider and model."""
     p_name = canonical_provider_name(provider)
     if p_name == PROVIDER_KIE:
-        return KIE_VISION_INITIAL_MAX_TOKENS
+        return get_chat_output_token_limit(PROVIDER_KIE, model)
     if p_name in (PROVIDER_OPENAI, PROVIDER_CLAUDE, PROVIDER_GEMINI, PROVIDER_DEEPSEEK):
-        return DIRECT_VISION_MAX_TOKENS
+        return get_chat_output_token_limit(p_name, model)
     if p_name == PROVIDER_OPENROUTER:
         spec = OPENROUTER_MODEL_SPECS.get((model or "").strip())
         if not spec or not spec.vision:

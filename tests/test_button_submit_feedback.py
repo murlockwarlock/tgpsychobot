@@ -381,6 +381,7 @@ async def test_topic_prompt_back_returns_to_topic_editor_menu(monkeypatch):
         chat_id=42,
         message_id=314,
         topic_id=17,
+        page=0,
     )
     callback.answer.assert_awaited_once_with()
 

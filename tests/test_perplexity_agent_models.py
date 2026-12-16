@@ -1371,7 +1371,7 @@ async def test_telegram_journey_a_to_ya_to_a(session_factory, monkeypatch, init_
 
     # Set up memory db and session maker in handlers
     monkeypatch.setattr(handlers, "async_session_maker", session_factory)
-    monkeypatch.setattr(handlers, "is_admin", lambda user_id: True)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     session = ValidatingTelegramSession()
     bot = Bot(token="123456:TEST_BOT_TOKEN", session=session)
@@ -1721,7 +1721,7 @@ async def test_real_stale_callback_journey(session_factory, monkeypatch, init_ai
     import handlers
 
     monkeypatch.setattr(handlers, "async_session_maker", session_factory)
-    monkeypatch.setattr(handlers, "is_admin", lambda user_id: True)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     session = ValidatingTelegramSession()
     bot = Bot(token="123456:TEST_BOT_TOKEN", session=session)
@@ -1965,7 +1965,7 @@ async def test_runtime_v1_agent_request_proof():
         assert req_direct["body"]["model"] == "anthropic/claude-sonnet-4-6"
         assert req_direct["body"]["tools"] == [{"type": "web_search"}], "Direct models MUST explicitly include web_search tool"
         assert req_direct["body"]["tool_choice"] == {"type": "web_search"}, "Direct models MUST force tool_choice for web_search"
-        assert req_direct["body"]["max_output_tokens"] == 8192, "Anthropic models via Perplexity must have max_output_tokens=8192"
+        assert "max_output_tokens" not in req_direct["body"], "Perplexity /v1/agent makes max_output_tokens optional for Anthropic models too"
         assert "preset" not in req_direct["body"], "Pure direct model request must not contain preset"
         assert "Answer generated with anthropic/claude-sonnet-4-6 [1]" in res_direct
         assert "https://example.com/quantum-teleportation" in res_direct
@@ -1984,7 +1984,7 @@ async def test_fallback_direct_models_full_journey_telegram_and_max(session_fact
 
     monkeypatch.setattr(handlers, "async_session_maker", session_factory)
     monkeypatch.setattr(ai_integration, "async_session_maker", session_factory)
-    monkeypatch.setattr(handlers, "is_admin", lambda user_id: True)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     session = ValidatingTelegramSession()
     bot = Bot(token="123456:TEST_BOT_TOKEN", session=session)
@@ -2411,7 +2411,7 @@ async def test_main_provider_admin_to_runtime_user_journey(session_factory, monk
 
     monkeypatch.setattr(handlers, "async_session_maker", session_factory)
     monkeypatch.setattr(ai_integration, "async_session_maker", session_factory)
-    monkeypatch.setattr(handlers, "is_admin", lambda user_id: True)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     session = ValidatingTelegramSession()
     bot = Bot(token="123456:TEST_BOT_TOKEN", session=session)

@@ -15,6 +15,28 @@ from datetime import timezone, timedelta, date
 from mailing_utils import MAILING_AUDIENCE_LABELS, get_mailing_status_label, is_birthday_mailing
 from memory_mode import memory_mode_label
 from time_helpers import format_msk, to_msk
+from topic_navigation import (
+    append_topic_page,
+    normalize_topic_page,
+    topic_edit_callback,
+    topic_languages_callback,
+    topic_list_callback,
+)
+from ai_log_export import (
+    AI_LOGS_DATE_CANCEL_CALLBACK,
+    AI_LOGS_DATE_RESET_CALLBACK,
+    build_ai_log_detail_callback,
+    build_ai_logs_date_prompt_callback,
+    build_ai_logs_export_callback,
+    build_ai_logs_export_selected_callback,
+    build_ai_logs_list_callback,
+    build_ai_logs_select_clear_callback,
+    build_ai_logs_select_enter_callback,
+    build_ai_logs_select_exit_callback,
+    build_ai_logs_select_page_callback,
+    build_ai_logs_toggle_callback,
+    format_period_short_label,
+)
 from provider_models import (
     build_reasoning_callback_token,
     build_telegram_model_callback_data,
@@ -1228,11 +1250,12 @@ def select_topic_keyboard(topics: list, current_topic_id: int | None, locale: st
 
 
 def topics_admin_list_keyboard(topics: list, page: int, total_pages: int, config):
+    page = normalize_topic_page(page)
     builder = InlineKeyboardBuilder()
     for topic in topics:
         status = "🔒" if getattr(topic, 'admin_only', False) else ("🟢" if topic.is_active else "⚪️")
         builder.row(
-            InlineKeyboardButton(text=f"{status} {admin_label('topic', topic, 'name')}"[:64], callback_data=f"edit_topic_{topic.id}"),
+            InlineKeyboardButton(text=f"{status} {admin_label('topic', topic, 'name')}"[:64], callback_data=topic_edit_callback(topic.id, page)),
             InlineKeyboardButton(text="⬆️", callback_data=f"move_topic_up_{topic.id}_{page}"),
             InlineKeyboardButton(text="⬇️", callback_data=f"move_topic_down_{topic.id}_{page}")
         )
@@ -1248,18 +1271,29 @@ def topics_admin_list_keyboard(topics: list, page: int, total_pages: int, config
         if nav_buttons:
             builder.row(*nav_buttons)
 
-    builder.row(InlineKeyboardButton(text="➕ Создать новую тему", callback_data="create_topic"))
+    builder.row(InlineKeyboardButton(text="➕ Создать новую тему", callback_data=append_topic_page("create_topic", page)))
     status_text = "✅ Включены у всех" if config.topics_enabled else "❌ Выключены у всех"
-    builder.row(InlineKeyboardButton(text=f"Темы диалогов: {status_text}", callback_data="admin_toggle_topics"))
+    builder.row(InlineKeyboardButton(text=f"Темы диалогов: {status_text}", callback_data=append_topic_page("admin_toggle_topics", page)))
     topics_pos = "⬆️ Сверху" if config.topics_btn_on_top else "⬇️ В списке"
-    builder.row(InlineKeyboardButton(text=f"Кнопка тем: {topics_pos}", callback_data="admin_toggle_topics_on_top"))
+    builder.row(InlineKeyboardButton(text=f"Кнопка тем: {topics_pos}", callback_data=append_topic_page("admin_toggle_topics_on_top", page)))
     builder.row(InlineKeyboardButton(text=f"Название кнопки тем: {admin_label('subscription_config', config, 'topics_btn_name')}"[:64],
-                                     callback_data="admin_rename_topics_btn"))
+                                     callback_data=append_topic_page("admin_rename_topics_btn", page)))
     builder.row(InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admin_panel"))
     return builder.as_markup()
 
 
-def edit_topic_keyboard(topic_id: int, is_active: bool, in_menu: bool = False, in_list: bool = True, admin_only: bool = False, auto_start: bool = False):
+def edit_topic_keyboard(
+    topic_id: int,
+    is_active: bool,
+    in_menu: bool = False,
+    in_list: bool = True,
+    admin_only: bool = False,
+    auto_start: bool = False,
+    *,
+    page: int = 0,
+    show_languages: bool = False,
+):
+    page = normalize_topic_page(page)
     builder = InlineKeyboardBuilder()
     status_text = "⚪️ Сделать неактивной" if is_active else "🟢 Сделать активной"
     admin_only_text = "🔒 Только для админов: ВКЛ" if admin_only else "🔓 Только для админов: ВЫКЛ"
@@ -1267,64 +1301,68 @@ def edit_topic_keyboard(topic_id: int, is_active: bool, in_menu: bool = False, i
     list_text = "❌ Убрать из списка" if in_list else "✅ Показать в списке"
     auto_start_text = "▶️ Начинать диалог сразу: ВКЛ" if auto_start else "⏸️ Начинать диалог сразу: ВЫКЛ"
 
-    builder.button(text="✏️ Название", callback_data=f"edit_topic_name_{topic_id}")
-    builder.button(text=status_text, callback_data=f"toggle_topic_activity_{topic_id}")
-    builder.button(text=admin_only_text, callback_data=f"toggle_topic_admin_only_{topic_id}")
-    builder.button(text=menu_text, callback_data=f"toggle_topic_display_menu_{topic_id}")
-    builder.button(text=list_text, callback_data=f"toggle_topic_display_list_{topic_id}")
-    builder.button(text=auto_start_text, callback_data=f"toggle_topic_auto_start_{topic_id}")
+    builder.button(text="✏️ Название", callback_data=append_topic_page(f"edit_topic_name_{topic_id}", page))
+    if show_languages:
+        builder.button(text="🌐 Редактировать языки", callback_data=topic_languages_callback(topic_id, "ru", page))
+    builder.button(text=status_text, callback_data=append_topic_page(f"toggle_topic_activity_{topic_id}", page))
+    builder.button(text=admin_only_text, callback_data=append_topic_page(f"toggle_topic_admin_only_{topic_id}", page))
+    builder.button(text=menu_text, callback_data=append_topic_page(f"toggle_topic_display_menu_{topic_id}", page))
+    builder.button(text=list_text, callback_data=append_topic_page(f"toggle_topic_display_list_{topic_id}", page))
+    builder.button(text=auto_start_text, callback_data=append_topic_page(f"toggle_topic_auto_start_{topic_id}", page))
 
-    builder.button(text="📝 Системный промпт", callback_data=f"edit_topic_prompt_{topic_id}")
-    builder.button(text="🎲 Случайные фразы", callback_data=f"topic_random_phrases_{topic_id}")
+    builder.button(text="📝 Системный промпт", callback_data=append_topic_page(f"edit_topic_prompt_{topic_id}", page))
+    builder.button(text="🎲 Случайные фразы", callback_data=append_topic_page(f"topic_random_phrases_{topic_id}", page))
 
-    builder.button(text="💬 Приветственное сообщение", callback_data=f"edit_topic_intro_{topic_id}")
-    builder.button(text="🔘 Название кнопки действия", callback_data=f"edit_topic_btn_text_{topic_id}")
-    builder.button(text="📩 Текст кнопки действия", callback_data=f"edit_topic_btn_payload_{topic_id}")
-    builder.button(text="🗑️ Удалить кнопку действия", callback_data=f"clear_topic_btn_{topic_id}")
+    builder.button(text="💬 Приветственное сообщение", callback_data=append_topic_page(f"edit_topic_intro_{topic_id}", page))
+    builder.button(text="🔘 Название кнопки действия", callback_data=append_topic_page(f"edit_topic_btn_text_{topic_id}", page))
+    builder.button(text="📩 Текст кнопки действия", callback_data=append_topic_page(f"edit_topic_btn_payload_{topic_id}", page))
+    builder.button(text="🗑️ Удалить кнопку действия", callback_data=append_topic_page(f"clear_topic_btn_{topic_id}", page))
 
-    builder.button(text="📎 Привязать файлы БЗ", callback_data=f"assign_kb_topic_{topic_id}_page_0")
+    builder.button(text="📎 Привязать файлы БЗ", callback_data=append_topic_page(f"assign_kb_topic_{topic_id}_page_0", page))
 
-    builder.button(text="🎨 Привязать коллекции", callback_data=f"assign_coll_topic_{topic_id}_page_0")
+    builder.button(text="🎨 Привязать коллекции", callback_data=append_topic_page(f"assign_coll_topic_{topic_id}_page_0", page))
 
-    builder.button(text="⚡ Обработчики событий", callback_data=f"topic_automation_handlers_{topic_id}")
-    builder.button(text="💬 Догоняющие сообщения", callback_data=f"topic_followup_campaigns_{topic_id}")
-    builder.button(text="📊 Статистика этапов", callback_data=f"topic_automation_stats_{topic_id}")
+    builder.button(text="⚡ Обработчики событий", callback_data=append_topic_page(f"topic_automation_handlers_{topic_id}", page))
+    builder.button(text="💬 Догоняющие сообщения", callback_data=append_topic_page(f"topic_followup_campaigns_{topic_id}", page))
+    builder.button(text="📊 Статистика этапов", callback_data=append_topic_page(f"topic_automation_stats_{topic_id}", page))
 
-    builder.button(text="🗑️ Удалить тему", callback_data=f"delete_topic_{topic_id}")
-    builder.button(text="⬅️ К списку тем", callback_data="admin_topics_page_0")
+    builder.button(text="🗑️ Удалить тему", callback_data=append_topic_page(f"delete_topic_{topic_id}", page))
+    builder.button(text="⬅️ К списку тем", callback_data=topic_list_callback(page))
 
     builder.adjust(1)
     return builder.as_markup()
 
 
-def confirm_delete_topic_keyboard(topic_id: int):
+def confirm_delete_topic_keyboard(topic_id: int, page: int = 0):
+    page = normalize_topic_page(page)
     builder = InlineKeyboardBuilder()
-    builder.button(text="✅ Да, удалить тему", callback_data=f"confirm_delete_topic_{topic_id}")
-    builder.button(text="❌ Отмена", callback_data=f"edit_topic_{topic_id}")
+    builder.button(text="✅ Да, удалить тему", callback_data=append_topic_page(f"confirm_delete_topic_{topic_id}", page))
+    builder.button(text="❌ Отмена", callback_data=topic_edit_callback(topic_id, page))
     return builder.as_markup()
 
 
-def assign_kb_to_topic_keyboard(topic_id: int, all_files: list, assigned_file_ids: set, page: int, total_pages: int):
+def assign_kb_to_topic_keyboard(topic_id: int, all_files: list, assigned_file_ids: set, page: int, total_pages: int, *, topic_page: int = 0):
+    topic_page = normalize_topic_page(topic_page)
     builder = InlineKeyboardBuilder()
     for file in all_files:
         is_assigned = file.id in assigned_file_ids
         text = f"✅ {file.filename}" if is_assigned else f"⭕️ {file.filename}"
         action = "remove" if is_assigned else "add"
-        callback_data = f"kb_topic_{action}_{topic_id}_{file.id}_{page}"
+        callback_data = append_topic_page(f"kb_topic_{action}_{topic_id}_{file.id}_{page}", topic_page)
         builder.button(text=text, callback_data=callback_data)
     builder.adjust(1)
 
     nav_buttons = []
     if page > 0:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️", callback_data=f"assign_kb_topic_{topic_id}_page_{page - 1}"))
+        nav_buttons.append(InlineKeyboardButton(text="⬅️", callback_data=append_topic_page(f"assign_kb_topic_{topic_id}_page_{page - 1}", topic_page)))
     nav_buttons.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
     if page < total_pages - 1:
-        nav_buttons.append(InlineKeyboardButton(text="➡️", callback_data=f"assign_kb_topic_{topic_id}_page_{page + 1}"))
+        nav_buttons.append(InlineKeyboardButton(text="➡️", callback_data=append_topic_page(f"assign_kb_topic_{topic_id}_page_{page + 1}", topic_page)))
 
     if nav_buttons:
         builder.row(*nav_buttons)
 
-    builder.row(InlineKeyboardButton(text="⬅️ Назад к теме", callback_data=f"cancel_state_edit_topic_{topic_id}"))
+    builder.row(InlineKeyboardButton(text="⬅️ Назад к теме", callback_data=f"cancel_state_{topic_edit_callback(topic_id, topic_page)}"))
     return builder.as_markup()
 
 
@@ -1829,11 +1867,12 @@ def manage_buttons_keyboard(buttons: list, change_name_status: bool):
     builder.row(InlineKeyboardButton(text="⬅️ В админ-панель", callback_data="admin_panel"))
     return builder.as_markup()
 
-def topic_prompt_keyboard(topic_id: int):
+def topic_prompt_keyboard(topic_id: int, page: int = 0):
+    page = normalize_topic_page(page)
     builder = InlineKeyboardBuilder()
-    builder.button(text="📥 Скачать промпт", callback_data=f"download_topic_prompt_{topic_id}")
-    builder.button(text="🗑️ Сбросить промпт", callback_data=f"reset_topic_prompt_{topic_id}")
-    builder.button(text="⬅️ Назад", callback_data=f"cancel_state_edit_topic_{topic_id}")
+    builder.button(text="📥 Скачать промпт", callback_data=append_topic_page(f"download_topic_prompt_{topic_id}", page))
+    builder.button(text="🗑️ Сбросить промпт", callback_data=append_topic_page(f"reset_topic_prompt_{topic_id}", page))
+    builder.button(text="⬅️ Назад", callback_data=f"cancel_state_{topic_edit_callback(topic_id, page)}")
     builder.adjust(2, 1)
     return builder.as_markup()
 
@@ -2311,25 +2350,26 @@ def collection_media_edit_keyboard(media_id: int, coll_id: int, page: int = 0, l
     return builder.as_markup()
 
 
-def assign_collections_to_topic_keyboard(topic_id: int, all_colls: list, assigned_ids: set, page: int, total_pages: int):
+def assign_collections_to_topic_keyboard(topic_id: int, all_colls: list, assigned_ids: set, page: int, total_pages: int, *, topic_page: int = 0):
+    topic_page = normalize_topic_page(topic_page)
     builder = InlineKeyboardBuilder()
     for c in all_colls:
         is_assigned = c['id'] in assigned_ids
         text = f"✅ {c['name']}" if is_assigned else f"⭕️ {c['name']}"
         action = "remove" if is_assigned else "add"
-        builder.button(text=text, callback_data=f"topcoll_{action}_{topic_id}_{c['id']}_{page}")
+        builder.button(text=text, callback_data=append_topic_page(f"topcoll_{action}_{topic_id}_{c['id']}_{page}", topic_page))
     builder.adjust(1)
 
     nav = []
     if page > 0:
-        nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"assign_coll_topic_{topic_id}_page_{page - 1}"))
+        nav.append(InlineKeyboardButton(text="⬅️", callback_data=append_topic_page(f"assign_coll_topic_{topic_id}_page_{page - 1}", topic_page)))
     nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
     if page < total_pages - 1:
-        nav.append(InlineKeyboardButton(text="➡️", callback_data=f"assign_coll_topic_{topic_id}_page_{page + 1}"))
+        nav.append(InlineKeyboardButton(text="➡️", callback_data=append_topic_page(f"assign_coll_topic_{topic_id}_page_{page + 1}", topic_page)))
     if nav:
         builder.row(*nav)
 
-    builder.row(InlineKeyboardButton(text="⬅️ Назад к теме", callback_data=f"cancel_state_edit_topic_{topic_id}"))
+    builder.row(InlineKeyboardButton(text="⬅️ Назад к теме", callback_data=f"cancel_state_{topic_edit_callback(topic_id, topic_page)}"))
     return builder.as_markup()
 
 
@@ -2548,39 +2588,77 @@ def admin_ai_logs_keyboard(
     period: str = "all",
     request_type: str = "all",
     status: str = "all",
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    selecting: bool = False,
+    selected_ids=(),
 ):
     request_type = request_type if request_type in {"all", "chat", "followup"} else "all"
     status = status if status in {"all", "success", "error"} else "all"
+    has_custom_dates = period == "custom" and date_from is not None and date_to is not None
+    effective_period = "custom" if has_custom_dates else period
+    selected_set = {int(item) for item in (selected_ids or ())}
 
-    def filter_suffix() -> str:
-        if status != "all" or request_type != "all":
-            return f"_{request_type}_{status}"
-        return ""
-
-    def list_callback(target_page: int) -> str:
-        suffix = filter_suffix()
-        if filter_user_id:
-            return f"admin_user_ai_logs_{filter_user_id}_{target_page}_{period}{suffix}"
-        return f"admin_ai_logs_{target_page}_{period}{suffix}"
+    def list_callback(
+        target_page: int,
+        *,
+        target_period: str = effective_period,
+        target_date_from: date | None = date_from if has_custom_dates else None,
+        target_date_to: date | None = date_to if has_custom_dates else None,
+        target_type: str = request_type,
+        target_status: str = status,
+        target_selecting: bool = selecting,
+    ) -> str:
+        return build_ai_logs_list_callback(
+            page=target_page,
+            filter_user_id=filter_user_id,
+            period=target_period,
+            date_from=target_date_from,
+            date_to=target_date_to,
+            request_type=target_type,
+            status=target_status,
+            selecting=target_selecting,
+        )
 
     builder = InlineKeyboardBuilder()
     for log in logs:
-        cb = f"admin_ai_log_{log.id}_{page}_{filter_user_id or 0}_{period}_{request_type}_{status}"
-        builder.button(text=format_ai_log_button(log), callback_data=cb)
+        if selecting:
+            prefix = "☑️ " if int(log.id) in selected_set else "⬜️ "
+            text = f"{prefix}{format_ai_log_button(log, max_length=57)}"
+            cb = build_ai_logs_toggle_callback(
+                int(log.id),
+                page=page,
+                filter_user_id=filter_user_id,
+                period=effective_period,
+                date_from=date_from if has_custom_dates else None,
+                date_to=date_to if has_custom_dates else None,
+                request_type=request_type,
+                status=status,
+            )
+        else:
+            text = format_ai_log_button(log)
+            cb = build_ai_log_detail_callback(
+                int(log.id),
+                page=page,
+                filter_user_id=filter_user_id,
+                period=effective_period,
+                date_from=date_from if has_custom_dates else None,
+                date_to=date_to if has_custom_dates else None,
+                request_type=request_type,
+                status=status,
+            )
+        builder.button(text=text, callback_data=cb)
 
     builder.adjust(1)
     for navigation_row in fixed_pagination_rows(page, total_pages, list_callback):
         builder.row(*navigation_row)
 
     period_labels = (("Сегодня", "today"), ("7 дней", "7d"), ("30 дней", "30d"), ("Все", "all"))
-    suffix = filter_suffix()
     builder.row(*[
         InlineKeyboardButton(
-            text=("✅ " if value == period else "") + label,
-            callback_data=(
-                f"admin_user_ai_logs_{filter_user_id}_0_{value}{suffix}"
-                if filter_user_id else f"admin_ai_logs_0_{value}{suffix}"
-            ),
+            text=("✅ " if value == effective_period else "") + label,
+            callback_data=list_callback(0, target_period=value, target_date_from=None, target_date_to=None),
         )
         for label, value in period_labels
     ])
@@ -2588,11 +2666,7 @@ def admin_ai_logs_keyboard(
     builder.row(*[
         InlineKeyboardButton(
             text=("✅ " if value == request_type else "") + label,
-            callback_data=(
-                f"admin_user_ai_logs_{filter_user_id}_0_{period}_{value}_{status}"
-                if filter_user_id
-                else f"admin_ai_logs_0_{period}_{value}_{status}"
-            ),
+            callback_data=list_callback(0, target_type=value),
         )
         for label, value in type_labels
     ])
@@ -2600,20 +2674,117 @@ def admin_ai_logs_keyboard(
     builder.row(*[
         InlineKeyboardButton(
             text=("✅ " if value == status else "") + label,
-            callback_data=(
-                f"admin_user_ai_logs_{filter_user_id}_0_{period}_{request_type}_{value}"
-                if filter_user_id
-                else f"admin_ai_logs_0_{period}_{request_type}_{value}"
-            ),
+            callback_data=list_callback(0, target_status=value),
         )
         for label, value in status_labels
     ])
-    builder.row(InlineKeyboardButton(
-        text="📦 Скачать пакет логов",
-        callback_data=f"export_ai_logs_{filter_user_id or 0}_{period}_{request_type}_{status}",
-    ))
+
+    date_btn_text = (
+        f"✅ {format_period_short_label(date_from, date_to)}"
+        if has_custom_dates
+        else "📅 Даты"
+    )
+    date_btn_cb = build_ai_logs_date_prompt_callback(
+        page=page,
+        filter_user_id=filter_user_id,
+        period=effective_period,
+        date_from=date_from if has_custom_dates else None,
+        date_to=date_to if has_custom_dates else None,
+        request_type=request_type,
+        status=status,
+        selecting=selecting,
+    )
+    if selecting:
+        select_btn_text = "✖️ Отмена выбора"
+        select_btn_cb = build_ai_logs_select_exit_callback(
+            page=page,
+            filter_user_id=filter_user_id,
+            period=effective_period,
+            date_from=date_from if has_custom_dates else None,
+            date_to=date_to if has_custom_dates else None,
+            request_type=request_type,
+            status=status,
+        )
+    else:
+        select_btn_text = "☑️ Выбрать"
+        select_btn_cb = build_ai_logs_select_enter_callback(
+            page=page,
+            filter_user_id=filter_user_id,
+            period=effective_period,
+            date_from=date_from if has_custom_dates else None,
+            date_to=date_to if has_custom_dates else None,
+            request_type=request_type,
+            status=status,
+        )
+    builder.row(
+        InlineKeyboardButton(text=date_btn_text, callback_data=date_btn_cb),
+        InlineKeyboardButton(text=select_btn_text, callback_data=select_btn_cb),
+    )
+
+    if selecting:
+        sel_actions = []
+        if logs:
+            all_page_selected = all(int(log.id) in selected_set for log in logs)
+            sel_actions.append(InlineKeyboardButton(
+                text="☐ Снять стр." if all_page_selected else "☑️ Выбрать стр.",
+                callback_data=build_ai_logs_select_page_callback(
+                    page=page,
+                    filter_user_id=filter_user_id,
+                    period=effective_period,
+                    date_from=date_from if has_custom_dates else None,
+                    date_to=date_to if has_custom_dates else None,
+                    request_type=request_type,
+                    status=status,
+                ),
+            ))
+        if selected_set:
+            sel_actions.append(InlineKeyboardButton(
+                text="🗑 Очистить",
+                callback_data=build_ai_logs_select_clear_callback(
+                    page=page,
+                    filter_user_id=filter_user_id,
+                    period=effective_period,
+                    date_from=date_from if has_custom_dates else None,
+                    date_to=date_to if has_custom_dates else None,
+                    request_type=request_type,
+                    status=status,
+                ),
+            ))
+        if sel_actions:
+            builder.row(*sel_actions)
+        builder.row(InlineKeyboardButton(
+            text=f"📦 Скачать выбранные ({len(selected_set)})",
+            callback_data=build_ai_logs_export_selected_callback(filter_user_id=filter_user_id),
+        ))
+    else:
+        builder.row(InlineKeyboardButton(
+            text="📦 Скачать пакет логов",
+            callback_data=build_ai_logs_export_callback(
+                filter_user_id=filter_user_id,
+                period=effective_period,
+                date_from=date_from if has_custom_dates else None,
+                date_to=date_to if has_custom_dates else None,
+                request_type=request_type,
+                status=status,
+            ),
+        ))
+
     back_cb = f"view_client_{filter_user_id}" if filter_user_id else "admin_ai_settings"
     builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data=back_cb))
+    return builder.as_markup()
+
+
+def admin_ai_logs_date_prompt_keyboard(
+    *,
+    has_custom_dates: bool = False,
+    back_callback: str = AI_LOGS_DATE_CANCEL_CALLBACK,
+    reset_callback: str = AI_LOGS_DATE_RESET_CALLBACK,
+) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    if has_custom_dates:
+        builder.button(text="🔄 Сбросить даты", callback_data=reset_callback)
+    builder.button(text="⬅️ Назад к логам", callback_data=back_callback)
+    builder.adjust(1)
     return builder.as_markup()
 
 
@@ -2624,14 +2795,21 @@ def admin_ai_log_detail_keyboard(
     period: str = "all",
     request_type: str = "all",
     status: str = "all",
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
 ):
     builder = InlineKeyboardBuilder()
     builder.button(text="📄 Скачать .txt файл лога", callback_data=f"admin_ai_log_file_{log_id}")
-    suffix = f"_{request_type}_{status}" if (request_type != "all" or status != "all") else ""
-    back_cb = (
-        f"admin_user_ai_logs_{filter_user_id}_{page}_{period}{suffix}"
-        if filter_user_id
-        else f"admin_ai_logs_{page}_{period}{suffix}"
+    has_custom_dates = period == "custom" and date_from is not None and date_to is not None
+    back_cb = build_ai_logs_list_callback(
+        page=page,
+        filter_user_id=filter_user_id,
+        period="custom" if has_custom_dates else period,
+        date_from=date_from if has_custom_dates else None,
+        date_to=date_to if has_custom_dates else None,
+        request_type=request_type,
+        status=status,
     )
     builder.button(text="⬅️ Назад к логам", callback_data=back_cb)
     builder.adjust(1)

@@ -867,6 +867,11 @@ class MaxBotApplication:
             if state.state == "admin_add_admin_id":
                 await admin_admins_service.add_admin(self.client, self.states, message.chat_id, message.sender.user_id, text)
                 return
+            if state.state in admin_ai_service.ADMIN_AI_INPUT_STATES:
+                if not await common.is_admin(message.sender.user_id):
+                    await self.states.clear(message.sender.user_id)
+                    await self.client.send_message(chat_id=message.chat_id, text="Недостаточно прав администратора.")
+                    return
             if state.state == "admin_ai_set_key":
                 await admin_ai_service.save_key(self.client, self.states, message.chat_id, message.sender.user_id, text)
                 return
@@ -894,6 +899,19 @@ class MaxBotApplication:
                 return
             if state.state == "admin_ai_model_max_tokens":
                 await admin_ai_service.save_model_max_tokens(self.client, self.states, message.chat_id, message.sender.user_id, text)
+                return
+            if state.state == admin_ai_logs_service.AI_LOGS_DATE_RANGE_STATE:
+                if not await common.is_admin(message.sender.user_id):
+                    await self.states.clear(message.sender.user_id)
+                    await self.client.send_message(chat_id=message.chat_id, text="Недостаточно прав администратора.")
+                    return
+                await admin_ai_logs_service.process_ai_logs_date_range_input(
+                    self.client,
+                    self.states,
+                    message.chat_id,
+                    message.sender.user_id,
+                    text,
+                )
                 return
             if state.state == "admin_ai_model_temperature":
                 await admin_ai_service.save_model_temperature(self.client, self.states, message.chat_id, message.sender.user_id, text)
@@ -1863,6 +1881,7 @@ class MaxBotApplication:
             )
             return
         if data == "admin_panel":
+            await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
             await admin_service.show_admin_panel(self.client, chat_id)
             return
         if data == "disclaimer_accepted":
@@ -2597,15 +2616,19 @@ class MaxBotApplication:
                 await admin_service.show_stats(self.client, chat_id)
                 return
             if data == "admin_ai_settings":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
                 await admin_ai_service.show_settings(self.client, chat_id)
                 return
             if data.startswith("admin_ai_provider_") and not data.startswith("admin_ai_provider_models_"):
                 await admin_ai_service.set_provider(self.client, chat_id, data.replace("admin_ai_provider_", "", 1))
                 return
             if data == "admin_ai_keys":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await admin_ai_service.show_keys(self.client, chat_id)
                 return
             if data == "admin_ai_main_chat":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await admin_ai_service.show_main_chat(self.client, chat_id)
                 return
             if data == "admin_ai_main_chat_provider":
@@ -2626,16 +2649,69 @@ class MaxBotApplication:
                 await admin_ai_service.set_main_chat_model(self.client, chat_id, provider, model_name)
                 return
             if data == "admin_ai_text_fallback":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await admin_ai_service.show_fallback_screen(self.client, chat_id)
                 return
             if data == "admin_ai_fallback_toggle":
                 await admin_ai_service.toggle_fallback(self.client, chat_id)
                 return
             if data == "admin_ai_fallback_provider":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await admin_ai_service.show_fallback_models(self.client, chat_id)
                 return
             if data == "admin_ai_fallback_model":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await admin_ai_service.show_fallback_model(self.client, chat_id)
+                return
+            if data == "admin_ai_fb_max_tokens":
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.start_fallback_model_max_tokens(self.client, self.states, chat_id, user_id)
+                return
+            if data == "admin_ai_cancel_fb_max_tokens":
+                await self.states.clear(user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_fallback_screen(self.client, chat_id)
+                return
+            if data.startswith("admin_ai_cancel_model_max_tokens_"):
+                provider = data.replace("admin_ai_cancel_model_max_tokens_", "", 1)
+                await self.states.clear(user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_provider_settings(self.client, chat_id, provider)
+                return
+            if data.startswith("admin_ai_cancel_model_temperature_"):
+                provider = data.replace("admin_ai_cancel_model_temperature_", "", 1)
+                await self.states.clear(user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_provider_settings(self.client, chat_id, provider)
+                return
+            if data == "admin_ai_fb_reasoning":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_fallback_model_reasoning(self.client, chat_id)
+                return
+            if data.startswith("admin_ai_fb_reasoning_save_"):
+                payload = data.replace("admin_ai_fb_reasoning_save_", "", 1)
+                resolved = resolve_reasoning_callback_token(payload)
+                if resolved:
+                    provider, model, value = resolved
+                    await self.client.answer_callback(callback.callback_id)
+                    await admin_ai_service.save_fallback_model_reasoning(
+                        self.client,
+                        chat_id,
+                        value,
+                        provider=provider,
+                        model=model,
+                    )
+                elif is_reasoning_callback_payload(payload):
+                    await self.client.answer_callback(
+                        callback.callback_id,
+                        notification="Кнопка устарела. Откройте настройки резерва заново.",
+                    )
+                else:
+                    await self.client.answer_callback(
+                        callback.callback_id,
+                        notification="Недействительная кнопка настройки reasoning.",
+                    )
                 return
             if data == "admin_ai_vision_fallback":
                 await admin_ai_service.show_vision_fallback_screen(self.client, chat_id)
@@ -2946,6 +3022,16 @@ class MaxBotApplication:
                 await self.states.clear(user_id)
                 await admin_ai_service.show_fallback_screen(self.client, chat_id)
                 return
+            if data.startswith("ail:"):
+                await admin_ai_logs_service.handle_ai_logs_compact_callback(
+                    self.client,
+                    self.states,
+                    callback.callback_id,
+                    chat_id,
+                    user_id,
+                    data,
+                )
+                return
             if data.startswith("admin_ai_log_file_"):
                 await self.client.answer_callback(callback.callback_id)
                 parts = data.split("_")
@@ -2960,6 +3046,7 @@ class MaxBotApplication:
                 await admin_ai_logs_service.download_ai_log_file(self.client, chat_id, log_id)
                 return
             if data.startswith("admin_ai_log_"):
+                await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
                 await self.client.answer_callback(callback.callback_id)
                 parts = data.split("_")
                 if len(parts) not in {8, 9}:
@@ -2991,6 +3078,7 @@ class MaxBotApplication:
                 )
                 return
             if data.startswith("admin_user_ai_logs_"):
+                await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
                 await self.client.answer_callback(callback.callback_id)
                 parts = data.split("_")
                 if len(parts) not in {8, 9}:
@@ -3020,6 +3108,7 @@ class MaxBotApplication:
                 )
                 return
             if data.startswith("admin_ai_logs_"):
+                await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
                 await self.client.answer_callback(callback.callback_id)
                 parts = data.split("_")
                 if len(parts) not in {6, 7}:
@@ -3047,6 +3136,7 @@ class MaxBotApplication:
                 )
                 return
             if data.startswith("export_ai_logs_"):
+                await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
                 await self.client.answer_callback(callback.callback_id)
                 parts = data.split("_")
                 if len(parts) not in {6, 7}:
@@ -3071,6 +3161,7 @@ class MaxBotApplication:
                     period=period,
                     request_type=request_type,
                     status=status,
+                    user_id=user_id,
                 )
                 return
             if data == "admin_clients":
@@ -3080,6 +3171,7 @@ class MaxBotApplication:
                 await admin_clients_service.list_clients(self.client, chat_id, int(data.rsplit("_", 1)[1]))
                 return
             if data.startswith("view_client_"):
+                await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
                 await admin_clients_service.show_client_profile(self.client, chat_id, int(data.rsplit("_", 1)[1]))
                 return
             if data.startswith("client_history_"):

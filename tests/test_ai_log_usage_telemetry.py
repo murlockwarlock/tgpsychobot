@@ -2275,8 +2275,9 @@ async def test_all_supported_providers_chat_persist_and_export_usage(
             return httpx.Response(200, json={"id": "resp-p1", "status": "completed", "output_text": "OK PPLX", "usage": usage_payload})
         raise AssertionError(f"Unhandled kind: {kind}")
 
+    from tests.anthropic_stream_helpers import patch_anthropic_messages
     with patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=fake_openai_create), \
-         patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude_create), \
+         patch_anthropic_messages(side_effect=fake_claude_create), \
          patch.object(httpx.AsyncClient, "post", fake_http_post):
         if platform == "telegram":
             res = await ai_integration.get_ai_response(101, "test prompt", "Алиса", "female", request_type=req_type)
@@ -2386,8 +2387,9 @@ async def test_all_providers_errors_partial_usage_timeouts_and_fallback(telemetr
             usage_kwargs={"input_tokens": 400, "output_tokens": 100},
         )
 
+    from tests.anthropic_stream_helpers import patch_anthropic_messages
     with patch.object(httpx.AsyncClient, "post", gem_429), \
-         patch("anthropic.resources.messages.AsyncMessages.create", side_effect=claude_partial):
+         patch_anthropic_messages(side_effect=claude_partial):
         with pytest.raises((ai_integration.AIServiceError, max_ai.AIServiceError)):
             await _run_chat(platform, "gem fail claude ok")
 
@@ -2559,8 +2561,9 @@ async def test_all_vision_providers_and_gemini_error_parity(telemetry_db, platfo
             cfg.vision_model = mod
             cfg.allow_vision_fallback = False
             await session.commit()
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
         with patch("openai.resources.chat.completions.AsyncCompletions.create", side_effect=fake_oai), \
-             patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude), \
+             patch_anthropic_messages(side_effect=fake_claude), \
              patch.object(httpx.AsyncClient, "post", fake_http):
             assert await _run_vision()
 
@@ -2588,8 +2591,9 @@ async def test_all_vision_providers_and_gemini_error_parity(telemetry_db, platfo
     async def fake_gem_503(self, url, *args, **kwargs):
         return httpx.Response(503, json={"error": {"code": 503, "message": "unavailable"}})
 
+    from tests.anthropic_stream_helpers import patch_anthropic_messages
     with patch.object(httpx.AsyncClient, "post", fake_gem_503), \
-         patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude):
+         patch_anthropic_messages(side_effect=fake_claude):
         assert await _run_vision() == "CL vis"
 
     async with telemetry_db() as session:

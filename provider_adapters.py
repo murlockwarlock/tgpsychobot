@@ -11,6 +11,7 @@ import os
 import random
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Callable
@@ -20,6 +21,7 @@ import httpx
 
 from ai_request_context import AIRequestLayout, _capture_ai_request, build_openai_chat_messages
 from provider_models import (
+    CLAUDE_NONSTREAMING_MAX_TOKENS,
     DEEPGRAM_DEFAULT_MODEL,
     DEEPGRAM_TRANSCRIPTION_MODELS,
     OPENROUTER_MODEL_SPECS,
@@ -35,6 +37,119 @@ from provider_models import (
 
 
 log = logging.getLogger(__name__)
+
+
+def anthropic_capture_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return the wire-accurate Anthropic request payload for logging (includes stream=True when streamed)."""
+    if int(payload.get("max_tokens") or 0) > CLAUDE_NONSTREAMING_MAX_TOKENS:
+        return {**payload, "stream": True}
+    return payload
+
+
+async def send_anthropic_message(client: Any, payload: dict[str, Any]) -> Any:
+    """Send an Anthropic Messages request, using SSE streaming above the documented 21,333-token non-streaming limit."""
+    if int(payload.get("max_tokens") or 0) > CLAUDE_NONSTREAMING_MAX_TOKENS:
+        async with client.messages.stream(**payload) as stream:
+            return await stream.get_final_message()
+    return await client.messages.create(**payload)
+
+
+def extract_anthropic_message_text(message: Any) -> str:
+    """Extract visible text blocks from an Anthropic Message, skipping non-text blocks such as thinking/tool_use."""
+    blocks = getattr(message, "content", None)
+    if not blocks:
+        return ""
+    parts: list[str] = []
+    for block in blocks:
+        if isinstance(block, Mapping):
+            block_type = block.get("type")
+            text = block.get("text")
+        else:
+            block_type = getattr(block, "type", None)
+            text = getattr(block, "text", None)
+        if isinstance(block_type, str) and block_type != "text":
+            continue
+        if isinstance(text, str) and text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def extract_gemini_candidate_text(candidates: Any) -> tuple[bool, str]:
+    """Extract visible text from the first Gemini candidate, skipping documented `thought: true` parts.
+
+    Returns `(has_parts, visible_text)` so callers can distinguish malformed payloads from empty text.
+    """
+    if not isinstance(candidates, list) or not candidates:
+        return False, ""
+    first = candidates[0]
+    if not isinstance(first, Mapping):
+        return False, ""
+    content = first.get("content")
+    if not isinstance(content, Mapping):
+        return False, ""
+    parts = content.get("parts")
+    if not isinstance(parts, list) or not parts:
+        return False, ""
+    visible = "".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, Mapping) and isinstance(part.get("text"), str) and not part.get("thought")
+    )
+    return True, visible
+
+
+def redact_gemini_thought_parts(payload: Any) -> Any:
+    """Return a copy of a Gemini payload with documented `thought: true` part text removed."""
+    if not isinstance(payload, Mapping):
+        return payload
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list):
+        return payload
+    cleaned_candidates = []
+    changed = False
+    for cand in candidates:
+        if not isinstance(cand, Mapping):
+            cleaned_candidates.append(cand)
+            continue
+        content = cand.get("content")
+        parts = content.get("parts") if isinstance(content, Mapping) else None
+        if not isinstance(parts, list) or not any(isinstance(p, Mapping) and p.get("thought") for p in parts):
+            cleaned_candidates.append(cand)
+            continue
+        changed = True
+        new_cand = dict(cand)
+        new_content = dict(content)
+        new_content["parts"] = [
+            {k: v for k, v in p.items() if k != "text"}
+            if isinstance(p, Mapping) and p.get("thought")
+            else p
+            for p in parts
+        ]
+        new_cand["content"] = new_content
+        cleaned_candidates.append(new_cand)
+    if not changed:
+        return payload
+    cleaned = dict(payload)
+    cleaned["candidates"] = cleaned_candidates
+    return cleaned
+
+
+def build_safe_deepseek_response_payload(
+    response: Any,
+    *,
+    finish_reason: str | None,
+    usage: Any,
+) -> str:
+    """Serialize DeepSeek failure metadata without leaking hidden `reasoning_content`."""
+    resp_id = response.get("id") if isinstance(response, Mapping) else getattr(response, "id", None)
+    resp_model = response.get("model") if isinstance(response, Mapping) else getattr(response, "model", None)
+    payload: dict[str, Any] = {
+        "id": resp_id if isinstance(resp_id, str) else None,
+        "model": resp_model if isinstance(resp_model, str) else None,
+        "choices": [{"finish_reason": finish_reason}] if finish_reason is not None else [],
+        "usage": usage,
+    }
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 @dataclass(frozen=True)
@@ -357,22 +472,14 @@ def build_perplexity_payload(
         payload["tools"] = [{"type": "web_search"}]
         payload["tool_choice"] = {"type": "web_search"}
 
-    # Anthropic models via Perplexity REQUIRE max_output_tokens.
-    is_anthropic = bool(effective_model and effective_model.startswith("anthropic/"))
-    if is_anthropic:
-        resolved_tokens = max_output_tokens if max_output_tokens is not None else 8192
-        payload["max_output_tokens"] = resolved_tokens
-    elif max_output_tokens is not None:
+    # Perplexity Agent API (/v1/agent): max_output_tokens is optional for all models
+    # (including anthropic/*); omitting it lets each generation reach up to 128,000
+    # tokens capped by the underlying model's native maximum.
+    if max_output_tokens is not None:
         payload["max_output_tokens"] = max_output_tokens
 
     if temperature is not None and not is_preset:
         payload["temperature"] = float(temperature)
-
-    if is_anthropic and "max_output_tokens" not in payload:
-        raise ProviderAdapterError(
-            "Для моделей Anthropic в Perplexity параметр max_output_tokens обязателен.",
-            category="configuration",
-        )
 
     return payload
 

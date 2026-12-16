@@ -275,7 +275,8 @@ class MaxApiClient:
             with Path(file_path).open("rb") as file_handle:
                 data = aiohttp.FormData()
                 data.add_field("data", file_handle)
-                async with self.session.post(upload_url, data=data) as response:
+                upload_timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=300)
+                async with self.session.post(upload_url, data=data, timeout=upload_timeout) as response:
                     text = await response.text()
                     if response.status >= 400:
                         log.error(
@@ -314,8 +315,11 @@ class MaxApiClient:
         token: str,
         caption: str | None = None,
         max_attempts: int = 5,
+        extra_attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        attachments = [{"type": media_type, "payload": {"token": token}}]
+        attachments: list[dict[str, Any]] = [{"type": media_type, "payload": {"token": token}}]
+        if extra_attachments:
+            attachments.extend(extra_attachments)
         for attempt in range(1, max_attempts + 1):
             try:
                 return await self.send_message(chat_id=chat_id, text=caption or "", attachments=attachments)
@@ -347,8 +351,8 @@ class MaxApiClient:
         try:
             suffix = Path(filename).suffix or ".txt"
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=suffix, delete=False) as tmp:
-                tmp.write(content)
                 tmp_path = tmp.name
+            await asyncio.to_thread(Path(tmp_path).write_text, content, "utf-8")
             result = await self.upload_file("file", tmp_path)
             token = result.get("token") or result.get("fileId") or result.get("id")
             if not token:

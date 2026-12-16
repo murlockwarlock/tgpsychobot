@@ -349,7 +349,8 @@ class PlatformPayloadParityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             cfg.provider = "Claude"
             await session.commit()
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_messages_create):
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages(side_effect=fake_messages_create):
             resp = await max_ai.get_ai_response(
                 5001,
                 "Тест Claude на MAX",
@@ -369,7 +370,7 @@ class PlatformPayloadParityIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<DATA>", all_system_content)
         self.assertIn("ВРЕМЕННОЙ КОНТЕКСТ:", all_system_content)
         self.assertEqual(payload["messages"][-1]["content"], "Тест Claude на MAX")
-        self.assertEqual(payload["max_tokens"], 16384)
+        self.assertEqual(payload["max_tokens"], 128000)
         self.assertNotIn("max_completion_tokens", payload)
 
     async def test_max_normal_gemini_family_payload(self):
@@ -436,8 +437,10 @@ class PlatformPayloadParityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             resp.content = [part]
             return resp
 
+        from tests.anthropic_stream_helpers import attach_anthropic_stream
         mock_tg_client = AsyncMock()
         mock_tg_client.messages.create.side_effect = fake_claude_tg
+        attach_anthropic_stream(mock_tg_client)
         with patch.object(ai_integration.anthropic, "AsyncAnthropic", return_value=mock_tg_client):
             resp_tg = await ai_integration.generate_response(
                 user_id=5001,
@@ -453,10 +456,11 @@ class PlatformPayloadParityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(tg_ai_log.provider, "Claude")
             tg_log_data = json.loads(tg_ai_log.request_payload)
             self.assertEqual(tg_log_data["provider"], "Claude")
-            self.assertEqual(tg_log_data["payload"]["max_tokens"], 16384)
+            self.assertEqual(tg_log_data["payload"]["max_tokens"], 128000)
             self.assertNotIn("max_completion_tokens", tg_log_data["payload"])
 
-        with patch("anthropic.resources.messages.AsyncMessages.create", side_effect=fake_claude_max):
+        from tests.anthropic_stream_helpers import patch_anthropic_messages
+        with patch_anthropic_messages(side_effect=fake_claude_max):
             resp_max = await max_ai.get_ai_response(
                 5001,
                 "Как мне справиться со стрессом?",
@@ -471,12 +475,12 @@ class PlatformPayloadParityIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(max_ai_log.provider, "Claude")
             max_log_data = json.loads(max_ai_log.request_payload)
             self.assertEqual(max_log_data["provider"], "Claude")
-            self.assertEqual(max_log_data["payload"]["max_tokens"], 16384)
+            self.assertEqual(max_log_data["payload"]["max_tokens"], 128000)
             self.assertNotIn("max_completion_tokens", max_log_data["payload"])
 
         # Parity comparison
-        self.assertEqual(captured_tg[0]["max_tokens"], 16384)
-        self.assertEqual(captured_max[0]["max_tokens"], 16384)
+        self.assertEqual(captured_tg[0]["max_tokens"], 128000)
+        self.assertEqual(captured_max[0]["max_tokens"], 128000)
         self.assertNotIn("max_completion_tokens", captured_tg[0])
         self.assertNotIn("max_completion_tokens", captured_max[0])
 
