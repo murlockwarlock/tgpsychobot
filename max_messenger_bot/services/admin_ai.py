@@ -1389,11 +1389,17 @@ async def save_int(client: MaxApiClient, states: StateStore, chat_id: int, user_
     cancel_callback = snapshot.data.get("cancel_callback") if snapshot and isinstance(snapshot.data, dict) else None
     try:
         value = int(text.strip())
-        if value < minimum:
-            raise ValueError
     except ValueError:
         attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
         await client.send_message(chat_id=chat_id, text=f"Введите целое число не меньше {minimum}.", attachments=attachments)
+        return
+    if value < minimum:
+        attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
+        await client.send_message(chat_id=chat_id, text=f"Введите целое число не меньше {minimum}.", attachments=attachments)
+        return
+    if value > 2_147_483_647:
+        attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
+        await client.send_message(chat_id=chat_id, text=f"Введите целое число от {minimum} до 2147483647.", attachments=attachments)
         return
     field = snapshot.data.get("field") if snapshot and isinstance(snapshot.data, dict) else None
     if not field or field not in _ALLOWED_INT_FIELDS:

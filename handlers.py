@@ -6880,7 +6880,7 @@ async def admin_ai_keys_models(callback: CallbackQuery, state: FSMContext | None
     await callback.message.edit_text(
         "🔑 <b>Провайдеры и модели</b>\n\n"
         f"Активная модель: <b>{current_provider} · {current_model_label}</b>\n"
-        f"🗣 Распознавание: <b>{trans_provider}</b>\n"
+        f"🗣 Распознавание: <b>{html.escape(trans_provider)}</b>\n"
         f"🖼 Фото (Vision) резерв: <b>{vision_fallback_summary}</b>\n\n"
         + keys_text,
         reply_markup=kb.ai_keys_models_keyboard(
@@ -10086,8 +10086,11 @@ async def _safe_answer_ai_log_callback(
     *,
     show_alert: bool = False,
 ) -> None:
+    answer_fn = getattr(callback, "answer", None)
+    if answer_fn is None:
+        return
     try:
-        await callback.answer(text, show_alert=show_alert)
+        await answer_fn(text, show_alert=show_alert)
     except TelegramBadRequest:
         pass
 
@@ -19564,6 +19567,9 @@ async def admin_set_single_payment_key_start(callback: CallbackQuery, state: FSM
 
 @router.message(AdminStates.set_single_payment_key, F.text)
 async def admin_process_single_payment_key(message: Message, state: FSMContext, bot: Bot):
+    if not getattr(message, "from_user", None) or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     data = await state.get_data()
 
     if data.get('link_type'):
@@ -19592,15 +19598,23 @@ async def admin_process_single_payment_key(message: Message, state: FSMContext, 
                     message_id=message_id_to_edit
                 )
             elif back_menu == "admin_ai_keys":
-                callback_mock = type('obj', (object,), {
-                    'message': type('obj', (object,), {
-                        'chat': message.chat,
-                        'message_id': message_id_to_edit,
-                        'edit_text': lambda *args, **kwargs: bot.edit_message_text(chat_id=message.chat.id,
-                                                                                   message_id=message_id_to_edit, *args,
-                                                                                   **kwargs)
-                    })
-                })()
+                async def _noop_answer(*_args, **_kwargs):
+                    return None
+
+                callback_mock = SimpleNamespace(
+                    from_user=message.from_user,
+                    answer=_noop_answer,
+                    message=SimpleNamespace(
+                        chat=message.chat,
+                        message_id=message_id_to_edit,
+                        edit_text=lambda *args, **kwargs: bot.edit_message_text(
+                            chat_id=message.chat.id,
+                            message_id=message_id_to_edit,
+                            *args,
+                            **kwargs,
+                        ),
+                    ),
+                )
                 await admin_ai_keys_models(callback_mock)
 
         except TelegramBadRequest:
@@ -22057,11 +22071,14 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                     await state.set_state(UserStates.awaiting_disclaimer_acceptance)
                     await state.update_data(initial_prompt=None)
                     text_to_send = _localized_disclaimer_text(disclaimer_content, locale)
-                    resend_note = "\n\n<i>После принятия дисклеймера отправьте голосовое сообщение повторно.</i>"
-                    await message.answer(
-                        f"{text_to_send}{resend_note}",
-                        reply_markup=kb.confirm_disclaimer_keyboard(await _get_user_locale(user_id)),
-                    )
+                    resend_note = "<i>После принятия дисклеймера отправьте голосовое сообщение повторно.</i>"
+                    disclaimer_kb = kb.confirm_disclaimer_keyboard(await _get_user_locale(user_id))
+                    combined = f"{text_to_send}\n\n{resend_note}"
+                    if len(combined) <= 4096:
+                        await message.answer(combined, reply_markup=disclaimer_kb)
+                    else:
+                        await message.answer(text_to_send, reply_markup=disclaimer_kb)
+                        await message.answer(resend_note, parse_mode="HTML")
                     return
                 stmt = update(User).where(User.id == user_id).values(accepted_disclaimer=True)
                 await session.execute(stmt)
@@ -22313,15 +22330,15 @@ async def process_audio_limit(message: Message, state: FSMContext, bot: Bot):
 
     try:
         new_limit_sec = int((message.text or "").strip())
-        if new_limit_sec < MIN_VOICE_DURATION_LIMIT_SEC:
-            raise ValueError("Limit must be positive")
+        if new_limit_sec < MIN_VOICE_DURATION_LIMIT_SEC or new_limit_sec > 2_147_483_647:
+            raise ValueError("Limit out of range")
     except ValueError:
         try:
             await message.delete()
         except TelegramBadRequest:
             pass
         temp_msg = await message.answer(
-            "❌ Ошибка: Введите корректное целое число не меньше 1 (например, <code>180</code>).",
+            "❌ Ошибка: Введите корректное целое число от 1 до 2147483647 (например, <code>180</code>).",
             parse_mode="HTML",
         )
         await delete_message_after_delay(temp_msg, 4)

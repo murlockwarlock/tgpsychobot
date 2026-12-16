@@ -977,6 +977,18 @@ async def test_telegram_admin_audio_security_and_flows(audio_db, monkeypatch):
     async with sf() as s:
         assert (await s.get(AIConfig, 1)).max_voice_duration_sec == 180
 
+    # Huge int64 overflow (> int32 max) rejected cleanly (no PostgreSQL DataError)
+    uid_counter += 1
+    await dp.feed_update(
+        bot,
+        Update(
+            update_id=uid_counter,
+            message=Message(message_id=560, date=datetime.now(timezone.utc), chat=Chat(id=1, type=ChatType.PRIVATE), from_user=TgUser(id=1, is_bot=False, first_name="A"), text="99999999999999"),
+        ),
+    )
+    async with sf() as s:
+        assert (await s.get(AIConfig, 1)).max_voice_duration_sec == 180
+
     uid_counter += 1
     before = len(tg_session.calls)
     await dp.feed_update(
@@ -1018,6 +1030,39 @@ async def test_telegram_admin_audio_security_and_flows(audio_db, monkeypatch):
     assert del_idx < edit_idx, "Plaintext API key message must be deleted before editing settings card"
     card_btns = [b.text for row in seq[edit_idx].reply_markup.inline_keyboard for b in row]
     assert not any("Max tokens" in t or "Temperature" in t for t in card_btns)
+
+    # 10. admin_process_single_payment_key with back_menu="admin_ai_keys" refreshes without AttributeError
+    monkeypatch.setattr(handlers.asyncio, "sleep", AsyncMock())
+    sub_cols = [c.name for c in SubscriptionConfig.__table__.columns if str(c.type) == "VARCHAR" and c.name != "id"]
+    if sub_cols:
+        col = sub_cols[0]
+        bad_key = StorageKey(bot_id=bot.id, chat_id=999, user_id=999)
+        await storage.set_state(bad_key, handlers.AdminStates.set_single_payment_key)
+        await storage.set_data(bad_key, {"key_to_edit": col, "message_id_to_edit": 80, "back_menu": "admin_ai_keys"})
+        uid_counter += 1
+        await dp.feed_update(
+            bot,
+            Update(
+                update_id=uid_counter,
+                message=Message(message_id=81, date=datetime.now(timezone.utc), chat=Chat(id=999, type=ChatType.PRIVATE), from_user=TgUser(id=999, is_bot=False, first_name="H"), text="hacked"),
+            ),
+        )
+        async with sf() as s:
+            assert getattr(await s.get(SubscriptionConfig, 1), col) != "hacked"
+
+        ok_key = StorageKey(bot_id=bot.id, chat_id=1, user_id=1)
+        await storage.set_state(ok_key, handlers.AdminStates.set_single_payment_key)
+        await storage.set_data(ok_key, {"key_to_edit": col, "message_id_to_edit": 80, "back_menu": "admin_ai_keys"})
+        uid_counter += 1
+        before = len(tg_session.calls)
+        await dp.feed_update(
+            bot,
+            Update(
+                update_id=uid_counter,
+                message=Message(message_id=82, date=datetime.now(timezone.utc), chat=Chat(id=1, type=ChatType.PRIVATE), from_user=TgUser(id=1, is_bot=False, first_name="A"), text="val-ok"),
+            ),
+        )
+        assert any(isinstance(c, EditMessageText) and "Провайдеры и модели" in c.text for c in tg_session.calls[before:])
     await bot.session.close()
 
 
@@ -1215,6 +1260,8 @@ async def test_max_admin_audio_and_voice_pipeline(audio_db, monkeypatch):
     await press("admin_ai_set_audio_limit")
     replies = await send_text(admin_raw, "0")
     assert any("не меньше 1" in r["text"] for r in replies)
+    replies = await send_text(admin_raw, "99999999999999")
+    assert any("2147483647" in r["text"] for r in replies)
     replies = await send_text(admin_raw, "2")
     assert any("Аудио" in r["text"] and "2 сек." in r["text"] for r in replies)
     await press("admin_ai_set_audio_limit")
