@@ -244,7 +244,7 @@ def _provider_metadata(data: dict[str, Any], error: dict[str, Any]) -> dict[str,
     return metadata
 
 
-def _status_class(status: int | None, provider: str) -> str:
+def _status_class(status: int | None, provider: str, operation: str = "") -> str:
     if status == 503 and provider in {"deepseek", "openai"}:
         return "provider_overloaded"
     if status in {408, 504}:
@@ -253,9 +253,14 @@ def _status_class(status: int | None, provider: str) -> str:
         return "invalid_request"
     if status is not None and 500 <= status < 600:
         return "provider_5xx"
+    if status == 413:
+        op_norm = (operation or "").strip().lower()
+        if "transcription" in op_norm or "upload" in op_norm:
+            return "invalid_request"
+        return "context_limit"
     return {400: "invalid_request", 401: "auth", 402: "insufficient_balance_quota",
             403: "permission", 404: "invalid_model_or_resource", 409: "invalid_request",
-            413: "context_limit", 422: "invalid_request", 429: "rate_limit",
+            422: "invalid_request", 429: "rate_limit",
             499: "cancelled"}.get(status, "unknown")
 
 
@@ -282,7 +287,7 @@ def parse_provider_failure(
                 break
     if name == "kie" and not error:
         task = data.get("data") if isinstance(data.get("data"), dict) else data
-        if task.get("state") in {"fail", "failed", "error"}:
+        if str(task.get("state") or "").strip().lower() in {"fail", "failed", "error"}:
             error = {"code": task.get("failCode"), "message": task.get("failMsg"), "type": "task_failed"}
     err = error if isinstance(error, dict) else {}
     code = err.get("code")
@@ -327,7 +332,7 @@ def parse_provider_failure(
     effective_status = http_status
     if name == "kie" and str(code).isdigit() and code not in (200, "200"):
         effective_status = int(code)
-        classification = classification or _status_class(effective_status, name)
+        classification = classification or _status_class(effective_status, name, operation)
         signal = str(code)
     if name == "openrouter" and classification in {None, "unknown"} and normalized_type != "unmapped":
         try:
@@ -335,11 +340,11 @@ def parse_provider_failure(
         except (TypeError, ValueError):
             numeric_code = None
         if numeric_code in _OPENROUTER_HTTP_LIKE_CODES:
-            classification = _status_class(numeric_code, name)
+            classification = _status_class(numeric_code, name, operation)
             signal = str(numeric_code)
             source = "provider_structured"
     if classification is None:
-        classification = "unknown" if kind and name == "openrouter" else _status_class(effective_status, name)
+        classification = "unknown" if kind and name == "openrouter" else _status_class(effective_status, name, operation)
         source = "provider_structured" if kind and name == "openrouter" else "http_status_fallback"
         signal = str(kind or code or effective_status or "unknown")
     lowered = str(message).lower()

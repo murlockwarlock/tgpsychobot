@@ -42,6 +42,10 @@ class MaxApiError(RuntimeError):
         return "attachment.not.ready" in text
 
 
+class MaxAttachmentTooLargeError(MaxApiError):
+    """Raised when a downloaded MAX attachment exceeds the configured byte limit."""
+
+
 def _upload_token(payload: dict[str, Any] | None) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -396,45 +400,93 @@ class MaxApiClient:
             if tmp_path:
                 Path(tmp_path).unlink(missing_ok=True)
 
-    async def download_attachment_url(self, url: str) -> bytes:
-        import aiohttp
+    async def download_attachment_url(
+        self,
+        url: str,
+        *,
+        max_bytes: int = 20 * 1024 * 1024,
+        timeout_sec: float = 60.0,
+    ) -> bytes:
         from urllib.parse import urlsplit
 
-        parsed = urlsplit(url)
-        allowed_host = any(parsed.hostname == domain or (parsed.hostname or '').endswith('.' + domain)
-                           for domain in ('max.ru', 'oneme.ru', 'okcdn.ru'))
+        if not isinstance(url, str) or not url.strip():
+            raise MaxApiError("Invalid attachment download URL")
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").lower()
+        allowed_host = any(
+            host == domain or host.endswith("." + domain)
+            for domain in ("max.ru", "oneme.ru", "okcdn.ru")
+        )
         if parsed.scheme != "https" or not allowed_host or parsed.username or parsed.password or parsed.port not in (None, 443):
             raise MaxApiError("Invalid attachment download URL")
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as http:
-            async with http.get(url, allow_redirects=False) as response:
+        effective_timeout = max(float(timeout_sec), 1.0)
+        effective_max_bytes = max(int(max_bytes), 1)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=effective_timeout), trust_env=False) as http:
+            async with http.get(url.strip(), allow_redirects=False) as response:
                 if response.status != 200:
-                    raise MaxApiError(f"Attachment download failed: HTTP {response.status}")
+                    raise MaxApiError(f"Attachment download failed: HTTP {response.status}", status=response.status)
+                raw_cl = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+                if raw_cl is not None:
+                    try:
+                        declared_size = int(str(raw_cl).strip())
+                    except (TypeError, ValueError):
+                        declared_size = None
+                    if declared_size is not None and declared_size > effective_max_bytes:
+                        raise MaxAttachmentTooLargeError(
+                            f"Attachment exceeds limit ({effective_max_bytes} bytes)",
+                            status=413,
+                        )
                 content = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
                     content.extend(chunk)
-                    if len(content) > 20 * 1024 * 1024:
-                        raise MaxApiError("Attachment exceeds image edit limit")
+                    if len(content) > effective_max_bytes:
+                        raise MaxAttachmentTooLargeError(
+                            f"Attachment exceeds limit ({effective_max_bytes} bytes)",
+                            status=413,
+                        )
                 return bytes(content)
 
-    async def download_attachment(self, token: str, url: str | None = None) -> bytes:
-        """Download a user-sent attachment by URL (preferred) or via API token."""
-        import aiohttp as _aiohttp
+    async def download_attachment(
+        self,
+        token: str | None = None,
+        url: str | None = None,
+        *,
+        max_bytes: int = 20 * 1024 * 1024,
+        timeout_sec: float = 60.0,
+    ) -> bytes:
+        """Download a user-sent attachment via validated URL (preferred) or API token."""
+        from urllib.parse import quote, urlsplit
 
         if url:
-            async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=60)) as http:
-                async with http.get(url) as resp:
-                    if resp.status == 200:
-                        return await resp.read()
-                    log.warning("MAX attachment direct download failed status=%s url=%s", resp.status, url)
+            try:
+                return await self.download_attachment_url(
+                    url,
+                    max_bytes=max_bytes,
+                    timeout_sec=timeout_sec,
+                )
+            except MaxAttachmentTooLargeError:
+                raise
+            except (MaxApiError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                safe_host = (urlsplit(str(url)).hostname or "unknown").lower()
+                log.warning(
+                    "MAX attachment direct download failed host=%s status=%s error=%s",
+                    safe_host,
+                    getattr(exc, "status", None),
+                    type(exc).__name__,
+                )
+                if not token:
+                    if isinstance(exc, MaxApiError):
+                        raise
+                    raise MaxApiError(f"Attachment download failed: {type(exc).__name__}") from exc
 
-        from urllib.parse import quote
-        result = await self._request("GET", f"/uploads/{quote(token, safe='')}")
-        download_url = result.get("url") or result.get("download_url")
-        if download_url:
-            async with _aiohttp.ClientSession(timeout=_aiohttp.ClientTimeout(total=60)) as http:
-                async with http.get(download_url) as resp:
-                    if resp.status == 200:
-                        return await resp.read()
-                    raise MaxApiError(f"MAX attachment download via resolved URL failed: HTTP {resp.status}")
+        if token:
+            result = await self._request("GET", f"/uploads/{quote(str(token), safe='')}")
+            download_url = result.get("url") or result.get("download_url") if isinstance(result, dict) else None
+            if download_url:
+                return await self.download_attachment_url(
+                    str(download_url),
+                    max_bytes=max_bytes,
+                    timeout_sec=timeout_sec,
+                )
 
-        raise MaxApiError(f"Cannot resolve download URL for token={token}")
+        raise MaxApiError("Cannot resolve attachment download URL")

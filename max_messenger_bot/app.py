@@ -902,7 +902,14 @@ class MaxBotApplication:
                 await admin_ai_service.save_int(self.client, self.states, message.chat_id, message.sender.user_id, text, minimum=0)
                 return
             if state.state == "admin_ai_set_audio_limit":
-                await admin_ai_service.save_int(self.client, self.states, message.chat_id, message.sender.user_id, text, minimum=0)
+                await admin_ai_service.save_int(
+                    self.client,
+                    self.states,
+                    message.chat_id,
+                    message.sender.user_id,
+                    text,
+                    minimum=admin_ai_service.MIN_VOICE_DURATION_LIMIT_SEC,
+                )
                 return
             if state.state in {"admin_ai_set_primary_timeout", "admin_ai_set_fallback_timeout"}:
                 await admin_ai_service.save_int(
@@ -1108,7 +1115,7 @@ class MaxBotApplication:
                     return
 
             # Handle media attachments
-            if message.media_type in {"audio", "video"} and message.media_token:
+            if message.media_type == "audio" and (message.media_token or message.media_url):
                 lease = single_flight.try_claim("max", message.sender.user_id)
                 if lease is None:
                     await self.client.send_message(
@@ -1121,6 +1128,12 @@ class MaxBotApplication:
                     )
                     return
                 self.spawn_ai_user_task(message.sender.user_id, self._handle_voice(message), lease)
+                return
+            if message.media_type == "video" and (message.media_token or message.media_url):
+                await self.client.send_message(
+                    chat_id=message.chat_id,
+                    text="🎬 Видео-сообщения пока не поддерживаются в этом боте.",
+                )
                 return
             if message.media_type in {"image", "photo"} and message.media_token:
                 lease = single_flight.try_claim("max", message.sender.user_id)
@@ -1280,16 +1293,37 @@ class MaxBotApplication:
         return text
 
     async def _handle_voice(self, message: IncomingMessage) -> None:
-        """Download and transcribe a voice/audio message."""
-        try:
-            audio_bytes = await self.client.download_attachment(message.media_token, message.media_url)
-        except Exception as exc:
-            log.exception("Failed to download audio token=%s: %s", message.media_token, exc)
-            await self.client.send_message(chat_id=message.chat_id, text="Не удалось загрузить аудиофайл. Попробуйте ещё раз.")
-            return
+        """Validate access & config, then download, probe, and transcribe an audio message."""
+        from audio_transcription import (
+            AudioDurationProbeError,
+            TranscriptionUserError,
+            effective_platform_audio_max_bytes,
+            extension_from_probe,
+            extract_max_audio_filename,
+            format_bytes_mb,
+            get_transcription_api_key,
+            normalize_transcription_provider,
+            probe_audio_metadata,
+            resolve_configured_transcription_model,
+            resolve_transcription_duration_limit,
+            validate_audio_limits,
+        )
+        from provider_models import ALL_TRANSCRIPTION_PROVIDERS, ModelUnavailableError, ensure_model_available
+        from .api import MaxAttachmentTooLargeError
+        from .legacy import AIConfig
 
         async with async_session_maker() as session:
+            ai_config = await session.get(AIConfig, 1)
             user = await session.get(User, message.sender.user_id, options=[selectinload(User.subscription)])
+
+        provider = normalize_transcription_provider(getattr(ai_config, "transcription_provider", None))
+        if provider is None:
+            await self.client.send_message(
+                chat_id=message.chat_id,
+                text="Извините, но распознавание голосовых сообщений в данный момент отключено администратором.",
+            )
+            return
+
         if not user or not user.name:
             await self.client.send_message(chat_id=message.chat_id, text="Пожалуйста, пройдите первоначальную настройку.")
             return
@@ -1297,9 +1331,80 @@ class MaxBotApplication:
             return
         if not await common.ensure_access_before_chat(self.client, message.chat_id, user):
             return
+
+        if provider not in ALL_TRANSCRIPTION_PROVIDERS:
+            log.error("Unsupported MAX transcription provider configured: %s", provider)
+            await self.client.send_message(chat_id=message.chat_id, text="Не удалось распознать аудио. Сервис временно недоступен.")
+            return
+        if not get_transcription_api_key(ai_config, provider):
+            log.error("Missing API key for MAX transcription provider=%s", provider)
+            await self.client.send_message(chat_id=message.chat_id, text="Не удалось распознать аудио. Сервис временно недоступен.")
+            return
+        model = resolve_configured_transcription_model(ai_config, provider) or ""
+        try:
+            ensure_model_available(provider, model, channel="transcription")
+        except ModelUnavailableError as exc:
+            log.error("Invalid MAX transcription model provider=%s model=%s: %s", provider, model, exc)
+            await self.client.send_message(chat_id=message.chat_id, text="Не удалось распознать аудио. Сервис временно недоступен.")
+            return
+
+        max_bytes = effective_platform_audio_max_bytes("max", provider)
+        max_duration_sec = resolve_transcription_duration_limit(ai_config)
+
+        try:
+            audio_bytes = await self.client.download_attachment(
+                message.media_token,
+                message.media_url,
+                max_bytes=max_bytes,
+                timeout_sec=300.0,
+            )
+        except MaxAttachmentTooLargeError:
+            await self.client.send_message(
+                chat_id=message.chat_id,
+                text=f"Аудиофайл слишком большой. Максимально допустимый размер — {format_bytes_mb(max_bytes)}.",
+            )
+            return
+        except Exception as exc:
+            log.warning("Failed to download MAX audio error=%s", type(exc).__name__)
+            await self.client.send_message(chat_id=message.chat_id, text="Не удалось загрузить аудиофайл. Попробуйте ещё раз.")
+            return
+
+        if not audio_bytes:
+            await self.client.send_message(
+                chat_id=message.chat_id,
+                text="Получен пустой аудиофайл. Попробуйте записать сообщение ещё раз.",
+            )
+            return
+
+        try:
+            probe = await probe_audio_metadata(audio_bytes)
+            validate_audio_limits(
+                provider=provider,
+                platform="max",
+                file_size_bytes=len(audio_bytes),
+                duration_sec=probe.duration_sec,
+                max_duration_sec=max_duration_sec,
+            )
+        except (AudioDurationProbeError, TranscriptionUserError) as exc:
+            await self.client.send_message(chat_id=message.chat_id, text=exc.user_message)
+            return
+
+        filename = extract_max_audio_filename(message)
+        if not filename:
+            probed_ext = extension_from_probe(probe)
+            filename = f"audio{probed_ext}" if probed_ext else "audio.ogg"
+
         mid_token = common.current_source_message_id.set(getattr(message, "message_id", None))
         try:
-            await common.run_ai_dialogue_with_voice(self.client, message.chat_id, message.sender.user_id, audio_bytes)
+            await common.run_ai_dialogue_with_voice(
+                self.client,
+                message.chat_id,
+                message.sender.user_id,
+                audio_bytes,
+                filename=filename,
+                duration_sec=probe.duration_sec,
+                skip_access_check=True,
+            )
         finally:
             common.current_source_message_id.reset(mid_token)
 
@@ -2749,10 +2854,34 @@ class MaxBotApplication:
                 await admin_ai_service.show_vision_fallback_model(self.client, chat_id)
                 return
             if data == "admin_ai_audio":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
                 await admin_ai_service.show_audio(self.client, chat_id)
                 return
-            if data == "admin_audio_model":
+            if data in {"admin_ai_audio_model", "admin_audio_model"}:
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
                 await admin_ai_service.show_audio_model(self.client, chat_id)
+                return
+            if data == "admin_ai_audio_fallback":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_audio_fallback_screen(self.client, chat_id)
+                return
+            if data == "admin_ai_audio_fallback_toggle":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.toggle_audio_fallback(self.client, chat_id)
+                return
+            if data == "admin_ai_audio_fallback_provider":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_audio_fallback_models(self.client, chat_id)
+                return
+            if data == "admin_ai_audio_fallback_model":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_audio_fallback_model(self.client, chat_id)
                 return
             if data == "admin_ai_vision":
                 await admin_ai_service.show_vision(self.client, chat_id)
@@ -2895,6 +3024,8 @@ class MaxBotApplication:
                 )
                 return
             if data == "admin_ai_select_transcription_provider":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
                 await admin_ai_service.show_capability_providers(self.client, chat_id, "transcription", back_callback="admin_ai_audio")
                 return
             if data == "admin_ai_select_vision_provider":
@@ -2966,7 +3097,9 @@ class MaxBotApplication:
                 await admin_ai_service.set_model(self.client, chat_id, provider, model_name)
                 return
             if data == "admin_ai_toggle_transcription":
-                await admin_ai_service.show_capability_providers(self.client, chat_id, "transcription")
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_capability_providers(self.client, chat_id, "transcription", back_callback="admin_ai_audio")
                 return
             if data == "admin_ai_toggle_vision":
                 await admin_ai_service.show_capability_providers(self.client, chat_id, "vision")
@@ -2986,7 +3119,17 @@ class MaxBotApplication:
                 await admin_ai_service.start_set_int(self.client, self.states, chat_id, user_id, "admin_ai_set_context_recent", "context_limit_recent", "Введите количество последних сообщений контекста.")
                 return
             if data == "admin_ai_set_audio_limit":
-                await admin_ai_service.start_set_int(self.client, self.states, chat_id, user_id, "admin_ai_set_audio_limit", "max_voice_duration_sec", "Введите лимит аудио в секундах.")
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.start_set_int(
+                    self.client,
+                    self.states,
+                    chat_id,
+                    user_id,
+                    "admin_ai_set_audio_limit",
+                    "max_voice_duration_sec",
+                    "Введите лимит длительности аудио в секундах (целое число не меньше 1, например 180).",
+                    cancel_callback="admin_ai_cancel_audio_limit",
+                )
                 return
             if data == "admin_ai_set_primary_timeout":
                 await admin_ai_service.start_set_int(
@@ -3044,6 +3187,20 @@ class MaxBotApplication:
             if data == "admin_ai_cancel_fallback_timeout":
                 await self.states.clear(user_id)
                 await admin_ai_service.show_fallback_screen(self.client, chat_id)
+                return
+            if data == "admin_ai_cancel_audio_limit":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_audio(self.client, chat_id)
+                return
+            if data == "admin_ai_cancel_set_key" or data.startswith("admin_ai_cancel_set_key_"):
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                provider = data.replace("admin_ai_cancel_set_key_", "", 1) if data.startswith("admin_ai_cancel_set_key_") else ""
+                if provider and provider in admin_ai_service.KEY_FIELDS:
+                    await admin_ai_service.show_provider_settings(self.client, chat_id, provider)
+                else:
+                    await admin_ai_service.show_keys(self.client, chat_id)
                 return
             if data.startswith("ail:"):
                 await admin_ai_logs_service.handle_ai_logs_compact_callback(
@@ -3977,6 +4134,25 @@ class MaxBotApplication:
                     await self.client.send_message(chat_id=chat_id, text="Недопустимая модель. Настройки не изменены.")
                     return
                 await admin_ai_service.save_vision_fallback_model(self.client, chat_id, provider, model_name)
+                return
+            if data.startswith("admin_ai_set_audio_fallback_provider_"):
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.set_audio_fallback_provider(
+                    self.client,
+                    chat_id,
+                    data.replace("admin_ai_set_audio_fallback_provider_", "", 1),
+                )
+                return
+            if data.startswith("admin_ai_save_audio_fallback_"):
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                payload = data.replace("admin_ai_save_audio_fallback_", "", 1)
+                provider, separator, model_name = payload.partition("_")
+                if not separator:
+                    await self.client.send_message(chat_id=chat_id, text="Недопустимая модель. Настройки не изменены.")
+                    return
+                await admin_ai_service.save_audio_fallback_model(self.client, chat_id, provider, model_name)
                 return
             if data == "admin_ai_set_kie_threshold":
                 await admin_ai_service.start_set_kie_threshold(self.client, self.states, chat_id, user_id)

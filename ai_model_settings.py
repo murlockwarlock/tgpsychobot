@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 from database import AIConfig, AIModelSettings
 from provider_models import (
+    ALL_PROVIDERS,
     PROVIDER_CLAUDE,
     PROVIDER_DEEPSEEK,
     PROVIDER_GEMINI,
@@ -126,7 +127,7 @@ def get_generation_capabilities(
     channel: str = "chat",
 ) -> GenerationCapabilities:
     normalized_provider, normalized_model, normalized_channel = normalize_model_scope(provider, model, channel)
-    if normalized_channel not in TEXT_GENERATION_CHANNELS:
+    if normalized_channel not in TEXT_GENERATION_CHANNELS or normalized_provider not in ALL_PROVIDERS:
         return GenerationCapabilities(False, False, None, False, ())
     if normalized_provider == PROVIDER_DEEPSEEK:
         return GenerationCapabilities(
@@ -245,6 +246,8 @@ def validate_model_setting(
     normalized_provider, normalized_model, normalized_channel = normalize_model_scope(provider, model, channel)
     capabilities = get_generation_capabilities(normalized_provider, normalized_model, normalized_channel)
     if name == "max_output_tokens":
+        if not capabilities.max_output_tokens:
+            raise ValueError("Ограничение токенов для этой модели не поддерживается.")
         if value is None or str(value).strip().casefold() in {"auto", "авто", "default", "по умолчанию", "по умолчанию."}:
             return None
         try:

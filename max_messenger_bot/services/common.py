@@ -2765,39 +2765,65 @@ async def run_ai_dialogue_with_image(
             thinking_message_id = None
 
 
-async def run_ai_dialogue_with_voice(client: MaxApiClient, chat_id: int, user_id: int, audio_bytes: bytes, filename: str = "audio.ogg") -> None:
+async def run_ai_dialogue_with_voice(
+    client: MaxApiClient,
+    chat_id: int,
+    user_id: int,
+    audio_bytes: bytes,
+    filename: str = "audio.ogg",
+    *,
+    duration_sec: float | None = None,
+    skip_access_check: bool = False,
+) -> None:
     """Transcribe audio and run AI dialogue with the transcription."""
+    from audio_transcription import TranscriptionUserError, split_plain_text_for_html_italic
     from ..ai import transcribe_audio
+
+    async def _deliver_status(msg_text: str) -> None:
+        nonlocal thinking_message_id
+        if thinking_message_id:
+            try:
+                await client.edit_message(thinking_message_id, text=msg_text)
+                thinking_message_id = None
+                return
+            except Exception as edit_exc:
+                log.warning("Failed to edit MAX voice status message user_id=%s: %s", user_id, edit_exc)
+        try:
+            await client.send_message(chat_id=chat_id, text=msg_text)
+        except Exception as send_exc:
+            log.warning("Failed to send MAX voice status message user_id=%s: %s", user_id, send_exc)
 
     log.info("Voice message received user_id=%s chat_id=%s", user_id, chat_id)
     thinking = await client.send_message(chat_id=chat_id, text="🎙 Распознаю голосовое сообщение...")
     thinking_message_id = extract_sent_message_id(thinking)
 
     try:
-        transcription = await transcribe_audio(audio_bytes, filename)
-        log.info("Voice transcribed user_id=%s len=%s", user_id, len(transcription))
-        if thinking_message_id:
-            await client.edit_message(thinking_message_id, text=f"🎙 <i>{html.escape(transcription)}</i>")
-            thinking_message_id = None
-        else:
-            await client.send_message(chat_id=chat_id, text=f"🎙 <i>{html.escape(transcription)}</i>")
+        transcription = await transcribe_audio(
+            audio_bytes,
+            filename,
+            user_id=user_id,
+            duration_sec=duration_sec,
+        )
+        chunks = split_plain_text_for_html_italic(transcription, max_len=4000, prefix="🎙 ")
+        if not chunks:
+            await _deliver_status("Не удалось распознать речь в аудиосообщении. Попробуйте записать ещё раз.")
+            return
+        log.info("Voice transcribed user_id=%s len=%s chunks=%s", user_id, len(transcription.strip()), len(chunks))
+        await _deliver_status(chunks[0])
+        for extra_chunk in chunks[1:]:
+            await client.send_message(chat_id=chat_id, text=extra_chunk)
+        transcription = transcription.strip()
+    except TranscriptionUserError as exc:
+        log.info("MAX voice rejected before/during transcription user_id=%s code=%s", user_id, exc.code)
+        await _deliver_status(exc.user_message)
+        return
     except AIServiceError as exc:
-        log.exception("Transcription failed: %s", exc)
-        msg = "Не удалось распознать аудио. Сервис временно недоступен."
-        if thinking_message_id:
-            await client.edit_message(thinking_message_id, text=msg)
-            thinking_message_id = None
-        else:
-            await client.send_message(chat_id=chat_id, text=msg)
+        log.warning("Transcription failed user_id=%s: %s", user_id, exc)
+        await _deliver_status("Не удалось распознать аудио. Сервис временно недоступен.")
         return
     except Exception:
         log.exception("Unexpected transcription failure user_id=%s", user_id)
-        msg = "Произошла ошибка при распознавании аудио."
-        if thinking_message_id:
-            await client.edit_message(thinking_message_id, text=msg)
-            thinking_message_id = None
-        else:
-            await client.send_message(chat_id=chat_id, text=msg)
+        await _deliver_status("Произошла ошибка при распознавании аудио.")
         return
     finally:
         if thinking_message_id:
@@ -2809,6 +2835,10 @@ async def run_ai_dialogue_with_voice(client: MaxApiClient, chat_id: int, user_id
                 context="run_ai_dialogue_with_voice.finally",
             )
             thinking_message_id = None
+
+    if skip_access_check:
+        await run_ai_dialogue(client, chat_id, user_id, transcription)
+        return
 
     async with async_session_maker() as session:
         user = await session.get(User, user_id, options=[selectinload(User.subscription)])

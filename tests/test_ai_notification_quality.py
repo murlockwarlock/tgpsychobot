@@ -3086,19 +3086,24 @@ async def test_transcription_dual_failure_preserves_both_provider_causes_e2e(qua
         retry_after_seconds=8.0,
         classification_source="provider_structured",
     )
+    openai_mock = AsyncMock(side_effect=oai_rl)
     monkeypatch.setattr(ai_mod, "_call_kie_transcribe", AsyncMock(side_effect=kie_timeout))
-    monkeypatch.setattr(ai_mod, "_call_openai_transcribe", AsyncMock(side_effect=oai_rl))
+    monkeypatch.setattr(ai_mod, "_call_openai_transcribe", openai_mock)
 
     with pytest.raises(ai_mod.AIServiceError) as raised:
         await ai_mod.transcribe_voice_message(b"OggS-test-voice", "voice.ogg")
 
-    attempts = raised.value.provider_attempts
-    assert len(attempts) == 2
-    assert attempts[0]["provider"] == "KIE"
-    assert attempts[0]["diagnostics"]["classification"] == "timeout"
-    assert attempts[1]["provider"] == "OpenAI"
-    assert attempts[1]["diagnostics"]["classification"] == "rate_limit"
-    assert attempts[1]["diagnostics"]["retry_after_seconds"] == 8.0
+    # No hidden KIE -> OpenAI fallback: only KIE runs.
+    openai_mock.assert_not_awaited()
+    assert len(raised.value.provider_attempts) == 1
+    assert raised.value.provider_attempts[0]["provider"] == "KIE"
+    assert raised.value.provider_attempts[0]["diagnostics"]["classification"] == "timeout"
+
+    # Explicit dual-failure payload still renders both provider causes/actions cleanly.
+    attempts = (
+        raised.value.provider_attempts[0],
+        ai_mod._build_ai_attempt("OpenAI", "whisper-1", oai_rl, include_context=False, attempt_role="fallback"),
+    )
 
     bot, tg_session = _make_veraveda_bot()
     monkeypatch.setattr(error_reporting, "get_all_admin_ids", AsyncMock(return_value=[272982544]))

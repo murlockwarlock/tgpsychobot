@@ -339,6 +339,9 @@ def _classify_telegram_ai_callback(callback_data):
         "admin_ai_fallback_model",
         "admin_ai_audio",
         "admin_audio_model",
+        "admin_ai_audio_fallback",
+        "admin_ai_audio_fallback_provider",
+        "admin_ai_audio_fallback_model",
         "admin_ai_vision",
         "admin_change_vision_model",
         "admin_ai_vision_fallback",
@@ -377,12 +380,14 @@ def _classify_telegram_ai_callback(callback_data):
         "admin_choose_capability_",
         "admin_ai_fallback_set_provider_",
         "admin_ai_vision_fallback_set_provider_",
+        "admin_ai_audio_fallback_set_provider_",
         "admin_ai_main_chat_set_",
     )):
         return "mutation"
     if callback_data in {
         "admin_ai_fallback_toggle",
         "admin_ai_vision_fallback_toggle",
+        "admin_ai_audio_fallback_toggle",
         "admin_ai_image_generation_toggle",
         "admin_ai_image_edit_toggle",
         "admin_ai_deepseek_proxy",
@@ -4315,6 +4320,11 @@ async def test_telegram_ai_visible_button_contracts_use_complete_dispatcher_jour
             if provider_button.callback_data.endswith("_None"):
                 selected = await press(provider_button.callback_data, heading)
                 assert not any(button.callback_data.startswith("ai_m_") for button in _ai_callback_buttons(selected.reply_markup))
+                if channel == "transcription":
+                    assert "выключено" in selected.text
+                    async with factory() as verify_session:
+                        persisted_cfg = await verify_session.get(AIConfig, 1)
+                        assert persisted_cfg.transcription_provider == "None"
                 await press("admin_ai_keys", "Провайдеры и модели")
                 section = await press(section_callback, heading)
                 picker = await press(provider_callback, "провайдера")

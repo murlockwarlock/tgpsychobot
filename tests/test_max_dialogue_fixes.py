@@ -269,7 +269,7 @@ class MaxReferralNotificationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MaxTranscriptionFallbackTests(unittest.IsolatedAsyncioTestCase):
-    async def test_kie_failure_falls_back_to_gemini(self):
+    async def test_kie_failure_does_not_silently_fallback_to_gemini(self):
         config = SimpleNamespace(
             transcription_provider="KIE",
             kie_api_key="kie-key",
@@ -287,18 +287,14 @@ class MaxTranscriptionFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(ai, "async_session_maker", return_value=session_context),
-            patch.object(ai, "_transcribe_kie", AsyncMock(side_effect=ai.AIServiceError("timeout"))),
+            patch.object(ai, "_transcribe_kie", AsyncMock(side_effect=ai.AIServiceError("timeout"))) as kie_mock,
             patch.object(ai, "_transcribe_gemini", AsyncMock(return_value="готовый текст")) as gemini,
         ):
-            result = await ai.transcribe_audio(b"audio", "voice.ogg")
+            with self.assertRaises(ai.AIServiceError):
+                await ai.transcribe_audio(b"audio", "voice.ogg")
 
-        self.assertEqual(result, "готовый текст")
-        gemini.assert_awaited_once_with(
-            "gemini-key",
-            "gemini-3.7-flash",
-            b"audio",
-            "voice.ogg",
-        )
+        kie_mock.assert_awaited_once()
+        gemini.assert_not_awaited()
 
 
 class MaxBotDeduplicationTests(unittest.IsolatedAsyncioTestCase):

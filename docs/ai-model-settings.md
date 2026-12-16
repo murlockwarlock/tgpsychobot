@@ -62,6 +62,14 @@ Reasoning tokens входят в output budget. Ответ `finish_reason=length
 
 Capability registry также управляет выбором провайдера для audio, vision, image generation и image edit. Deepgram присутствует только в transcription picker. DeepSeek Flash (`deepseek-flash`) присутствует в vision picker; DeepSeek Pro туда не входит. Telegram и MAX используют один и тот же OpenAI-compatible image payload с inline `data:image/...;base64` только на время запроса. В AILog image data редактируется до сохранения.
 
+Для аудио-транскрибации (STT) единый источник правил и официальных лимитов находится в `audio_transcription.py`:
+- Скрытый fallback `KIE → OpenAI/Gemini` удалён. По умолчанию выполняется только выбранный `transcription_provider`. При необходимости в `Аудио → 🛡 Аудио резерв` (TG и MAX) можно явно включить резерв (`allow_transcription_fallback`, `transcription_fallback_provider`, `transcription_fallback_model`, канал `transcription_fallback`). Резерв запускается **только** на ошибке провайдера (не на пользовательских отказах), пропускается при совпадении с основным провайдером, отсутствии ключа, невалидной модели или несовместимости файла с официальными лимитами/форматами резерва; попытки связываются в `AILog` через `request_group_id` (`primary` / `fallback`).
+- OpenAI: по умолчанию `gpt-transcribe` (`AIConfig.openai_transcription_model`), `whisper-1` остаётся доступной для выбора до даты отключения `2027-02-26`; лимит файла — 25 МБ.
+- Gemini: `gemini-3.7-flash`, до 9.5 ч; если точный размер сериализованного inline JSON ≤ 20 МБ, аудио отправляется inline, иначе — через Gemini Files API (`/upload/v1beta/files`, до 2 ГБ, опрос `ACTIVE`, удаление в `finally`, аутентификация только заголовком `x-goog-api-key`).
+- Deepgram: `nova-3` (по умолчанию, `language=multi`) и `nova-2` (`detect_language=true`); лимит файла — 2 ГБ, таймаут обработки — 600 с.
+- KIE: `elevenlabs/speech-to-text` (OGG/OGA/Opus конвертируется в WAV 16 кГц mono через `ffmpeg` с таймаутом 120 с).
+- Платформы: Telegram `getFile` до 20 МБ; MAX `audio` до 256 МБ и до 60 мин (точная длительность и контейнер проверяются через `ffprobe`, fail-closed). Все проверки (включение функции, онбординг, дисклеймер, подписка, лимиты, наличие ключа и валидность модели) выполняются до скачивания и транскрибации; `video` в MAX не попадает в обработчик голосовых.
+
 API keys остаются в существующих per-bot `AIConfig` полях и маскируются в Admin. `AIModelSettings` не содержит ключей и не меняет secret storage.
 
 В Telegram Admin ключи и карточки provider/model отображаются четырьмя рядами по две кнопки; восьмая карточка — Deepgram Nova-3 для транскрибации. Audio, Vision, генерация и редактирование изображений открывают отдельные capability-picker экраны, построенные из общего каталога. Старые callback-и циклического выбора оставлены только как безопасный redirect в picker.

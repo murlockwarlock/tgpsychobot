@@ -284,7 +284,11 @@ class TranscriptionProviderChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(create.await_args.args[3]["language_code"], "ru")
 
     async def test_transient_kie_step_is_retried(self):
-        operation = AsyncMock(side_effect=[ai_integration.AIServiceError("ReadError"), "ok"])
+        import httpx
+
+        transient = ai_integration.AIServiceError("KIE upload failed")
+        transient.__cause__ = httpx.ReadError("connection dropped")
+        operation = AsyncMock(side_effect=[transient, "ok"])
 
         with patch.object(ai_integration.asyncio, "sleep", AsyncMock()) as sleep:
             result = await ai_integration._retry_kie_transcription_step("upload", operation)
@@ -293,7 +297,7 @@ class TranscriptionProviderChainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation.await_count, 2)
         sleep.assert_awaited_once_with(1)
 
-    async def test_kie_and_openai_failures_are_preserved_in_order(self):
+    async def test_kie_failure_does_not_silently_fallback_to_openai(self):
         config = SimpleNamespace(
             transcription_provider="KIE",
             kie_api_key="kie-key",
@@ -310,20 +314,21 @@ class TranscriptionProviderChainTests(unittest.IsolatedAsyncioTestCase):
         session_context.__aexit__.return_value = False
 
         kie_error = ai_integration.AIServiceError("KIE upload: ReadError")
-        openai_error = ai_integration.InsufficientBalanceError("OpenAI: credit_balance_exhausted")
 
         with (
             patch.object(ai_integration, "async_session_maker", return_value=session_context),
-            patch.object(ai_integration, "_call_kie_transcribe", AsyncMock(side_effect=kie_error)),
-            patch.object(ai_integration, "_call_openai_transcribe", AsyncMock(side_effect=openai_error)),
+            patch.object(ai_integration, "_call_kie_transcribe", AsyncMock(side_effect=kie_error)) as kie_mock,
+            patch.object(ai_integration, "_call_openai_transcribe", AsyncMock()) as openai_mock,
         ):
-            with self.assertRaises(ai_integration.InsufficientBalanceError) as raised:
+            with self.assertRaises(ai_integration.AIServiceError) as raised:
                 await ai_integration.transcribe_voice_message(b"audio", "voice.ogg")
 
+        self.assertIs(raised.exception, kie_error)
+        kie_mock.assert_awaited_once()
+        openai_mock.assert_not_awaited()
         attempts = raised.exception.provider_attempts
-        self.assertEqual([attempt["provider"] for attempt in attempts], ["KIE", "OpenAI"])
+        self.assertEqual([attempt["provider"] for attempt in attempts], ["KIE"])
         self.assertEqual(attempts[0]["error"], "KIE upload: ReadError")
-        self.assertEqual(attempts[1]["error"], "OpenAI: credit_balance_exhausted")
 
 
 class KieCreditCheckTests(unittest.IsolatedAsyncioTestCase):

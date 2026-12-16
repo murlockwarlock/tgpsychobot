@@ -257,6 +257,7 @@ class AIConfig(Base):
     claude_model = Column(String, default='claude-sonnet-5')
     deepseek_model = Column(String, default=DEEPSEEK_DEFAULT_MODEL)
     openai_model = Column(String, default='gpt-5.6-terra')
+    openai_transcription_model = Column(String, default='gpt-transcribe', nullable=True)
     openrouter_model = Column(String, nullable=True)
     perplexity_model = Column(String, nullable=True)
     max_output_tokens = Column(Integer, nullable=True)
@@ -289,6 +290,9 @@ class AIConfig(Base):
     allow_vision_fallback = Column(Boolean, default=False, nullable=False)
     vision_fallback_provider = Column(String, nullable=True)
     vision_fallback_model = Column(String, nullable=True)
+    allow_transcription_fallback = Column(Boolean, default=False, nullable=False)
+    transcription_fallback_provider = Column(String, nullable=True)
+    transcription_fallback_model = Column(String, nullable=True)
 
 
 class AIModelSettings(Base):
@@ -2003,6 +2007,8 @@ async def init_db():
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN deepgram_api_key VARCHAR"))
             if 'deepgram_model' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN deepgram_model VARCHAR DEFAULT 'nova-3'"))
+            if 'openai_transcription_model' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN openai_transcription_model VARCHAR DEFAULT 'gpt-transcribe'"))
             if 'kie_model' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN kie_model VARCHAR DEFAULT 'gemini-3-flash'"))
             if 'openrouter_model' not in ai_columns:
@@ -2057,6 +2063,12 @@ async def init_db():
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN vision_fallback_provider VARCHAR"))
             if 'vision_fallback_model' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN vision_fallback_model VARCHAR"))
+            if 'allow_transcription_fallback' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN allow_transcription_fallback BOOLEAN DEFAULT FALSE NOT NULL"))
+            if 'transcription_fallback_provider' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN transcription_fallback_provider VARCHAR"))
+            if 'transcription_fallback_model' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN transcription_fallback_model VARCHAR"))
             if 'allow_image_generation' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN allow_image_generation BOOLEAN DEFAULT FALSE NOT NULL"))
             if 'allow_image_edit' not in ai_columns:
@@ -2382,6 +2394,8 @@ async def init_db():
                 ai_conf.kie_transcription_model = 'elevenlabs/speech-to-text'
             if getattr(ai_conf, 'deepgram_model', None) is None:
                 ai_conf.deepgram_model = 'nova-3'
+            if getattr(ai_conf, 'openai_transcription_model', None) is None:
+                ai_conf.openai_transcription_model = 'gpt-transcribe'
             if getattr(ai_conf, 'kie_credit_alert_threshold', None) is None:
                 ai_conf.kie_credit_alert_threshold = 0
             if getattr(ai_conf, 'kie_credit_alert_sent', None) is None:

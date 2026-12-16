@@ -311,12 +311,19 @@ async def test_telegram_full_journey_admin_to_runtime_to_admin(session_factory, 
         cfg.deepgram_model = "nova-3"
         cfg.deepgram_api_key = "test-live-key"
 
+        from database import BotGeneralConfig, SubscriptionConfig
+        if not await s.get(SubscriptionConfig, 1):
+            s.add(SubscriptionConfig(id=1, subscriptions_enabled=False))
+        if not await s.get(BotGeneralConfig, 1):
+            s.add(BotGeneralConfig(id=1, profile_collect_name=False, profile_collect_gender=False, profile_collect_age=False))
+
         # Pre-seed client user
         client_user_db = await s.get(User, 555)
         if not client_user_db:
-            client_user_db = User(id=555, first_name="ClientUser", accepted_disclaimer=True)
+            client_user_db = User(id=555, name="ClientUser", first_name="ClientUser", accepted_disclaimer=True)
             s.add(client_user_db)
         else:
+            client_user_db.name = "ClientUser"
             client_user_db.accepted_disclaimer = True
         await s.commit()
 
@@ -591,9 +598,18 @@ async def test_max_full_journey_admin_to_runtime_to_admin(session_factory, monke
             return {"message": {"body": {"mid": f"mid_{len(sent_messages)}"}}}
         return {}
 
+    import wave
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)
+    real_max_audio = wav_buf.getvalue()
+
     client = MaxApiClient(token="test_token", base_url="https://max.test")
     client._request = fake_request
-    client.download_attachment = AsyncMock(return_value=b"ogg-binary-audio-for-max")
+    client.download_attachment = AsyncMock(return_value=real_max_audio)
     app = MaxBotApplication(client=client)
 
     # 3. Intercept Deepgram HTTP request
@@ -698,7 +714,7 @@ async def test_max_full_journey_admin_to_runtime_to_admin(session_factory, monke
                         "type": "audio",
                         "payload": {
                             "token": "tok_audio_voice_file",
-                            "url": "https://max.test/voice.ogg",
+                            "url": "https://max.test/voice.wav",
                         },
                     }
                 ],
@@ -715,7 +731,12 @@ async def test_max_full_journey_admin_to_runtime_to_admin(session_factory, monke
         await asyncio.gather(*list(app.background_tasks))
 
     # Step 6: Verify download boundary, Deepgram wire request, and user transcript delivery
-    client.download_attachment.assert_awaited_once_with("tok_audio_voice_file", "https://max.test/voice.ogg")
+    client.download_attachment.assert_awaited_once_with(
+        "tok_audio_voice_file",
+        "https://max.test/voice.wav",
+        max_bytes=256 * 1024 * 1024,
+        timeout_sec=300.0,
+    )
 
     assert len(captured_max_http) == 1
     req_max = captured_max_http[0]
@@ -726,7 +747,7 @@ async def test_max_full_journey_admin_to_runtime_to_admin(session_factory, monke
     assert qs_max["detect_language"] == ["true"]
     assert "language" not in qs_max
     assert req_max["headers"]["authorization"] == "Token test-live-key"
-    assert req_max["content"] == b"ogg-binary-audio-for-max"
+    assert req_max["content"] == real_max_audio
 
     # Verify transcript reached user in MAX via real edit_message/send_message boundary
     transcript_msgs = [

@@ -27,9 +27,11 @@ from system_messages import (
 
 
 @pytest_asyncio.fixture
-async def max_settings_db():
+async def max_settings_db(monkeypatch):
+    monkeypatch.setenv("BOT_INSTANCE_ID", "max_id519010411655_bot_new")
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr("ai_incident_manager.async_session_maker", sessions)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
         await connection.run_sync(StorageBase.metadata.create_all)
@@ -135,6 +137,8 @@ def _classify_max_callback(payload):
         "admin_ai_set_image_edit_model_",
         "admin_ai_set_vision_fallback_provider_",
         "admin_ai_save_vision_fallback_",
+        "admin_ai_set_audio_fallback_provider_",
+        "admin_ai_save_audio_fallback_",
         "admin_ai_vision_fallback_models",
         "admin_ai_fallback_toggle",
         "admin_ai_vision_fallback_toggle",
@@ -396,8 +400,13 @@ async def test_max_ai_settings_use_real_app_callback_journeys(max_settings_db, m
             chosen = await press(provider_button["payload"], picker.get("attachments", []))
             classify_visible(chosen.get("attachments"))
             if provider_button["payload"].endswith("_None"):
-                keys = chosen
-                assert "Провайдеры и модели" in keys["text"]
+                if channel == "transcription":
+                    assert "Аудио" in chosen["text"]
+                    assert "выключено" in chosen["text"]
+                    keys = await press("admin_ai_keys", chosen.get("attachments", []))
+                else:
+                    keys = chosen
+                    assert "Провайдеры и модели" in keys["text"]
                 continue
             model_choice = _max_buttons(chosen.get("attachments"))[0]
             keys = await press(model_choice["payload"], chosen.get("attachments", []))
