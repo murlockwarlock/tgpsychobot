@@ -339,6 +339,9 @@ def _classify_telegram_ai_callback(callback_data):
         "admin_ai_fallback_model",
         "admin_ai_audio",
         "admin_audio_model",
+        "admin_ai_audio_fallback",
+        "admin_ai_audio_fallback_provider",
+        "admin_ai_audio_fallback_model",
         "admin_ai_vision",
         "admin_change_vision_model",
         "admin_ai_vision_fallback",
@@ -377,12 +380,14 @@ def _classify_telegram_ai_callback(callback_data):
         "admin_choose_capability_",
         "admin_ai_fallback_set_provider_",
         "admin_ai_vision_fallback_set_provider_",
+        "admin_ai_audio_fallback_set_provider_",
         "admin_ai_main_chat_set_",
     )):
         return "mutation"
     if callback_data in {
         "admin_ai_fallback_toggle",
         "admin_ai_vision_fallback_toggle",
+        "admin_ai_audio_fallback_toggle",
         "admin_ai_image_generation_toggle",
         "admin_ai_image_edit_toggle",
         "admin_ai_deepseek_proxy",

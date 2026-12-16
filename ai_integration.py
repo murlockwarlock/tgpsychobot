@@ -2064,6 +2064,7 @@ async def transcribe_voice_message(
     user_id: int | None = None,
     duration_sec: float | None = None,
 ) -> str:
+    import uuid
     from ai_incident_manager import (
         get_provider_account_fingerprint,
         record_ai_operation_success,
@@ -2078,6 +2079,7 @@ async def transcribe_voice_message(
         resolve_audio_mime_type,
         resolve_configured_transcription_model,
         resolve_openai_upload_filename,
+        resolve_transcription_fallback,
         validate_audio_limits,
     )
 
@@ -2110,6 +2112,7 @@ async def transcribe_voice_message(
     if not api_key:
         raise AIServiceError(f"API ключ для {provider} (для транскрибации) не установлен администратором.")
 
+    request_group_id = uuid.uuid4().hex
     try:
         ensure_model_available(provider, model, channel="transcription")
     except ModelUnavailableError as exc:
@@ -2130,73 +2133,135 @@ async def transcribe_voice_message(
             latency_ms=0,
             status="error",
             error=err,
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
         )
         raise err from exc
 
-    kie_base_url = _get_kie_base_url(ai_config) if provider == PROVIDER_KIE else None
-    kie_upload_base_url = _get_kie_upload_base_url(ai_config) if provider == PROVIDER_KIE else None
-    credential_scope = get_provider_account_fingerprint(api_key, kie_base_url) if provider == PROVIDER_KIE else get_provider_account_fingerprint(api_key)
+    kie_base_url = _get_kie_base_url(ai_config)
+    kie_upload_base_url = _get_kie_upload_base_url(ai_config)
+
+    def _scope_for(target_provider: str, target_key: str) -> str:
+        if target_provider == PROVIDER_KIE:
+            return get_provider_account_fingerprint(target_key, kie_base_url)
+        return get_provider_account_fingerprint(target_key)
+
+    async def _invoke_provider(target_provider: str, target_model: str, target_key: str, capture: dict[str, Any]) -> str:
+        if target_provider == PROVIDER_OPENAI:
+            raw_text = await _call_openai_transcribe(
+                target_key,
+                file_bytes,
+                filename,
+                model=target_model,
+                timeout=OPENAI_TRANSCRIPTION_TIMEOUT_SEC,
+            )
+        elif target_provider == PROVIDER_GEMINI:
+            raw_text = await _call_gemini_transcribe(
+                target_key,
+                target_model,
+                file_bytes,
+                filename,
+                request_capture=capture,
+            )
+        elif target_provider == PROVIDER_KIE:
+            raw_text = await _call_kie_transcribe(
+                target_key,
+                kie_base_url,
+                kie_upload_base_url,
+                target_model,
+                file_bytes,
+                filename,
+            )
+        elif target_provider == PROVIDER_DEEPGRAM:
+            try:
+                raw_text = await call_deepgram(
+                    target_key,
+                    file_bytes,
+                    filename,
+                    model=target_model,
+                    request_capture=capture,
+                )
+            except ProviderAdapterError as exc:
+                raise _wrap_provider_adapter_error(exc) from exc
+        else:
+            raise AIServiceError(f"Неизвестный провайдер транскрибации: {target_provider}")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            empty_err = AIResponseError(f"{target_provider} вернул пустую транскрипцию.")
+            empty_err.classification = "empty_response"
+            raise empty_err
+        return raw_text.strip()
+
+    credential_scope = _scope_for(provider, api_key)
     request_capture: dict[str, Any] = {}
     attempt_started_at = datetime.utcnow()
     started_mono = time.monotonic()
 
     try:
-        if provider == PROVIDER_OPENAI:
-            response_text = await _call_openai_transcribe(
-                api_key,
-                file_bytes,
-                filename,
-                model=model,
-                timeout=OPENAI_TRANSCRIPTION_TIMEOUT_SEC,
-            )
-        elif provider == PROVIDER_GEMINI:
-            response_text = await _call_gemini_transcribe(
-                api_key,
-                model,
-                file_bytes,
-                filename,
-                request_capture=request_capture,
-            )
-        elif provider == PROVIDER_KIE:
-            response_text = await _call_kie_transcribe(
-                api_key,
-                kie_base_url,
-                kie_upload_base_url,
-                model,
-                file_bytes,
-                filename,
-            )
-        elif provider == PROVIDER_DEEPGRAM:
-            try:
-                response_text = await call_deepgram(
-                    api_key,
-                    file_bytes,
-                    filename,
-                    model=model,
-                    request_capture=request_capture,
-                )
-            except ProviderAdapterError as exc:
-                raise _wrap_provider_adapter_error(exc) from exc
-        else:
-            raise AIServiceError(f"Неизвестный провайдер транскрибации: {provider}")
+        cleaned_text = await _invoke_provider(provider, model, api_key, request_capture)
     except TranscriptionUserError:
         raise
     except Exception as err:
         latency_ms = int((time.monotonic() - started_mono) * 1000)
-        if not getattr(err, "provider_attempts", None):
-            err.provider_attempts = (_build_ai_attempt(provider, model, err, attempt_role="primary"),)
-        try:
-            await record_ai_provider_failure(
-                None,
-                provider,
-                err,
-                "transcription",
+        primary_attempt = _build_ai_attempt(provider, model, err, attempt_role="primary")
+        fb_target, fb_skip_reason = resolve_transcription_fallback(
+            ai_config,
+            primary_provider=provider,
+            file_size_bytes=len(file_bytes),
+            duration_sec=duration_sec,
+            filename=filename,
+        )
+        if fb_target is None:
+            if fb_skip_reason:
+                logging.info(
+                    "Skipping transcription fallback | primary=%s | reason=%s",
+                    provider,
+                    fb_skip_reason,
+                )
+                request_capture["fallback_skipped_reason"] = fb_skip_reason
+                diag = dict(getattr(err, "diagnostics", {}) or {})
+                diag["fallback_skipped_reason"] = fb_skip_reason
+                err.diagnostics = diag
+            if not getattr(err, "provider_attempts", None):
+                err.provider_attempts = (primary_attempt,)
+            try:
+                await record_ai_provider_failure(
+                    None,
+                    provider,
+                    err,
+                    "transcription",
+                    model=model,
+                    credential_scope=credential_scope,
+                    attempt_started_at=attempt_started_at,
+                )
+            except Exception as inc_exc:
+                logging.warning("Failed to record %s transcription failure: %s", provider, inc_exc)
+            await record_transcription_ai_log(
+                async_session_maker,
+                platform="telegram",
+                user_id=user_id,
+                provider=provider,
                 model=model,
-                credential_scope=credential_scope,
-                attempt_started_at=attempt_started_at,
+                filename=filename,
+                byte_size=len(file_bytes),
+                duration_sec=duration_sec,
+                latency_ms=latency_ms,
+                status="error",
+                error=err,
+                extra_capture=request_capture,
+                request_group_id=request_group_id,
+                attempt_no=1,
+                attempt_role="primary",
             )
-        except Exception as inc_exc:
-            logging.warning("Failed to record %s transcription failure: %s", provider, inc_exc)
+            raise
+
+        logging.info(
+            "Transcription primary failed; invoking explicit fallback | primary=%s/%s | fallback=%s/%s",
+            provider,
+            model,
+            fb_target.provider,
+            fb_target.model,
+        )
         await record_transcription_ai_log(
             async_session_maker,
             platform="telegram",
@@ -2210,31 +2275,112 @@ async def transcribe_voice_message(
             status="error",
             error=err,
             extra_capture=request_capture,
+            request_group_id=request_group_id,
+            attempt_no=1,
+            attempt_role="primary",
         )
-        raise
+        fb_scope = _scope_for(fb_target.provider, fb_target.api_key)
+        fb_capture: dict[str, Any] = {}
+        fb_started_at = datetime.utcnow()
+        fb_mono = time.monotonic()
+        try:
+            fb_text = await _invoke_provider(fb_target.provider, fb_target.model, fb_target.api_key, fb_capture)
+        except Exception as fb_err:
+            fb_latency_ms = int((time.monotonic() - fb_mono) * 1000)
+            fb_attempt = _build_ai_attempt(
+                fb_target.provider,
+                fb_target.model,
+                fb_err,
+                include_context=False,
+                attempt_role="fallback",
+            )
+            fb_err.provider_attempts = (primary_attempt, fb_attempt)
+            try:
+                await record_ai_provider_failure(
+                    None,
+                    provider,
+                    err,
+                    "transcription",
+                    model=model,
+                    fallback_provider=fb_target.provider,
+                    fallback_model=fb_target.model,
+                    fallback_succeeded=False,
+                    credential_scope=credential_scope,
+                    attempt_started_at=attempt_started_at,
+                )
+                await record_ai_provider_failure(
+                    None,
+                    fb_target.provider,
+                    fb_err,
+                    "transcription",
+                    model=fb_target.model,
+                    credential_scope=fb_scope,
+                    attempt_started_at=fb_started_at,
+                )
+            except Exception as inc_exc:
+                logging.warning("Failed to record transcription fallback failures: %s", inc_exc)
+            await record_transcription_ai_log(
+                async_session_maker,
+                platform="telegram",
+                user_id=user_id,
+                provider=fb_target.provider,
+                model=fb_target.model,
+                filename=filename,
+                byte_size=len(file_bytes),
+                duration_sec=duration_sec,
+                latency_ms=fb_latency_ms,
+                status="error",
+                error=fb_err,
+                extra_capture=fb_capture,
+                request_group_id=request_group_id,
+                attempt_no=2,
+                attempt_role="fallback",
+            )
+            raise fb_err from err
 
-    if not isinstance(response_text, str) or not response_text.strip():
-        empty_err = AIResponseError(f"{provider} вернул пустую транскрипцию.")
-        empty_err.classification = "empty_response"
-        empty_err.provider_attempts = (_build_ai_attempt(provider, model, empty_err, attempt_role="primary"),)
-        latency_ms = int((time.monotonic() - started_mono) * 1000)
+        fb_latency_ms = int((time.monotonic() - fb_mono) * 1000)
+        try:
+            await record_ai_provider_failure(
+                None,
+                provider,
+                err,
+                "transcription",
+                model=model,
+                fallback_provider=fb_target.provider,
+                fallback_model=fb_target.model,
+                fallback_succeeded=True,
+                credential_scope=credential_scope,
+                attempt_started_at=attempt_started_at,
+            )
+            await record_ai_operation_success(
+                None,
+                fb_target.provider,
+                fb_scope,
+                "transcription",
+                fb_target.model,
+                attempt_started_at=fb_started_at,
+            )
+        except Exception as inc_exc:
+            logging.warning("Failed to record transcription fallback success: %s", inc_exc)
         await record_transcription_ai_log(
             async_session_maker,
             platform="telegram",
             user_id=user_id,
-            provider=provider,
-            model=model,
+            provider=fb_target.provider,
+            model=fb_target.model,
             filename=filename,
             byte_size=len(file_bytes),
             duration_sec=duration_sec,
-            latency_ms=latency_ms,
-            status="error",
-            error=empty_err,
-            extra_capture=request_capture,
+            latency_ms=fb_latency_ms,
+            status="success",
+            transcript_text=fb_text,
+            extra_capture=fb_capture,
+            request_group_id=request_group_id,
+            attempt_no=2,
+            attempt_role="fallback",
         )
-        raise empty_err
+        return fb_text
 
-    cleaned_text = response_text.strip()
     latency_ms = int((time.monotonic() - started_mono) * 1000)
     try:
         await record_ai_operation_success(
@@ -2260,6 +2406,9 @@ async def transcribe_voice_message(
         status="success",
         transcript_text=cleaned_text,
         extra_capture=request_capture,
+        request_group_id=request_group_id,
+        attempt_no=1,
+        attempt_role="primary",
     )
     return cleaned_text
 

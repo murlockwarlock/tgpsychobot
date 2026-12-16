@@ -1396,3 +1396,251 @@ async def test_max_admin_audio_and_voice_pipeline(audio_db, monkeypatch):
     italic_texts = [m["body"]["text"] for m in sent[before:] if m["path"] == "/messages" and "<i>" in m["body"].get("text", "")]
     assert len(italic_texts) >= 2
     assert all(len(t) <= 4000 for t in italic_texts)
+
+
+# ---------------------------------------------------------------------------
+# 8. Explicit Opt-In Audio Fallback (Runtime + TG/MAX Admin UI)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_audio_fallback_runtime_tg_and_max(audio_db, monkeypatch):
+    from ai_incident_manager import is_provider_active_for_bot
+    from provider_models import PROVIDER_GEMINI
+
+    sf, _ = audio_db
+    # 1. Disabled by default -> fallback NOT called even when provider & key exist
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.transcription_provider = PROVIDER_KIE
+        cfg.kie_api_key = "kie-k"
+        cfg.kie_transcription_model = DEFAULT_KIE_TRANSCRIPTION_MODEL
+        cfg.allow_transcription_fallback = False
+        cfg.transcription_fallback_provider = PROVIDER_OPENAI
+        cfg.transcription_fallback_model = "whisper-1"
+        cfg.openai_api_key = "sk-fb"
+        await s.commit()
+        assert is_provider_active_for_bot(cfg, "OpenAI") is False or cfg.provider == "OpenAI" or cfg.image_generation_provider == "OpenAI"
+        cfg.image_generation_provider = "None"
+        cfg.image_edit_provider = "None"
+        cfg.vision_provider = "Gemini"
+        cfg.provider = "Gemini"
+        await s.commit()
+        assert is_provider_active_for_bot(cfg, "OpenAI") is False
+
+    tg_oai = AsyncMock(return_value="from-openai")
+    monkeypatch.setattr(ai_integration, "_call_kie_transcribe", AsyncMock(side_effect=ai_integration.AIServiceError("kie down")))
+    monkeypatch.setattr(ai_integration, "_call_openai_transcribe", tg_oai)
+    with pytest.raises(ai_integration.AIServiceError, match="kie down"):
+        await ai_integration.transcribe_voice_message(b"ogg", "voice.ogg")
+    tg_oai.assert_not_awaited()
+
+    # 2. Enabled -> primary fails, fallback succeeds (TG & MAX), 2 linked AILog rows
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.allow_transcription_fallback = True
+        await s.commit()
+        assert is_provider_active_for_bot(cfg, "OpenAI") is True
+
+    res_tg = await ai_integration.transcribe_voice_message(b"ogg", "voice.ogg", user_id=None, duration_sec=2.0)
+    assert res_tg == "from-openai"
+    assert tg_oai.await_count == 1
+    assert tg_oai.await_args.kwargs["model"] == "whisper-1"
+
+    max_oai = AsyncMock(return_value="max-from-openai")
+    monkeypatch.setattr(max_ai, "_transcribe_kie", AsyncMock(side_effect=max_ai.AIServiceError("kie down")))
+    monkeypatch.setattr(max_ai, "_transcribe_openai", max_oai)
+    res_max = await max_ai.transcribe_audio(b"ogg", "voice.ogg", user_id=None, duration_sec=2.0)
+    assert res_max == "max-from-openai"
+    assert max_oai.await_count == 1
+
+    async with sf() as s:
+        logs = (await s.execute(select(AILog).where(AILog.request_type == "transcription").order_by(AILog.id))).scalars().all()
+        # Last 2 are MAX (primary error + fallback success); 2 before them are TG
+        tg_pair = logs[-4:-2]
+        max_pair = logs[-2:]
+        for pair in (tg_pair, max_pair):
+            assert pair[0].request_group_id and pair[0].request_group_id == pair[1].request_group_id
+            assert (pair[0].attempt_role, pair[0].attempt_no, pair[0].status) == ("primary", 1, "error")
+            assert (pair[1].attempt_role, pair[1].attempt_no, pair[1].status) == ("fallback", 2, "success")
+
+    # 3. Both fail -> dual provider_attempts chained via __cause__
+    monkeypatch.setattr(ai_integration, "_call_openai_transcribe", AsyncMock(side_effect=ai_integration.InsufficientBalanceError("no balance")))
+    with pytest.raises(ai_integration.InsufficientBalanceError) as dual_exc:
+        await ai_integration.transcribe_voice_message(b"ogg", "voice.ogg")
+    assert isinstance(dual_exc.value.__cause__, ai_integration.AIServiceError)
+    assert [a["provider"] for a in dual_exc.value.provider_attempts] == ["KIE", "OpenAI"]
+
+    # 4. Skip conditions: same provider, missing key, stale model, file > fallback 25 MiB cap, user error
+    # 4a. Same provider
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.transcription_fallback_provider = PROVIDER_KIE
+        cfg.transcription_fallback_model = DEFAULT_KIE_TRANSCRIPTION_MODEL
+        await s.commit()
+    with pytest.raises(ai_integration.AIServiceError) as same_exc:
+        await ai_integration.transcribe_voice_message(b"ogg", "voice.ogg")
+    assert same_exc.value.diagnostics["fallback_skipped_reason"] == "fallback_same_as_primary"
+
+    # 4b. Missing fallback key
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.transcription_fallback_provider = PROVIDER_DEEPGRAM
+        cfg.transcription_fallback_model = "nova-3"
+        cfg.deepgram_api_key = None
+        await s.commit()
+    with pytest.raises(ai_integration.AIServiceError) as nokey_exc:
+        await ai_integration.transcribe_voice_message(b"ogg", "voice.ogg")
+    assert nokey_exc.value.diagnostics["fallback_skipped_reason"] == "fallback_api_key_missing:Deepgram"
+
+    # 4c. Stale fallback model
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.transcription_fallback_model = "nonexistent-model"
+        cfg.deepgram_api_key = "dg-k"
+        await s.commit()
+    with pytest.raises(ai_integration.AIServiceError) as stale_exc:
+        await ai_integration.transcribe_voice_message(b"ogg", "voice.ogg")
+    assert stale_exc.value.diagnostics["fallback_skipped_reason"] == "fallback_model_unavailable:nonexistent-model"
+
+    # 4d. Primary Gemini (accepts > 25 MiB) fails; fallback OpenAI (max 25 MiB) skipped cleanly
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.transcription_provider = PROVIDER_GEMINI
+        cfg.gemini_api_key = "gem-k"
+        cfg.transcription_fallback_provider = PROVIDER_OPENAI
+        cfg.transcription_fallback_model = "gpt-transcribe"
+        cfg.openai_api_key = "sk-fb"
+        await s.commit()
+    monkeypatch.setattr(ai_integration, "_call_gemini_transcribe", AsyncMock(side_effect=ai_integration.AIServiceError("gem 503")))
+    oai_spy = AsyncMock()
+    monkeypatch.setattr(ai_integration, "_call_openai_transcribe", oai_spy)
+    big_bytes = b"x" * (25 * 1024 * 1024 + 1)
+    with pytest.raises(ai_integration.AIServiceError) as big_exc:
+        await ai_integration.transcribe_voice_message(big_bytes, "voice.ogg")
+    assert big_exc.value.diagnostics["fallback_skipped_reason"] == "fallback_file_too_large:OpenAI"
+    oai_spy.assert_not_awaited()
+
+    # 4e. Primary user error (empty bytes) -> TranscriptionUserError, fallback NOT called
+    with pytest.raises(at.TranscriptionUserError):
+        await ai_integration.transcribe_voice_message(b"", "voice.ogg")
+    oai_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_audio_fallback_admin_ui_tg_and_max(audio_db, monkeypatch):
+    sf, _ = audio_db
+    tg_session = RecordingTelegramSession()
+    bot = Bot("123456:TEST", session=tg_session)
+    storage = MemoryStorage()
+    handlers.router._parent_router = None
+    dp = Dispatcher(storage=storage)
+    dp.include_router(handlers.router)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(side_effect=lambda uid: uid == 1))
+
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.transcription_provider = PROVIDER_KIE
+        cfg.kie_api_key = "kie-k"
+        cfg.openai_api_key = "sk-k"
+        await s.commit()
+
+    uid = 0
+
+    async def tg_press(user_id: int, data: str):
+        nonlocal uid
+        uid += 1
+        before = len(tg_session.calls)
+        await dp.feed_update(
+            bot,
+            Update(
+                update_id=uid,
+                callback_query=CallbackQuery(
+                    id=f"cfb_{uid}",
+                    from_user=TgUser(id=user_id, is_bot=False, first_name="U"),
+                    chat_instance="ci",
+                    message=Message(message_id=20, date=datetime.now(timezone.utc), chat=Chat(id=user_id, type=ChatType.PRIVATE), text="m"),
+                    data=data,
+                ),
+            ),
+        )
+        return tg_session.calls[before:]
+
+    # Non-admin denied on all TG audio fallback callbacks
+    for cb in (
+        "admin_ai_audio_fallback",
+        "admin_ai_audio_fallback_toggle",
+        "admin_ai_audio_fallback_provider",
+        "admin_ai_audio_fallback_model",
+        "admin_ai_audio_fallback_set_provider_OpenAI",
+    ):
+        calls = await tg_press(999, cb)
+        assert any(isinstance(c, AnswerCallbackQuery) and "Недостаточно прав" in (c.text or "") for c in calls), cb
+
+    # Admin: open audio -> fallback -> toggle without provider opens picker with 1 answer
+    audio_calls = await tg_press(1, "admin_ai_audio")
+    audio_edit = next(c for c in reversed(audio_calls) if isinstance(c, EditMessageText))
+    assert any(b.callback_data == "admin_ai_audio_fallback" for row in audio_edit.reply_markup.inline_keyboard for b in row)
+
+    tog_calls = await tg_press(1, "admin_ai_audio_fallback_toggle")
+    assert len([c for c in tog_calls if isinstance(c, AnswerCallbackQuery)]) == 1
+    assert "Выберите провайдера" in next(c for c in reversed(tog_calls) if isinstance(c, EditMessageText)).text
+
+    # Selecting same provider as primary (KIE) shows warning
+    same_calls = await tg_press(1, "admin_ai_audio_fallback_set_provider_KIE")
+    assert "совпадает с основным" in next(c for c in reversed(same_calls) if isinstance(c, EditMessageText)).text
+
+    # Select OpenAI -> pick whisper-1 -> enable -> Back to Audio
+    await tg_press(1, "admin_ai_audio_fallback_set_provider_OpenAI")
+    mp_calls = await tg_press(1, "admin_ai_audio_fallback_model")
+    mp_edit = next(c for c in reversed(mp_calls) if isinstance(c, EditMessageText))
+    btns = [b for row in mp_edit.reply_markup.inline_keyboard for b in row]
+    assert all(1 <= len(b.callback_data.encode("utf-8")) <= 64 for b in btns if b.callback_data)
+    w_btn = next(b for b in btns if "whisper-1" in b.text)
+    assert w_btn.callback_data.startswith("ai_m_u_")
+    await tg_press(1, w_btn.callback_data)
+    en_calls = await tg_press(1, "admin_ai_audio_fallback_toggle")
+    assert "Статус: <b>Включён</b>" in next(c for c in reversed(en_calls) if isinstance(c, EditMessageText)).text
+    back_calls = await tg_press(1, "admin_ai_audio")
+    assert "включён · OpenAI · whisper-1" in next(c for c in reversed(back_calls) if isinstance(c, EditMessageText)).text
+    keys_calls = await tg_press(1, "admin_ai_keys")
+    assert "Аудио резерв" in next(c for c in reversed(keys_calls) if isinstance(c, EditMessageText)).text
+    await bot.session.close()
+
+    # MAX admin UI flow
+    sent: list[dict] = []
+
+    async def fake_req(method, path, *, params=None, json_data=None, expected_status=200):
+        sent.append({"method": method, "path": path, "body": json_data or {}})
+        return {"message": {"body": {"mid": f"m_{len(sent)}"}}} if path == "/messages" else {}
+
+    client = MaxApiClient(token="t", base_url="https://botapi.max.ru")
+    client._request = fake_req
+    app = MaxBotApplication(client=client)
+    monkeypatch.setattr(max_common, "is_admin", AsyncMock(return_value=True))
+
+    async def max_press(payload: str):
+        nonlocal uid
+        uid += 1
+        before = len(sent)
+        await app.handle_update({
+            "update_type": "message_callback",
+            "update_id": uid,
+            "callback": {"callback_id": f"mcb_{uid}", "payload": payload, "sender": {"user_id": 10, "first_name": "A"}},
+            "message": {"mid": f"mm_{uid}", "recipient": {"chat_id": 10}, "body": {"attachments": []}},
+        })
+        return [m["body"] for m in sent[before:] if m["path"] == "/messages"][-1]
+
+    scr = await max_press("admin_ai_audio_fallback")
+    assert "Аудио резерв" in scr["text"]
+    assert "Включён" in scr["text"]
+    mp = await max_press("admin_ai_set_audio_fallback_provider_Deepgram")
+    n2_btn = next(b for row in mp["attachments"][0]["payload"]["buttons"] for b in row if "nova-2" in b["text"])
+    saved = await max_press(n2_btn["payload"])
+    assert "Deepgram" in saved["text"] and "nova-2" in saved["text"]
+    toggled = await max_press("admin_ai_audio_fallback_toggle")
+    assert "Выключен" in toggled["text"]
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        assert (cfg.allow_transcription_fallback, cfg.transcription_fallback_provider, cfg.transcription_fallback_model) == (False, PROVIDER_DEEPGRAM, "nova-2")
+

@@ -761,6 +761,7 @@ CAPABILITY_PROVIDERS: dict[str, tuple[str, ...]] = {
     "chat": tuple(SELECTABLE_CHAT_MODELS),
     "fallback": tuple(SELECTABLE_FALLBACK_MODELS),
     "transcription": tuple(SELECTABLE_TRANSCRIPTION_MODELS),
+    "transcription_fallback": tuple(SELECTABLE_TRANSCRIPTION_MODELS),
     "vision": tuple(SELECTABLE_VISION_MODELS),
     "vision_fallback": tuple(SELECTABLE_VISION_MODELS),
     "image_gen": tuple(SELECTABLE_IMAGE_GEN_MODELS),
@@ -880,6 +881,7 @@ _SELECTABLE_MODEL_CATALOGS = {
     "image_generation": SELECTABLE_IMAGE_GEN_MODELS,
     "image_edit": SELECTABLE_IMAGE_EDIT_MODELS,
     "transcription": SELECTABLE_TRANSCRIPTION_MODELS,
+    "transcription_fallback": SELECTABLE_TRANSCRIPTION_MODELS,
 }
 
 _CAPABILITY_CHANNELS = frozenset({
@@ -889,6 +891,7 @@ _CAPABILITY_CHANNELS = frozenset({
     "image_generation",
     "image_edit",
     "transcription",
+    "transcription_fallback",
 })
 
 TELEGRAM_MODEL_CALLBACK_PREFIX = "ai_m_"
@@ -902,6 +905,7 @@ _TELEGRAM_MODEL_CALLBACK_CHANNEL_CODES = {
     "image_gen": "g",
     "image_edit": "e",
     "transcription": "t",
+    "transcription_fallback": "u",
 }
 _TELEGRAM_MODEL_CALLBACK_CHANNELS = {
     code: channel for channel, code in _TELEGRAM_MODEL_CALLBACK_CHANNEL_CODES.items()

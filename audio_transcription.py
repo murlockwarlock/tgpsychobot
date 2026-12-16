@@ -379,6 +379,97 @@ def format_transcription_summary(config: Any) -> str:
     return provider
 
 
+@dataclass(frozen=True)
+class ResolvedTranscriptionFallback:
+    provider: str
+    model: str
+    api_key: str
+
+
+def resolve_transcription_fallback(
+    config: Any,
+    *,
+    primary_provider: str | None,
+    file_size_bytes: int,
+    duration_sec: float | None,
+    filename: str,
+) -> tuple[ResolvedTranscriptionFallback | None, str | None]:
+    """Deterministically resolve an explicit, opt-in transcription fallback target.
+
+    Returns ``(target, None)`` when fallback is enabled, configured, distinct from
+    ``primary_provider``, has an API key, a selectable model, and officially
+    accepts the audio's size, duration, and format. Otherwise returns
+    ``(None, skip_reason)`` (with ``skip_reason=None`` when disabled).
+    """
+    if config is None or not bool(getattr(config, "allow_transcription_fallback", False)):
+        return None, None
+    fb_provider = normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None))
+    if not fb_provider:
+        return None, "fallback_provider_not_configured"
+    if fb_provider not in ALL_TRANSCRIPTION_PROVIDERS:
+        return None, f"fallback_provider_unsupported:{fb_provider}"
+    norm_primary = normalize_transcription_provider(primary_provider)
+    if norm_primary and fb_provider == norm_primary:
+        return None, "fallback_same_as_primary"
+    raw_model = str(getattr(config, "transcription_fallback_model", None) or "").strip()
+    fb_model = raw_model or (resolve_configured_transcription_model(config, fb_provider) or "")
+    selectable = get_selectable_models(fb_provider, channel="transcription_fallback")
+    if not fb_model or fb_model not in selectable:
+        return None, f"fallback_model_unavailable:{fb_model or 'empty'}"
+    fb_key = get_transcription_api_key(config, fb_provider)
+    if not fb_key:
+        return None, f"fallback_api_key_missing:{fb_provider}"
+    try:
+        validate_audio_limits(
+            provider=fb_provider,
+            file_size_bytes=file_size_bytes,
+            duration_sec=duration_sec,
+        )
+        if fb_provider == PROVIDER_OPENAI:
+            resolve_openai_upload_filename(filename)
+        elif fb_provider in {PROVIDER_GEMINI, PROVIDER_DEEPGRAM}:
+            resolve_audio_mime_type(fb_provider, filename)
+    except TranscriptionUserError as exc:
+        return None, f"fallback_{exc.code}:{fb_provider}"
+    return ResolvedTranscriptionFallback(provider=fb_provider, model=fb_model, api_key=fb_key), None
+
+
+def format_transcription_fallback_summary(config: Any) -> str:
+    """Format a compact status string for the optional audio fallback."""
+    if config is None:
+        return "выключен · провайдер не выбран"
+    enabled = bool(getattr(config, "allow_transcription_fallback", False))
+    provider = normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None))
+    if not provider:
+        return "выключен · провайдер не выбран"
+    model = str(getattr(config, "transcription_fallback_model", None) or "").strip() or "не выбрана"
+    status = "включён" if enabled else "выключен"
+    return f"{status} · {provider} · {model}"
+
+
+def get_transcription_fallback_warnings(config: Any) -> list[str]:
+    """Return explicit operator warnings for the configured audio fallback."""
+    if config is None:
+        return []
+    fb_provider = normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None))
+    if not fb_provider:
+        return []
+    warnings: list[str] = []
+    if fb_provider not in ALL_TRANSCRIPTION_PROVIDERS:
+        warnings.append("⚠️ Резервный провайдер не поддерживается — выберите актуального.")
+        return warnings
+    primary = normalize_transcription_provider(getattr(config, "transcription_provider", None))
+    if primary and fb_provider == primary:
+        warnings.append("⚠️ Резервный провайдер совпадает с основным — при сбое будет пропущен.")
+    if not get_transcription_api_key(config, fb_provider):
+        warnings.append("⚠️ API-ключ для резервного провайдера не задан.")
+    fb_model = str(getattr(config, "transcription_fallback_model", None) or "").strip()
+    selectable = get_selectable_models(fb_provider, channel="transcription_fallback")
+    if fb_model and fb_model not in selectable:
+        warnings.append("⚠️ Резервная модель не поддерживается — выберите актуальную.")
+    return warnings
+
+
 def format_audio_limits_line(provider: str | None, *, platform: str) -> str:
     platform_norm = (platform or "").strip().lower()
     platform_part = (
@@ -1181,6 +1272,9 @@ async def record_transcription_ai_log(
     transcript_text: str | None = None,
     error: BaseException | None = None,
     extra_capture: dict[str, Any] | None = None,
+    request_group_id: str | None = None,
+    attempt_no: int = 1,
+    attempt_role: str = "primary",
 ) -> int | None:
     """Record a single transcription attempt in ``AILog`` (strictly best-effort)."""
     from ai_log_context import record_ai_attempt_log
@@ -1227,8 +1321,9 @@ async def record_transcription_ai_log(
                 clean_text=transcript_text if status == "success" else None,
                 latency_ms=max(0, int(latency_ms)),
                 status=status,
-                attempt_no=1,
-                attempt_role="primary",
+                request_group_id=request_group_id,
+                attempt_no=attempt_no,
+                attempt_role=attempt_role,
                 error_type=error_type,
                 error_message=error_message,
                 error_classification=error_classification,

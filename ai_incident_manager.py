@@ -165,6 +165,7 @@ def is_provider_active_for_bot(config: Any, provider: str) -> bool:
         getattr(config, "vision_provider", None),
         getattr(config, "vision_fallback_provider", None),
         getattr(config, "transcription_provider", None),
+        getattr(config, "transcription_fallback_provider", None) if getattr(config, "allow_transcription_fallback", False) else None,
         getattr(config, "image_generation_provider", None),
         getattr(config, "image_edit_provider", None),
     ]

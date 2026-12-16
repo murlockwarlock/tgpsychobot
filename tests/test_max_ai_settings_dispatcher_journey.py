@@ -137,6 +137,8 @@ def _classify_max_callback(payload):
         "admin_ai_set_image_edit_model_",
         "admin_ai_set_vision_fallback_provider_",
         "admin_ai_save_vision_fallback_",
+        "admin_ai_set_audio_fallback_provider_",
+        "admin_ai_save_audio_fallback_",
         "admin_ai_vision_fallback_models",
         "admin_ai_fallback_toggle",
         "admin_ai_vision_fallback_toggle",

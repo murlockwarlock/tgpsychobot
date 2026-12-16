@@ -290,6 +290,9 @@ class AIConfig(Base):
     allow_vision_fallback = Column(Boolean, default=False, nullable=False)
     vision_fallback_provider = Column(String, nullable=True)
     vision_fallback_model = Column(String, nullable=True)
+    allow_transcription_fallback = Column(Boolean, default=False, nullable=False)
+    transcription_fallback_provider = Column(String, nullable=True)
+    transcription_fallback_model = Column(String, nullable=True)
 
 
 class AIModelSettings(Base):
@@ -2060,6 +2063,12 @@ async def init_db():
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN vision_fallback_provider VARCHAR"))
             if 'vision_fallback_model' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN vision_fallback_model VARCHAR"))
+            if 'allow_transcription_fallback' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN allow_transcription_fallback BOOLEAN DEFAULT FALSE NOT NULL"))
+            if 'transcription_fallback_provider' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN transcription_fallback_provider VARCHAR"))
+            if 'transcription_fallback_model' not in ai_columns:
+                sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN transcription_fallback_model VARCHAR"))
             if 'allow_image_generation' not in ai_columns:
                 sync_conn.execute(text("ALTER TABLE ai_config ADD COLUMN allow_image_generation BOOLEAN DEFAULT FALSE NOT NULL"))
             if 'allow_image_edit' not in ai_columns:

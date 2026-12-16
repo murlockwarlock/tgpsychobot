@@ -745,6 +745,9 @@ async def handle_compact_model_callback(callback: CallbackQuery, state: FSMConte
             if not editing_provider_card:
                 config.transcription_provider = provider
             apply_transcription_model_to_config(config, provider, normalized_model)
+        elif channel == "transcription_fallback":
+            config.transcription_fallback_provider = provider
+            config.transcription_fallback_model = normalized_model
         else:
             await _reject_model_callback(callback)
             return
@@ -767,6 +770,8 @@ async def handle_compact_model_callback(callback: CallbackQuery, state: FSMConte
         await _render_provider_model_settings(callback, provider, channel="transcription")
     elif channel == "transcription" and getattr(callback, "message", None):
         await open_audio_settings(callback, answer=False)
+    elif channel == "transcription_fallback" and getattr(callback, "message", None):
+        await _render_audio_fallback(callback)
     elif channel == "vision" and getattr(callback, "message", None):
         await open_vision_settings(callback, answer=False)
     elif channel == "image_gen" and getattr(callback, "message", None):
@@ -6818,9 +6823,10 @@ async def admin_ai_keys_models(callback: CallbackQuery, state: FSMContext | None
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
 
-    from audio_transcription import format_transcription_summary
+    from audio_transcription import format_transcription_fallback_summary, format_transcription_summary
 
     trans_provider = format_transcription_summary(config)
+    audio_fallback_summary = format_transcription_fallback_summary(config)
     vis_provider = getattr(config, 'vision_provider', PROVIDER_GEMINI) if config else PROVIDER_GEMINI
     vis_model = _display_capability_model(
         vis_provider,
@@ -6881,6 +6887,7 @@ async def admin_ai_keys_models(callback: CallbackQuery, state: FSMContext | None
         "🔑 <b>Провайдеры и модели</b>\n\n"
         f"Активная модель: <b>{current_provider} · {current_model_label}</b>\n"
         f"🗣 Распознавание: <b>{html.escape(trans_provider)}</b>\n"
+        f"🛡 Аудио резерв: <b>{html.escape(audio_fallback_summary)}</b>\n"
         f"🖼 Фото (Vision) резерв: <b>{vision_fallback_summary}</b>\n\n"
         + keys_text,
         reply_markup=kb.ai_keys_models_keyboard(
@@ -8609,6 +8616,7 @@ async def open_audio_settings(callback: CallbackQuery, *, answer: bool = True):
         return
     from audio_transcription import (
         format_audio_limits_line,
+        format_transcription_fallback_summary,
         get_transcription_api_key,
         normalize_transcription_provider,
         resolve_configured_transcription_model,
@@ -8636,6 +8644,7 @@ async def open_audio_settings(callback: CallbackQuery, *, answer: bool = True):
         "🎙 <b>Аудио</b>\n\n"
         f"Провайдер: <b>{html.escape(provider_label)}</b>\n"
         f"Модель: <code>{html.escape(model or 'не выбрана')}</code>\n"
+        f"Резерв: <b>{html.escape(format_transcription_fallback_summary(config))}</b>\n"
         f"Лимит: <b>{limit_sec} сек.</b>\n"
         f"Лимиты API: {html.escape(limits_line)}"
         f"{warning_block}"
@@ -8644,6 +8653,7 @@ async def open_audio_settings(callback: CallbackQuery, *, answer: bool = True):
     builder.button(text="🏢 Выбрать провайдера", callback_data="admin_select_transcription_provider")
     builder.button(text="🤖 Выбрать модель", callback_data="admin_audio_model")
     builder.button(text="⏱️ Лимит аудио", callback_data="set_audio_limit")
+    builder.button(text="🛡 Аудио резерв", callback_data="admin_ai_audio_fallback")
     builder.button(text="⬅️ Назад", callback_data="admin_ai_keys")
     builder.adjust(1)
     await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
@@ -8696,6 +8706,161 @@ async def open_audio_model_picker(callback: CallbackQuery, state: FSMContext | N
     )
     if state is not None:
         await state.update_data(model_picker_return="admin_ai_audio")
+    await callback.answer()
+
+
+async def _render_audio_fallback(target: CallbackQuery | Message):
+    from audio_transcription import (
+        format_audio_limits_line,
+        get_transcription_fallback_warnings,
+        normalize_transcription_provider,
+    )
+
+    target_message = getattr(target, "message", target)
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    enabled = bool(getattr(config, "allow_transcription_fallback", False)) if config else False
+    provider = normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None) if config else None)
+    model = str(getattr(config, "transcription_fallback_model", None) or "").strip() if config else ""
+    status = "Включён" if enabled else "Выключен"
+    warnings = get_transcription_fallback_warnings(config)
+    warning_block = ("\n\n" + "\n".join(warnings)) if warnings else ""
+    limits_line = format_audio_limits_line(provider, platform="telegram") if provider else ""
+    limits_block = f"\nЛимиты API: {html.escape(limits_line)}" if limits_line else ""
+    text = (
+        "🛡 <b>Аудио резерв</b>\n\n"
+        f"Статус: <b>{status}</b>\n"
+        f"Провайдер: <b>{html.escape(provider or 'не выбран')}</b>\n"
+        f"Модель: <code>{html.escape(model or 'не выбрана')}</code>"
+        f"{limits_block}"
+        f"{warning_block}"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.button(text="❌ Выключить" if enabled else "✅ Включить", callback_data="admin_ai_audio_fallback_toggle")
+    builder.button(text="🏢 Выбрать провайдера", callback_data="admin_ai_audio_fallback_provider")
+    builder.button(text="🤖 Выбрать модель", callback_data="admin_ai_audio_fallback_model")
+    builder.button(text="⬅️ Назад", callback_data="admin_ai_audio")
+    builder.adjust(1)
+    await target_message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="HTML")
+
+
+async def _show_audio_fallback_provider_picker(callback: CallbackQuery):
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    current = str(getattr(config, "transcription_fallback_provider", None) or "").strip() if config else ""
+    builder = InlineKeyboardBuilder()
+    for provider in get_capability_providers("transcription_fallback"):
+        label = f"✅ {provider}" if provider == current else provider
+        builder.button(text=label, callback_data=f"admin_ai_audio_fallback_set_provider_{provider}")
+    builder.button(text="⬅️ Назад", callback_data="admin_ai_audio_fallback")
+    builder.adjust(2)
+    await callback.message.edit_text("Выберите провайдера для аудио резерва:", reply_markup=builder.as_markup())
+
+
+@router.callback_query(F.data == "admin_ai_audio_fallback")
+async def open_audio_fallback(callback: CallbackQuery):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    await _render_audio_fallback(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_ai_audio_fallback_toggle")
+async def toggle_audio_fallback_screen(callback: CallbackQuery):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    from audio_transcription import normalize_transcription_provider
+
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+        if not config:
+            await callback.answer("Ошибка: конфигурация ИИ не найдена.", show_alert=True)
+            return
+        if not config.allow_transcription_fallback and not normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None)):
+            await callback.answer("Сначала выберите провайдера.", show_alert=True)
+            await _show_audio_fallback_provider_picker(callback)
+            return
+        config.allow_transcription_fallback = not bool(config.allow_transcription_fallback)
+        await session.commit()
+    await _render_audio_fallback(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_ai_audio_fallback_provider")
+async def open_audio_fallback_provider_picker(callback: CallbackQuery):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    await _show_audio_fallback_provider_picker(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_ai_audio_fallback_set_provider_"))
+async def set_audio_fallback_provider_screen(callback: CallbackQuery):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    from audio_transcription import select_or_default_transcription_model
+
+    provider = canonical_provider_name(callback.data.replace("admin_ai_audio_fallback_set_provider_", "", 1))
+    if provider not in get_capability_providers("transcription_fallback"):
+        await callback.answer("Провайдер не поддерживает транскрибацию.", show_alert=True)
+        return
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+        if not config:
+            await callback.answer("Ошибка: конфигурация ИИ не найдена.", show_alert=True)
+            return
+        same_provider = canonical_provider_name(getattr(config, "transcription_fallback_provider", None)) == provider
+        existing_fb_model = str(getattr(config, "transcription_fallback_model", None) or "").strip()
+        selectable = get_selectable_models(provider, channel="transcription_fallback")
+        if same_provider and existing_fb_model in selectable:
+            next_model = existing_fb_model
+        else:
+            next_model = select_or_default_transcription_model(config, provider)
+        config.transcription_fallback_provider = provider
+        config.transcription_fallback_model = next_model
+        await session.commit()
+    await _render_audio_fallback(callback)
+    await callback.answer(f"✅ Резерв: {provider}")
+
+
+@router.callback_query(F.data == "admin_ai_audio_fallback_model")
+async def open_audio_fallback_model_picker(callback: CallbackQuery, state: FSMContext | None = None):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    from audio_transcription import TRANSCRIPTION_MODEL_INFO, normalize_transcription_provider
+
+    async with async_session_maker() as session:
+        config = await session.get(AIConfig, 1)
+    provider = normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None) if config else None)
+    if not provider or provider not in get_capability_providers("transcription_fallback"):
+        await callback.answer("Сначала выберите провайдера.", show_alert=True)
+        await _show_audio_fallback_provider_picker(callback)
+        return
+    models = get_selectable_models(provider, channel="transcription_fallback")
+    info = {**MODELS_INFO.get(provider, {}), **TRANSCRIPTION_MODEL_INFO.get(provider, {})}
+    current_model = str(getattr(config, "transcription_fallback_model", None) or "").strip() if config else ""
+    lines = [f"Выберите модель аудио резерва (<b>{html.escape(provider)}</b>):"]
+    for model_id in models:
+        meta = info.get(model_id, {"name": model_id, "desc": "Доступная модель."})
+        lines.append(f"▪️ <b>{html.escape(meta['name'])}</b> — {html.escape(meta.get('desc', ''))}")
+    await callback.message.edit_text(
+        "\n".join(lines),
+        reply_markup=kb.model_selection_keyboard(
+            provider,
+            {model: info.get(model, {"name": model, "desc": "Доступная модель."}) for model in models},
+            channel="transcription_fallback",
+            back_callback="admin_ai_audio_fallback",
+            current_model=current_model or None,
+        ),
+        parse_mode="HTML",
+    )
+    if state is not None:
+        await state.update_data(model_picker_return="admin_ai_audio_fallback")
     await callback.answer()
 
 
@@ -13448,6 +13613,8 @@ async def cancel_handler(callback: CallbackQuery, state: FSMContext):
         await open_ai_common_settings(callback)
     elif target_menu_callback_data == "admin_ai_audio":
         await open_audio_settings(callback, answer=False)
+    elif target_menu_callback_data == "admin_ai_audio_fallback":
+        await _render_audio_fallback(callback)
     elif target_menu_callback_data == "admin_ai_vision":
         await open_vision_settings(callback)
     elif target_menu_callback_data == "admin_ai_image_generation":

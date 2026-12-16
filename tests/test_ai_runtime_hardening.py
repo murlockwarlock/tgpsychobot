@@ -179,7 +179,7 @@ def test_gemini_preview_cannot_return_to_the_vision_picker_after_migration():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "channel",
-    ("chat", "fallback", "vision", "vision_fallback", "image_gen", "image_edit", "transcription"),
+    ("chat", "fallback", "vision", "vision_fallback", "image_gen", "image_edit", "transcription", "transcription_fallback"),
 )
 async def test_all_telegram_ai_model_callbacks_are_bounded_and_catalog_bound(channel, monkeypatch):
     import handlers
@@ -205,6 +205,9 @@ async def test_all_telegram_ai_model_callbacks_are_bounded_and_catalog_bound(cha
             image_edit_provider=provider,
             image_edit_model=None,
             transcription_provider=provider,
+            transcription_fallback_provider=provider,
+            transcription_fallback_model=None,
+            openai_transcription_model=None,
             kie_transcription_model=None,
             deepgram_model=None,
         )
@@ -341,6 +344,13 @@ async def test_all_telegram_ai_model_callbacks_are_bounded_and_catalog_bound(cha
                     handlers.view_provider_model_choices, f"view_provider_models_{provider}", provider
                 )
                 _collect_rendered_keyboard_issues("provider_settings", provider, [("view_provider_model_choices", dg_markup)], expected_models)
+        elif channel == "transcription_fallback":
+            markup = await _render_markup(
+                handlers.open_audio_fallback_model_picker, "admin_ai_audio_fallback_model", provider
+            )
+            _collect_rendered_keyboard_issues(
+                "transcription_fallback", provider, [("open_audio_fallback_model_picker", markup)], expected_models
+            )
         elif channel == "vision":
             markup = await _render_markup(handlers.admin_change_vision_model_list, "admin_change_vision_model", provider)
             _collect_rendered_keyboard_issues("vision", provider, [("admin_change_vision_model_list", markup)], expected_models)

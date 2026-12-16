@@ -2863,6 +2863,26 @@ class MaxBotApplication:
                 await self.client.answer_callback(callback.callback_id)
                 await admin_ai_service.show_audio_model(self.client, chat_id)
                 return
+            if data == "admin_ai_audio_fallback":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_audio_fallback_screen(self.client, chat_id)
+                return
+            if data == "admin_ai_audio_fallback_toggle":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.toggle_audio_fallback(self.client, chat_id)
+                return
+            if data == "admin_ai_audio_fallback_provider":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_audio_fallback_models(self.client, chat_id)
+                return
+            if data == "admin_ai_audio_fallback_model":
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.show_audio_fallback_model(self.client, chat_id)
+                return
             if data == "admin_ai_vision":
                 await admin_ai_service.show_vision(self.client, chat_id)
                 return
@@ -4114,6 +4134,25 @@ class MaxBotApplication:
                     await self.client.send_message(chat_id=chat_id, text="Недопустимая модель. Настройки не изменены.")
                     return
                 await admin_ai_service.save_vision_fallback_model(self.client, chat_id, provider, model_name)
+                return
+            if data.startswith("admin_ai_set_audio_fallback_provider_"):
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                await admin_ai_service.set_audio_fallback_provider(
+                    self.client,
+                    chat_id,
+                    data.replace("admin_ai_set_audio_fallback_provider_", "", 1),
+                )
+                return
+            if data.startswith("admin_ai_save_audio_fallback_"):
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
+                await self.client.answer_callback(callback.callback_id)
+                payload = data.replace("admin_ai_save_audio_fallback_", "", 1)
+                provider, separator, model_name = payload.partition("_")
+                if not separator:
+                    await self.client.send_message(chat_id=chat_id, text="Недопустимая модель. Настройки не изменены.")
+                    return
+                await admin_ai_service.save_audio_fallback_model(self.client, chat_id, provider, model_name)
                 return
             if data == "admin_ai_set_kie_threshold":
                 await admin_ai_service.start_set_kie_threshold(self.client, self.states, chat_id, user_id)
