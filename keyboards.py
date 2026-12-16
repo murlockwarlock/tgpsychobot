@@ -36,6 +36,7 @@ from ai_log_export import (
     build_ai_logs_select_page_callback,
     build_ai_logs_toggle_callback,
     format_period_short_label,
+    VALID_PRESET_PERIODS,
 )
 from provider_models import (
     build_reasoning_callback_token,
@@ -2597,7 +2598,7 @@ def admin_ai_logs_keyboard(
     request_type = request_type if request_type in {"all", "chat", "followup"} else "all"
     status = status if status in {"all", "success", "error"} else "all"
     has_custom_dates = period == "custom" and date_from is not None and date_to is not None
-    effective_period = "custom" if has_custom_dates else period
+    effective_period = "custom" if has_custom_dates else (period if period in VALID_PRESET_PERIODS else "all")
     selected_set = {int(item) for item in (selected_ids or ())}
 
     def list_callback(
@@ -2805,7 +2806,7 @@ def admin_ai_log_detail_keyboard(
     back_cb = build_ai_logs_list_callback(
         page=page,
         filter_user_id=filter_user_id,
-        period="custom" if has_custom_dates else period,
+        period="custom" if has_custom_dates else (period if period in VALID_PRESET_PERIODS else "all"),
         date_from=date_from if has_custom_dates else None,
         date_to=date_to if has_custom_dates else None,
         request_type=request_type,

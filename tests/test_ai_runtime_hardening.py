@@ -79,8 +79,9 @@ class _MaxClient:
 
 
 class _TelegramCallback:
-    def __init__(self, data, *, with_message=False):
+    def __init__(self, data, *, with_message=False, user_id=1):
         self.data = data
+        self.from_user = SimpleNamespace(id=user_id)
         self.answers = []
         if with_message:
             self.message = SimpleNamespace(edit_text=AsyncMock())
@@ -212,6 +213,7 @@ async def test_all_telegram_ai_model_callbacks_are_bounded_and_catalog_bound(cha
     async def _render_markup(handler, data, provider):
         session = _SessionContext(config=_config_for(provider))
         monkeypatch.setattr(handlers, "async_session_maker", lambda: session)
+        monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
         callback = _TelegramCallback(data, with_message=True)
         await handler(callback)
         assert callback.message.edit_text.await_count == 1, (handler.__name__, provider, data, callback.answers)
@@ -378,6 +380,7 @@ async def test_telegram_legacy_callback_fails_closed_against_current_provider(mo
     )
     session = _SessionContext(config=config)
     monkeypatch.setattr(handlers, "async_session_maker", lambda: session)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     callback = _TelegramCallback("save_fallback_model_gemini-3.7-flash")
     await handlers.save_fallback_model(callback)
@@ -399,6 +402,7 @@ async def test_telegram_compact_callback_persists_exact_kie_image_generation_pai
     )
     session = _SessionContext(config=config)
     monkeypatch.setattr(handlers, "async_session_maker", lambda: session)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     callback = _TelegramCallback(build_telegram_model_callback_data(PROVIDER_KIE, "image_gen", model))
     await handlers.handle_compact_model_callback(callback)
@@ -419,6 +423,7 @@ async def test_telegram_stale_compact_callback_does_not_write(monkeypatch):
     )
     session = _SessionContext(config=config)
     monkeypatch.setattr(handlers, "async_session_maker", lambda: session)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
 
     callback = _TelegramCallback("ai_m_g_" + ("0" * 32))
     await handlers.handle_compact_model_callback(callback)

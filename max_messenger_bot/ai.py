@@ -66,9 +66,7 @@ from vector_store import search_relevant_chunks
 from translation_service import resolve_user_effective_locale
 from provider_models import (
     DEEPGRAM_DEFAULT_MODEL,
-    DEEPSEEK_CHAT_MAX_TOKENS,
     DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
-    GEMINI_CHAT_MAX_TOKENS,
     PROVIDER_CLAUDE,
     PROVIDER_DEEPSEEK,
     PROVIDER_GEMINI,
@@ -95,9 +93,11 @@ from provider_adapters import (
     anthropic_capture_payload,
     build_openrouter_vision_layout,
     build_safe_deepseek_response_payload,
+    build_safe_openai_compat_response_payload,
     call_deepgram,
     call_openrouter,
     call_perplexity,
+    close_async_client,
     extract_anthropic_message_text,
     extract_gemini_candidate_text,
     normalize_provider_error_classification,
@@ -403,37 +403,50 @@ async def _call_openai(
     ensure_model_available(PROVIDER_OPENAI, target_model)
     base_url = os.getenv("BASE_URL_OPENAI", "https://api.openai.com/v1")
     client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
-    payload: dict = {
-        "model": target_model,
-        "messages": build_openai_chat_messages(request_layout or _legacy_layout(messages)),
-    }
-    if max_completion_tokens is not None:
-        payload["max_completion_tokens"] = max_completion_tokens
-    if temperature is not None and not target_model.startswith("gpt-5.6"):
-        payload["temperature"] = temperature
-    _capture_ai_request(
-        request_capture,
-        provider="OpenAI",
-        endpoint=f"{base_url.rstrip('/')}/chat/completions",
-        payload=payload,
-    )
-    if activity_tracker is not None:
-        try:
-            await activity_tracker.mark_outbound_attempt_once()
-        except Exception as act_err:
-            log.warning("Failed to mark activity before outbound call: %s", act_err)
-    response = await client.chat.completions.create(**payload)
-    meta = capture_provider_response_metadata(request_capture, response, http_status=200)
-    content = response.choices[0].message.content or ""
-    if (not isinstance(content, str) or not content.strip()) and is_truncated_finish_reason(meta["finish_reason"]):
-        err = AIResponseError(f"OpenAI исчерпал лимит токенов вывода (finish_reason={meta['finish_reason']})")
-        err.classification = "output_budget_exhausted"
-        err.http_status = 200
-        err.finish_reason = meta["finish_reason"]
-        if meta["usage"] is not None:
-            err.usage = meta["usage"]
-        raise err
-    return content
+    try:
+        payload: dict = {
+            "model": target_model,
+            "messages": build_openai_chat_messages(request_layout or _legacy_layout(messages)),
+        }
+        if max_completion_tokens is not None:
+            payload["max_completion_tokens"] = max_completion_tokens
+        if temperature is not None and not target_model.startswith("gpt-5.6"):
+            payload["temperature"] = temperature
+        _capture_ai_request(
+            request_capture,
+            provider="OpenAI",
+            endpoint=f"{base_url.rstrip('/')}/chat/completions",
+            payload=payload,
+        )
+        if activity_tracker is not None:
+            try:
+                await activity_tracker.mark_outbound_attempt_once()
+            except Exception as act_err:
+                log.warning("Failed to mark activity before outbound call: %s", act_err)
+        response = await client.chat.completions.create(**payload)
+        meta = capture_provider_response_metadata(request_capture, response, http_status=200)
+        if response is None:
+            err = AIResponseError("OpenAI вернул пустой ответ")
+            err.classification = "empty_response"
+            raise err
+        choices = getattr(response, "choices", None)
+        if not choices:
+            err = AIResponseError("OpenAI вернул ответ без choices")
+            err.classification = "empty_response"
+            raise err
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None) or ""
+        if (not isinstance(content, str) or not content.strip()) and is_truncated_finish_reason(meta["finish_reason"]):
+            err = AIResponseError(f"OpenAI исчерпал лимит токенов вывода (finish_reason={meta['finish_reason']})")
+            err.classification = "output_budget_exhausted"
+            err.http_status = 200
+            err.finish_reason = meta["finish_reason"]
+            if meta["usage"] is not None:
+                err.usage = meta["usage"]
+            raise err
+        return content if isinstance(content, str) else ""
+    finally:
+        await close_async_client(client)
 
 
 async def _call_deepseek(
@@ -482,9 +495,12 @@ async def _call_deepseek(
             await activity_tracker.mark_outbound_attempt_once()
         except Exception as act_err:
             log.warning("Failed to mark activity before outbound call: %s", act_err)
-    response = await client.chat.completions.create(
-        **payload,
-    )
+    try:
+        response = await client.chat.completions.create(
+            **payload,
+        )
+    finally:
+        await close_async_client(client)
     visible_content, diagnostics = inspect_deepseek_response(
         response,
         model=normalized_model,
@@ -568,37 +584,43 @@ async def _call_claude(
     if layout.current_user_content is not None:
         anthropic_messages.append({"role": "user", "content": layout.current_user_content})
     client = anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout, max_retries=0)
-    payload: dict = {
-        "model": target_model,
-        "max_tokens": max_output_tokens or get_chat_output_token_limit(PROVIDER_CLAUDE, target_model),
-        "system": build_anthropic_system(layout),
-        "messages": anthropic_messages,
-    }
-    if temperature is not None and not should_omit_claude_sampling(target_model):
-        payload["temperature"] = temperature
-    _capture_ai_request(
-        request_capture,
-        provider="Claude",
-        endpoint="https://api.anthropic.com/v1/messages",
-        payload=anthropic_capture_payload(payload),
-    )
-    if activity_tracker is not None:
+    try:
+        payload: dict = {
+            "model": target_model,
+            "max_tokens": max_output_tokens or get_chat_output_token_limit(PROVIDER_CLAUDE, target_model),
+            "system": build_anthropic_system(layout),
+            "messages": anthropic_messages,
+        }
+        if temperature is not None and not should_omit_claude_sampling(target_model):
+            payload["temperature"] = temperature
+        _capture_ai_request(
+            request_capture,
+            provider="Claude",
+            endpoint="https://api.anthropic.com/v1/messages",
+            payload=anthropic_capture_payload(payload),
+        )
+        if activity_tracker is not None:
+            try:
+                await activity_tracker.mark_outbound_attempt_once()
+            except Exception as act_err:
+                log.warning("Failed to mark activity before outbound call: %s", act_err)
         try:
-            await activity_tracker.mark_outbound_attempt_once()
-        except Exception as act_err:
-            log.warning("Failed to mark activity before outbound call: %s", act_err)
-    response = await send_anthropic_message(client, payload)
-    meta = capture_provider_response_metadata(request_capture, response, http_status=200)
-    text = extract_anthropic_message_text(response)
-    if not text.strip() and is_truncated_finish_reason(meta["finish_reason"]):
-        err = AIResponseError(f"Claude исчерпал лимит токенов вывода (finish_reason={meta['finish_reason']})")
-        err.classification = "output_budget_exhausted"
-        err.http_status = 200
-        err.finish_reason = meta["finish_reason"]
-        if meta["usage"] is not None:
-            err.usage = meta["usage"]
-        raise err
-    return text
+            response = await send_anthropic_message(client, payload)
+        except ProviderAdapterError as exc:
+            raise _wrap_provider_adapter_error(exc) from None
+        meta = capture_provider_response_metadata(request_capture, response, http_status=200)
+        text = extract_anthropic_message_text(response)
+        if not text.strip() and is_truncated_finish_reason(meta["finish_reason"]):
+            err = AIResponseError(f"Claude исчерпал лимит токенов вывода (finish_reason={meta['finish_reason']})")
+            err.classification = "output_budget_exhausted"
+            err.http_status = 200
+            err.finish_reason = meta["finish_reason"]
+            if meta["usage"] is not None:
+                err.usage = meta["usage"]
+            raise err
+        return text
+    finally:
+        await close_async_client(client)
 
 
 def _build_gemini_proxy_transport():
@@ -792,7 +814,11 @@ def _extract_kie_chat_text(payload: dict) -> str:
         if isinstance(content, str):
             return content.strip()
         if isinstance(content, list):
-            parts = [item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text"]
+            parts = [
+                item.get("text", "")
+                for item in content
+                if isinstance(item, dict) and item.get("type") == "text" and not item.get("thought")
+            ]
             return "\n".join(p for p in parts if p).strip()
     return ""
 
@@ -983,10 +1009,19 @@ async def _call_kie_vision_inference(
     usage_data = extract_provider_usage(response_payload)
     provider_code_val = resp_json.get("code") if isinstance(resp_json, dict) else None
 
+    text = _extract_kie_chat_text(response_payload) if isinstance(response_payload, dict) else ""
     safe_resp_payload = None
     try:
-        import json
-        safe_resp_payload = json.dumps(response_payload, ensure_ascii=False) if isinstance(response_payload, dict) else str(response_payload)
+        safe_resp_payload = (
+            build_safe_openai_compat_response_payload(
+                response_payload,
+                finish_reason=finish_reason,
+                usage=usage_data,
+                visible_text=text,
+            )
+            if isinstance(response_payload, dict)
+            else None
+        )
     except Exception:
         safe_resp_payload = None
 
@@ -1021,17 +1056,17 @@ async def _call_kie_vision_inference(
             provider_response_payload=safe_resp_payload,
         )
 
-    if finish_reason == "length":
+    if is_truncated_finish_reason(finish_reason):
         raise attach_error_metadata(
             AIResponseError("KIE vision response exceeded token budget"),
             classification="output_budget_exhausted",
-            finish_reason="length",
+            finish_reason=finish_reason,
             http_status=response.status_code,
             diagnostics=diag_meta,
             provider_response_payload=safe_resp_payload,
+            usage=usage_data,
         )
 
-    text = _extract_kie_chat_text(response_payload)
     if not text or not text.strip():
         raise attach_error_metadata(
             AIResponseError("KIE multimodal request returned empty content"),
@@ -1175,16 +1210,26 @@ async def _call_kie_multimodal(
                 json=payload,
             )
         raw_payload = _kie_payload_from_response(response)
+        captured_meta: dict = {}
         if isinstance(raw_payload, dict):
             raw_meta = extract_kie_chat_response_metadata(response, "openai_chat", stream=False, payload=raw_payload)
-            capture_provider_response_metadata(request_capture, http_status=response.status_code, **raw_meta)
+            captured_meta = capture_provider_response_metadata(request_capture, http_status=response.status_code, **raw_meta)
         response_payload = _validate_kie_json_response(
             response.status_code, raw_payload,
             context="Ошибка обращения к KIE multimodal API",
         )
         text = _extract_kie_chat_text(response_payload)
         if not text:
-            raise AIServiceError("KIE multimodal request returned empty content")
+            mm_finish = captured_meta.get("finish_reason")
+            if is_truncated_finish_reason(mm_finish):
+                err = AIResponseError(f"KIE multimodal исчерпал лимит токенов вывода (finish_reason={mm_finish})")
+                err.classification = "output_budget_exhausted"
+                err.http_status = response.status_code
+                err.finish_reason = mm_finish
+                if captured_meta.get("usage") is not None:
+                    err.usage = captured_meta["usage"]
+                raise err
+            raise AIResponseError("KIE multimodal request returned empty content")
         return text
     except (InsufficientBalanceError, AIServiceError):
         raise
@@ -1977,10 +2022,17 @@ async def get_ai_response(
                 or diag_exhausted
             ):
                 diag_finish = (
-                    diag.get("finish_reason", "length")
+                    diag.get("finish_reason")
                     if isinstance(diag, dict)
-                    else getattr(diag, "finish_reason", "length")
-                ) if diag else "length"
+                    else getattr(diag, "finish_reason", None)
+                ) if diag else None
+                resolved_finish = (
+                    err_meta.get("finish_reason")
+                    or primary_capture.get("finish_reason")
+                    or getattr(primary_err, "finish_reason", None)
+                    or diag_finish
+                    or "length"
+                )
                 diag_vis_len = (
                     diag.get("visible_content_length", 0)
                     if isinstance(diag, dict)
@@ -1997,7 +2049,7 @@ async def get_ai_response(
                     user_id=user_id,
                     provider=primary_prov,
                     model=primary_mod,
-                    finish_reason=diag_finish or "length",
+                    finish_reason=resolved_finish,
                     visible_content_length=diag_vis_len or 0,
                     reasoning_content_length=diag_reas_len or 0,
                     max_tokens=resolve_reported_output_budget(
@@ -2289,94 +2341,103 @@ async def get_ai_response(
                     fb_tokens = wire_max_output_tokens(fb_model_settings)
                     fb_temperature = wire_temperature(fb_model_settings)
                     fb_reasoning_effort = wire_reasoning_effort(fb_model_settings)
-                    if fb_key == "openai":
-                        return await _call_openai(
-                            fb_api_key, fb_model, [], fb_temperature,
-                            request_layout=request_layout,
-                            request_capture=attempt_capture,
-                            activity_tracker=activity_tracker,
-                            max_completion_tokens=fb_tokens,
-                            timeout=fb_timeout,
-                        )
-                    elif fb_key in {"claude", "anthropic"}:
-                        return await _call_claude(
-                            fb_api_key, fb_model, [], stable_system_prompt, fb_temperature,
-                            request_layout=request_layout,
-                            request_capture=attempt_capture,
-                            activity_tracker=activity_tracker,
-                            max_output_tokens=fb_tokens,
-                            timeout=fb_timeout,
-                        )
-                    elif fb_key == "gemini":
-                        return await _call_gemini(
-                            fb_api_key, fb_model, [], stable_system_prompt, fb_temperature,
-                            request_layout=request_layout,
-                            request_capture=attempt_capture,
-                            activity_tracker=activity_tracker,
-                            max_output_tokens=fb_tokens,
-                            timeout=fb_timeout,
-                        )
-                    elif fb_key == "deepseek":
-                        return await _call_deepseek(
-                            fb_api_key, fb_model, [], fb_temperature,
-                            request_layout=request_layout,
-                            request_capture=attempt_capture,
-                            activity_tracker=activity_tracker,
-                            max_output_tokens=fb_tokens,
-                            reasoning_effort=fb_reasoning_effort,
-                            timeout=fb_timeout,
-                        )
-                    elif fb_key == "kie":
-                        return await _call_kie_text_chat(
-                            fb_api_key, _get_kie_base_url(ai_config), fb_model, [],
-                            stable_system_prompt, fb_temperature,
-                            request_layout=request_layout,
-                            request_capture=attempt_capture,
-                            activity_tracker=activity_tracker,
-                            max_output_tokens=fb_tokens,
-                            timeout=fb_timeout,
-                        )
-                    elif fb_key == "openrouter":
-                        try:
-                            or_kwargs: dict = {
-                                "temperature": fb_temperature,
-                                "max_output_tokens": fb_tokens,
-                                "reasoning_effort": fb_reasoning_effort,
-                                "timeout": fb_timeout,
-                                "request_capture": attempt_capture,
-                                "activity_tracker": activity_tracker,
-                            }
-                            if max_transport_attempts is not None and max_transport_attempts != 2:
-                                or_kwargs["retries"] = max(0, max_transport_attempts - 1)
-                            return await call_openrouter(
-                                fb_api_key,
-                                request_layout,
-                                fb_model,
-                                **or_kwargs,
+
+                    async def _dispatch_fb():
+                        if fb_key == "openai":
+                            return await _call_openai(
+                                fb_api_key, fb_model, [], fb_temperature,
+                                request_layout=request_layout,
+                                request_capture=attempt_capture,
+                                activity_tracker=activity_tracker,
+                                max_completion_tokens=fb_tokens,
+                                timeout=fb_timeout,
                             )
-                        except ProviderAdapterError as exc:
-                            raise _wrap_provider_adapter_error(exc) from exc
-                    elif fb_key == "perplexity":
-                        try:
-                            ppx_kwargs: dict = {
-                                "temperature": fb_temperature,
-                                "max_output_tokens": fb_tokens,
-                                "timeout": fb_timeout,
-                                "request_capture": attempt_capture,
-                                "activity_tracker": activity_tracker,
-                            }
-                            if max_transport_attempts is not None and max_transport_attempts != 2:
-                                ppx_kwargs["max_attempts"] = max(1, max_transport_attempts)
-                            return await call_perplexity(
-                                fb_api_key,
-                                request_layout,
-                                fb_model,
-                                **ppx_kwargs,
+                        elif fb_key in {"claude", "anthropic"}:
+                            return await _call_claude(
+                                fb_api_key, fb_model, [], stable_system_prompt, fb_temperature,
+                                request_layout=request_layout,
+                                request_capture=attempt_capture,
+                                activity_tracker=activity_tracker,
+                                max_output_tokens=fb_tokens,
+                                timeout=fb_timeout,
                             )
-                        except ProviderAdapterError as exc:
-                            raise _wrap_provider_adapter_error(exc) from exc
-                    else:
-                        raise AIServiceError(f"Неизвестный фолбэк провайдер: {fb_provider}")
+                        elif fb_key == "gemini":
+                            return await _call_gemini(
+                                fb_api_key, fb_model, [], stable_system_prompt, fb_temperature,
+                                request_layout=request_layout,
+                                request_capture=attempt_capture,
+                                activity_tracker=activity_tracker,
+                                max_output_tokens=fb_tokens,
+                                timeout=fb_timeout,
+                            )
+                        elif fb_key == "deepseek":
+                            return await _call_deepseek(
+                                fb_api_key, fb_model, [], fb_temperature,
+                                request_layout=request_layout,
+                                request_capture=attempt_capture,
+                                activity_tracker=activity_tracker,
+                                max_output_tokens=fb_tokens,
+                                reasoning_effort=fb_reasoning_effort,
+                                timeout=fb_timeout,
+                            )
+                        elif fb_key == "kie":
+                            return await _call_kie_text_chat(
+                                fb_api_key, _get_kie_base_url(ai_config), fb_model, [],
+                                stable_system_prompt, fb_temperature,
+                                request_layout=request_layout,
+                                request_capture=attempt_capture,
+                                activity_tracker=activity_tracker,
+                                max_output_tokens=fb_tokens,
+                                timeout=fb_timeout,
+                            )
+                        elif fb_key == "openrouter":
+                            try:
+                                or_kwargs: dict = {
+                                    "temperature": fb_temperature,
+                                    "max_output_tokens": fb_tokens,
+                                    "reasoning_effort": fb_reasoning_effort,
+                                    "timeout": fb_timeout,
+                                    "request_capture": attempt_capture,
+                                    "activity_tracker": activity_tracker,
+                                }
+                                if max_transport_attempts is not None and max_transport_attempts != 2:
+                                    or_kwargs["retries"] = max(0, max_transport_attempts - 1)
+                                return await call_openrouter(
+                                    fb_api_key,
+                                    request_layout,
+                                    fb_model,
+                                    **or_kwargs,
+                                )
+                            except ProviderAdapterError as exc:
+                                raise _wrap_provider_adapter_error(exc) from exc
+                        elif fb_key == "perplexity":
+                            try:
+                                ppx_kwargs: dict = {
+                                    "temperature": fb_temperature,
+                                    "max_output_tokens": fb_tokens,
+                                    "timeout": fb_timeout,
+                                    "request_capture": attempt_capture,
+                                    "activity_tracker": activity_tracker,
+                                }
+                                if max_transport_attempts is not None and max_transport_attempts != 2:
+                                    ppx_kwargs["max_attempts"] = max(1, max_transport_attempts)
+                                return await call_perplexity(
+                                    fb_api_key,
+                                    request_layout,
+                                    fb_model,
+                                    **ppx_kwargs,
+                                )
+                            except ProviderAdapterError as exc:
+                                raise _wrap_provider_adapter_error(exc) from exc
+                        else:
+                            raise AIServiceError(f"Неизвестный фолбэк провайдер: {fb_provider}")
+
+                    try:
+                        return await _dispatch_fb()
+                    finally:
+                        if isinstance(attempt_capture, dict):
+                            attempt_capture["_resolved_max_output_tokens"] = fb_tokens
+                            attempt_capture["_resolved_reasoning_effort"] = fb_model_settings.reasoning_effort
 
                 all_fb_log_ids: list[int] = []
                 fb_terminal_attempts: list = []
@@ -3255,8 +3316,9 @@ async def _analyze_deepseek(
         request_capture["finish_reason"] = finish_reason
         if usage is not None:
             request_capture["usage"] = usage
-    if finish_reason == "length":
+    if is_truncated_finish_reason(finish_reason):
         err = AIResponseError("DeepSeek Vision output budget exhausted")
+        err.classification = "output_budget_exhausted"
         err.http_status = 200
         err.finish_reason = finish_reason
         if usage is not None:
@@ -3264,6 +3326,7 @@ async def _analyze_deepseek(
         raise err
     if not isinstance(content, str) or not content.strip():
         err = AIResponseError("DeepSeek Vision returned empty content")
+        err.classification = "empty_response"
         err.http_status = 200
         err.finish_reason = finish_reason
         if usage is not None:
@@ -3334,7 +3397,6 @@ async def _analyze_gemini(
         ) from exc
 
     candidates = data.get("candidates", []) if isinstance(data, dict) else []
-    cand = candidates[0] if candidates else {}
     finish_reason = extract_provider_finish_reason(data)
     usage_meta = extract_provider_usage(data)
 
@@ -3603,7 +3665,12 @@ async def _analyze_claude(
             await activity_tracker.mark_outbound_attempt_once()
         except Exception as act_err:
             log.warning("Failed to mark activity before outbound call: %s", act_err)
-    response = await send_anthropic_message(client, payload)
+    try:
+        response = await send_anthropic_message(client, payload)
+    except ProviderAdapterError as exc:
+        raise _wrap_provider_adapter_error(exc) from None
+    finally:
+        await close_async_client(client)
 
     stop_reason = extract_provider_finish_reason(response)
     usage_dict = extract_provider_usage(response)
@@ -3634,15 +3701,6 @@ async def _analyze_claude(
 
     diag_meta = {"usage": usage_dict} if usage_dict else None
 
-    if not response or not getattr(response, "content", None):
-        raise attach_error_metadata(
-            AIResponseError("Claude vision returned empty content"),
-            classification="empty_response",
-            http_status=200,
-            diagnostics=diag_meta,
-            provider_response_payload=safe_resp_payload,
-        )
-
     if stop_reason in {"refusal", "safety"}:
         raise attach_error_metadata(
             AIServiceError("Claude vision request refused by model"),
@@ -3658,6 +3716,16 @@ async def _analyze_claude(
             AIResponseError("Claude vision response exceeded token budget"),
             classification="output_budget_exhausted",
             finish_reason="max_tokens",
+            http_status=200,
+            diagnostics=diag_meta,
+            provider_response_payload=safe_resp_payload,
+        )
+
+    if not response or not getattr(response, "content", None):
+        raise attach_error_metadata(
+            AIResponseError("Claude vision returned empty content"),
+            classification="empty_response",
+            finish_reason=str(stop_reason) if stop_reason else None,
             http_status=200,
             diagnostics=diag_meta,
             provider_response_payload=safe_resp_payload,
@@ -4769,6 +4837,7 @@ async def analyze_image(
                         details=str(last_exception),
                         exception=last_exception,
                         request_type="vision",
+                        finish_reason=getattr(last_exception, "finish_reason", None) or "length",
                         max_tokens=get_provider_vision_max_tokens(primary_provider, primary_model),
                         attempts=attempts,
                         platform=execution_context.platform,

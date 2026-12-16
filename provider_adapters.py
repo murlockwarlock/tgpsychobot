@@ -20,6 +20,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import httpx
 
 from ai_request_context import AIRequestLayout, _capture_ai_request, build_openai_chat_messages
+from ai_retry_policy import is_truncated_finish_reason
 from provider_models import (
     CLAUDE_NONSTREAMING_MAX_TOKENS,
     DEEPGRAM_DEFAULT_MODEL,
@@ -39,19 +40,80 @@ from provider_models import (
 log = logging.getLogger(__name__)
 
 
+def _parse_anthropic_max_tokens(payload: Mapping[str, Any]) -> int:
+    raw = payload.get("max_tokens")
+    if raw is None or isinstance(raw, bool):
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def anthropic_capture_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Return the wire-accurate Anthropic request payload for logging (includes stream=True when streamed)."""
-    if int(payload.get("max_tokens") or 0) > CLAUDE_NONSTREAMING_MAX_TOKENS:
+    if _parse_anthropic_max_tokens(payload) > CLAUDE_NONSTREAMING_MAX_TOKENS:
         return {**payload, "stream": True}
     return payload
 
 
+def _safe_anthropic_error_payload(exc: Exception) -> str:
+    body = getattr(exc, "body", None)
+    if isinstance(body, Mapping):
+        err_obj = body.get("error") if isinstance(body.get("error"), Mapping) else body
+        safe_env: dict[str, Any] = {}
+        for key in ("type", "message", "code"):
+            if err_obj.get(key) is not None:
+                safe_env[key] = err_obj[key]
+        if body.get("request_id") is not None:
+            safe_env["request_id"] = body["request_id"]
+        envelope: dict[str, Any] = {"type": "error"}
+        if safe_env:
+            envelope["error"] = safe_env
+        return json.dumps(envelope, ensure_ascii=False, default=str)
+    msg = str(body if body is not None else exc)[:500]
+    return json.dumps({"type": "error", "error": {"message": msg}}, ensure_ascii=False)
+
+
 async def send_anthropic_message(client: Any, payload: dict[str, Any]) -> Any:
     """Send an Anthropic Messages request, using SSE streaming above the documented 21,333-token non-streaming limit."""
-    if int(payload.get("max_tokens") or 0) > CLAUDE_NONSTREAMING_MAX_TOKENS:
-        async with client.messages.stream(**payload) as stream:
-            return await stream.get_final_message()
+    if _parse_anthropic_max_tokens(payload) > CLAUDE_NONSTREAMING_MAX_TOKENS:
+        stream_payload = {k: v for k, v in payload.items() if k != "stream"}
+        try:
+            async with client.messages.stream(**stream_payload) as stream:
+                message = await stream.get_final_message()
+        except AssertionError:
+            raise ProviderAdapterError(
+                "Anthropic SSE stream ended before receiving a message",
+                status=200,
+                category="empty_response",
+            ) from None
+        except Exception as exc:
+            if type(exc).__name__ == "APIStatusError" or (hasattr(exc, "body") and hasattr(exc, "response")):
+                try:
+                    exc.provider_response_payload = _safe_anthropic_error_payload(exc)
+                except Exception:
+                    pass
+            raise
+        if getattr(message, "type", None) == "message" and getattr(message, "stop_reason", None) is None:
+            raise ProviderAdapterError(
+                "Anthropic SSE stream closed before message completion (missing stop_reason)",
+                status=200,
+                category="empty_response",
+            )
+        return message
     return await client.messages.create(**payload)
+
+
+async def close_async_client(client: Any) -> None:
+    """Close an async SDK client without failing on minimal synchronous test stubs."""
+    if client is None:
+        return
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        result = close_fn()
+        if asyncio.iscoroutine(result):
+            await result
 
 
 def extract_anthropic_message_text(message: Any) -> str:
@@ -134,6 +196,30 @@ def redact_gemini_thought_parts(payload: Any) -> Any:
     return cleaned
 
 
+def build_safe_openai_compat_response_payload(
+    response: Any,
+    *,
+    finish_reason: str | None,
+    usage: Any,
+    visible_text: str | None = None,
+) -> str:
+    """Serialize allowlisted OpenAI-compatible metadata without leaking hidden reasoning/thought fields."""
+    resp_id = response.get("id") if isinstance(response, Mapping) else getattr(response, "id", None)
+    resp_model = response.get("model") if isinstance(response, Mapping) else getattr(response, "model", None)
+    choice: dict[str, Any] = {}
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
+    if isinstance(visible_text, str) and visible_text:
+        choice["message"] = {"content": visible_text}
+    payload: dict[str, Any] = {
+        "id": resp_id if isinstance(resp_id, str) else None,
+        "model": resp_model if isinstance(resp_model, str) else None,
+        "choices": [choice] if choice else [],
+        "usage": usage,
+    }
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
 def build_safe_deepseek_response_payload(
     response: Any,
     *,
@@ -141,15 +227,11 @@ def build_safe_deepseek_response_payload(
     usage: Any,
 ) -> str:
     """Serialize DeepSeek failure metadata without leaking hidden `reasoning_content`."""
-    resp_id = response.get("id") if isinstance(response, Mapping) else getattr(response, "id", None)
-    resp_model = response.get("model") if isinstance(response, Mapping) else getattr(response, "model", None)
-    payload: dict[str, Any] = {
-        "id": resp_id if isinstance(resp_id, str) else None,
-        "model": resp_model if isinstance(resp_model, str) else None,
-        "choices": [{"finish_reason": finish_reason}] if finish_reason is not None else [],
-        "usage": usage,
-    }
-    return json.dumps(payload, ensure_ascii=False, default=str)
+    return build_safe_openai_compat_response_payload(
+        response,
+        finish_reason=finish_reason,
+        usage=usage,
+    )
 
 
 @dataclass(frozen=True)
@@ -323,7 +405,8 @@ def _extract_message_text(content: Any) -> str:
             str(item.get("text", ""))
             for item in content
             if isinstance(item, dict)
-            and item.get("type") not in {"reasoning", "reasoning_text", "reasoning_details"}
+            and item.get("type") not in {"reasoning", "reasoning_text", "reasoning_details", "thinking", "redacted_thinking"}
+            and not item.get("thought")
             and not {"reasoning", "reasoning_details", "thinking"}.intersection(item)
             and isinstance(item.get("text"), str)
         ]
@@ -778,7 +861,13 @@ def _extract_perplexity_text(payload: dict[str, Any], request_capture: dict[str,
                 if isinstance(content, list):
                     parts: list[str] = []
                     for part in content:
-                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        if (
+                            isinstance(part, dict)
+                            and part.get("type") not in {"reasoning", "reasoning_text", "reasoning_details", "thinking", "redacted_thinking"}
+                            and not part.get("thought")
+                            and not {"reasoning", "reasoning_details", "thinking"}.intersection(part)
+                            and isinstance(part.get("text"), str)
+                        ):
                             parts.append(part["text"])
                         elif isinstance(part, str):
                             parts.append(part)
@@ -1431,7 +1520,7 @@ async def call_openrouter(
             {"finish_reason": finish_reason, "usage": usage},
             ensure_ascii=False,
         )
-        if finish_reason == "length":
+        if is_truncated_finish_reason(finish_reason):
             if request_capture is not None:
                 request_capture["classification"] = "output_budget_exhausted"
                 request_capture["provider_response_payload"] = safe_response

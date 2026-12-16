@@ -525,10 +525,12 @@ async def test_telegram_capability_model_choice_uses_same_stable_callback(
     model = get_default_model(provider, channel=channel)
     callback = SimpleNamespace(
         data=build_telegram_model_callback_data(provider, channel, model),
+        from_user=SimpleNamespace(id=1),
         message=SimpleNamespace(edit_text=AsyncMock()),
         answer=AsyncMock(),
     )
     monkeypatch.setattr(handlers, "async_session_maker", settings_db)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(handlers, "admin_ai_keys_models", AsyncMock())
 
     await handlers.handle_compact_model_callback(callback)
@@ -553,10 +555,12 @@ async def test_telegram_capability_model_choice_uses_same_stable_callback(
 async def test_non_active_chat_model_selection_returns_to_provider_list(settings_db, monkeypatch):
     callback = SimpleNamespace(
         data=build_telegram_model_callback_data(PROVIDER_OPENAI, "chat", "gpt-5.6-terra"),
+        from_user=SimpleNamespace(id=1),
         message=SimpleNamespace(edit_text=AsyncMock()),
         answer=AsyncMock(),
     )
     monkeypatch.setattr(handlers, "async_session_maker", settings_db)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     provider_card = AsyncMock()
     monkeypatch.setattr(handlers, "_render_provider_model_settings", provider_card)
 

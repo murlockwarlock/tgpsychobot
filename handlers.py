@@ -29,7 +29,10 @@ import logging
 import traceback
 import textwrap
 import json
+import tempfile
+import threading
 import zipfile
+from pathlib import Path
 import time
 from typing import Any
 from collections import OrderedDict, deque
@@ -146,7 +149,6 @@ from knowledge_base_admin import (
 from bot_restart import get_current_pm2_identity, schedule_pm2_restart, write_restart_marker
 from ai_log_context import (
     ai_log_context_label,
-    ai_log_usage_manifest_fields,
     apply_ai_log_context,
     format_ai_log_usage_html_lines,
 )
@@ -393,7 +395,8 @@ from result_history import (
 from sqlalchemy import delete
 from datetime import date, datetime, timedelta, timezone
 from telegram_birthdate import extract_birthdate_parts, format_birthdate, has_birthdate
-from time_helpers import format_msk, to_msk, utc_now
+from ai_model_settings import normalize_model_scope
+from time_helpers import to_msk, utc_now
 from vector_store import delete_document_vectors, update_case_study_index, search_relevant_case, delete_case_study_vectors
 from uuid import uuid4
 try:
@@ -684,6 +687,9 @@ async def _apply_registration_referral(
 
 @router.callback_query(F.data.startswith(TELEGRAM_MODEL_CALLBACK_PREFIX))
 async def handle_compact_model_callback(callback: CallbackQuery, state: FSMContext | None = None):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     resolved = resolve_telegram_model_callback(callback.data)
     if not resolved:
         await _reject_model_callback(callback)
@@ -6213,6 +6219,9 @@ async def stop_client_search(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("view_client_"))
 async def view_client_profile(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     await _clear_ai_log_date_prompt_state(state)
     view_parts = callback.data.split("_")
     if len(view_parts) >= 3 and view_parts[0:2] == ["view", "client"]:
@@ -6353,6 +6362,9 @@ async def toggle_history_access(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "admin_ai_settings")
 async def show_admin_ai_settings(callback: CallbackQuery, state: FSMContext | None = None):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     await _clear_ai_log_date_prompt_state(state)
     await admin_ai_settings(callback)
 
@@ -6961,7 +6973,11 @@ async def save_fallback_model_reasoning(callback: CallbackQuery):
         provider = canonical_provider_name(provider)
         active_provider = canonical_provider_name(config.fallback_provider)
         active_model = str(config.fallback_model).strip()
-        if active_provider != provider or (resolved is not None and active_model != model):
+        if active_provider != provider or (
+            resolved is not None
+            and normalize_model_scope(active_provider, active_model, "fallback")
+            != normalize_model_scope(provider, model, "fallback")
+        ):
             await callback.answer("Резервная модель изменилась. Откройте настройки заново.", show_alert=True)
             return
         if resolved is None:
@@ -7006,6 +7022,9 @@ async def start_fallback_model_max_tokens(callback: CallbackQuery, state: FSMCon
 
 @router.callback_query(F.data == "model_setting_max_tokens")
 async def start_model_max_tokens(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
     provider = _active_chat_model_scope(config)[0] if config else PROVIDER_DEEPSEEK
@@ -7014,6 +7033,9 @@ async def start_model_max_tokens(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("model_setting_max_tokens_"))
 async def start_model_max_tokens_for_provider(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     provider = canonical_provider_name(callback.data.replace("model_setting_max_tokens_", "", 1))
     await _start_model_max_tokens_for_provider(callback, state, provider)
 
@@ -7772,6 +7794,9 @@ async def set_fallback_provider(callback: CallbackQuery):
 
 @router.callback_query(F.data == "admin_ai_fallback_model")
 async def open_fallback_model_picker(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         provider = getattr(config, "fallback_provider", None) if config else None
@@ -7810,6 +7835,9 @@ async def open_fallback_model_picker(callback: CallbackQuery):
 
 @router.callback_query(F.data == "ai_ppx_fb_presets")
 async def show_perplexity_fallback_presets(callback: CallbackQuery, state: FSMContext | None = None):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         current_model = getattr(config, "fallback_model", None) if config else None
@@ -7835,6 +7863,9 @@ async def show_perplexity_fallback_presets(callback: CallbackQuery, state: FSMCo
 
 @router.callback_query(F.data.startswith("ai_ppx_fb_models:"))
 async def show_perplexity_fallback_models(callback: CallbackQuery, state: FSMContext | None = None):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     page_str = callback.data.split(":", 1)[1]
     try:
         page = int(page_str)
@@ -8010,6 +8041,9 @@ async def open_main_chat_settings(
     *,
     answer: bool = True,
 ):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     await _clear_pending_ai_settings_input_state(state)
     if state is not None and (await state.get_data()).get("model_picker_return"):
         await state.update_data(model_picker_return=None)
@@ -9965,7 +9999,9 @@ async def show_ai_logs_list(
         selected_ids=selected_ids,
     )
     if isinstance(event, CallbackQuery):
-        await _edit_ai_log_message(event.message, text, markup)
+        if not await _edit_ai_log_message(event.message, text, markup):
+            await _safe_answer_ai_log_callback(event, "Сообщение устарело. Откройте логи заново.", show_alert=True)
+            return
     else:
         await event.answer(text, reply_markup=markup, parse_mode="HTML")
 
@@ -10043,6 +10079,9 @@ async def show_ai_log_detail(
     date_from: date | None = None,
     date_to: date | None = None,
 ):
+    period, date_from, date_to, request_type, status = _normalize_ai_log_view_filters(
+        period, date_from, date_to, request_type, status
+    )
     async with async_session_maker() as session:
         log_entry = await session.get(AILog, log_id)
         if not log_entry:
@@ -10183,7 +10222,9 @@ async def show_ai_log_detail(
     )
     try:
         if isinstance(event, CallbackQuery):
-            await _edit_ai_log_message(event.message, text, markup)
+            if not await _edit_ai_log_message(event.message, text, markup):
+                await _safe_answer_ai_log_callback(event, "Сообщение устарело. Откройте логи заново.", show_alert=True)
+                return False
         else:
             await event.answer(text, reply_markup=markup, parse_mode="HTML")
     except Exception as exc:
@@ -10212,16 +10253,9 @@ def _build_ai_log_file_content(log_entry: AILog) -> str:
 _TELEGRAM_DOCUMENT_UPLOAD_TIMEOUT = 300
 
 
-def _zip_single_ai_log_bytes(filename: str, file_bytes: bytes) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr(filename, file_bytes)
-    return buf.getvalue()
-
-
 async def _send_telegram_document_with_timeout(
     target_message: Message,
-    document: BufferedInputFile,
+    document: BufferedInputFile | FSInputFile,
     *,
     caption: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
@@ -10244,50 +10278,124 @@ async def _send_telegram_document_with_timeout(
     )
 
 
+def _prepare_single_ai_log_payload(
+    log_entry: AILog,
+    log_id: int,
+    max_bytes: int,
+    tmp_dir: str | Path | None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, bytes | None, Path | None, bool]:
+    if cancel_event is not None and cancel_event.is_set():
+        return "", "", None, None, False
+    content = _build_ai_log_file_content(log_entry)
+    file_bytes = content.encode("utf-8")
+    del content
+    safe_provider = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.provider or "provider")[:32]
+    safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.model or "model")[:64]
+    filename = f"ai_log_{log_id}_{safe_provider}_{safe_model}.txt"
+    if len(file_bytes) <= max_bytes:
+        return filename, f"📄 Полный сырой лог ИИ #{log_id}", file_bytes, None, False
+    if cancel_event is not None and cancel_event.is_set():
+        return "", "", None, None, False
+    tmp_kwargs: dict[str, Any] = {"suffix": ".zip", "delete": False}
+    if tmp_dir is not None:
+        tmp_kwargs["dir"] = str(tmp_dir)
+    with tempfile.NamedTemporaryFile(**tmp_kwargs) as tmp_file:
+        tmp_path = Path(tmp_file.name)
+    try:
+        with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr(filename, file_bytes)
+        del file_bytes
+        if cancel_event is not None and cancel_event.is_set():
+            tmp_path.unlink(missing_ok=True)
+            return "", "", None, None, False
+        if tmp_path.stat().st_size > max_bytes:
+            tmp_path.unlink(missing_ok=True)
+            return filename, "", None, None, True
+        return (
+            f"{filename}.zip",
+            f"📦 Полный сырой лог ИИ #{log_id} (сжат в ZIP из-за лимита Telegram 50 МБ)",
+            None,
+            tmp_path,
+            False,
+        )
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 async def send_ai_log_file(callback: CallbackQuery, log_id: int):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     target_message = callback.message
     if target_message is None or not hasattr(target_message, "answer_document"):
         await _safe_answer_ai_log_callback(callback, "Не удалось отправить файл в это сообщение.", show_alert=True)
         return
 
-    async with async_session_maker() as session:
-        log_entry = await session.get(AILog, log_id)
-        if not log_entry:
-            await _safe_answer_ai_log_callback(callback, "Запись не найдена.", show_alert=True)
-            return
+    lock_key = (int(target_message.chat.id), int(callback.from_user.id))
+    if lock_key in _ACTIVE_AI_LOG_EXPORTS:
+        await _safe_answer_ai_log_callback(callback, "⏳ Выгрузка лога уже выполняется, дождитесь завершения.", show_alert=True)
+        return
 
-    content = _build_ai_log_file_content(log_entry)
-    file_bytes = content.encode("utf-8")
-    safe_provider = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.provider or "provider")[:32]
-    safe_model = re.sub(r"[^A-Za-z0-9_.-]+", "_", log_entry.model or "model")[:64]
-    filename = f"ai_log_{log_id}_{safe_provider}_{safe_model}.txt"
-    send_bytes = file_bytes
-    caption = f"📄 Полный сырой лог ИИ #{log_id}"
-
-    if len(file_bytes) > TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES:
-        zip_bytes = await asyncio.to_thread(_zip_single_ai_log_bytes, filename, file_bytes)
-        if len(zip_bytes) > TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES:
-            await _safe_answer_ai_log_callback(
-                callback,
-                "Файл лога превышает лимит Telegram (50 МБ) даже после сжатия.",
-                show_alert=True,
-            )
-            return
-        filename = f"{filename}.zip"
-        send_bytes = zip_bytes
-        caption = f"📦 Полный сырой лог ИИ #{log_id} (сжат в ZIP из-за лимита Telegram 50 МБ)"
-
-    await _safe_answer_ai_log_callback(callback, "⏳ Отправляю файл лога...")
-    input_file = BufferedInputFile(send_bytes, filename=filename)
+    _ACTIVE_AI_LOG_EXPORTS.add(lock_key)
+    cancel_event = threading.Event()
+    tmp_zip_path: Path | None = None
+    callback_answered = False
     try:
+        async with async_session_maker() as session:
+            log_entry = await session.get(AILog, log_id)
+            if not log_entry:
+                callback_answered = True
+                await _safe_answer_ai_log_callback(callback, "Запись не найдена.", show_alert=True)
+                return
+            if hasattr(session, "expunge"):
+                session.expunge(log_entry)
+
+        callback_answered = True
+        await _safe_answer_ai_log_callback(callback, "⏳ Отправляю файл лога...")
+        filename, caption, raw_bytes, tmp_zip_path, too_large = await asyncio.to_thread(
+            _prepare_single_ai_log_payload,
+            log_entry,
+            log_id,
+            TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES,
+            TELEGRAM_AI_LOG_EXPORT_TMP_DIR,
+            cancel_event,
+        )
+        if too_large:
+            try:
+                await target_message.answer("Файл лога превышает лимит Telegram (50 МБ) даже после сжатия.")
+            except Exception:
+                logging.exception("Failed to notify admin about oversized AI log #%s", log_id)
+            return
+        if not filename:
+            return
+        input_file: BufferedInputFile | FSInputFile = (
+            FSInputFile(tmp_zip_path, filename=filename)
+            if tmp_zip_path is not None
+            else BufferedInputFile(raw_bytes or b"", filename=filename)
+        )
         await _send_telegram_document_with_timeout(target_message, input_file, caption=caption)
     except Exception as exc:
         logging.exception("Failed to send single AI log file #%s", log_id)
+        if not callback_answered:
+            await _safe_answer_ai_log_callback(callback, "Не удалось отправить файл лога.", show_alert=True)
         err_hint = _safe_truncate_escaped(str(exc) or type(exc).__name__, 200, "…")
-        await target_message.answer(
-            f"❌ Не удалось отправить файл лога #{log_id}.\nПричина: <code>{err_hint}</code>",
-            parse_mode="HTML",
-        )
+        try:
+            await target_message.answer(
+                f"❌ Не удалось отправить файл лога #{log_id}.\nПричина: <code>{err_hint}</code>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            logging.exception("Failed to send error notification for AI log #%s", log_id)
+    except BaseException:
+        cancel_event.set()
+        raise
+    finally:
+        cancel_event.set()
+        _ACTIVE_AI_LOG_EXPORTS.discard(lock_key)
+        if tmp_zip_path is not None:
+            tmp_zip_path.unlink(missing_ok=True)
 
 
 async def _run_ai_logs_export(
@@ -10322,6 +10430,8 @@ async def _run_ai_logs_export(
         return
 
     _ACTIVE_AI_LOG_EXPORTS.add(lock_key)
+    callback_answered = False
+    export_zip_path: Path | None = None
     try:
         cursor_created_at: datetime | None = None
         cursor_id: int | None = None
@@ -10330,6 +10440,7 @@ async def _run_ai_logs_export(
             if before_id is not None:
                 cursor_row = await session.get(AILog, int(before_id))
                 if cursor_row is None or (filter_user_id and cursor_row.user_id != filter_user_id):
+                    callback_answered = True
                     await _safe_answer_ai_log_callback(
                         callback,
                         "Не удалось продолжить выгрузку: опорная запись удалена. Запустите экспорт заново.",
@@ -10364,9 +10475,11 @@ async def _run_ai_logs_export(
                 msg = "Выбранные логи не найдены."
             else:
                 msg = "По выбранному фильтру логов нет."
+            callback_answered = True
             await _safe_answer_ai_log_callback(callback, msg, show_alert=True)
             return
 
+        callback_answered = True
         await _safe_answer_ai_log_callback(callback, "⏳ Формирую архив логов...")
 
         def _manifest_builder(log_entry: AILog, filename: str) -> dict:
@@ -10399,10 +10512,7 @@ async def _run_ai_logs_export(
                 await target_message.answer("По выбранному фильтру логов нет.")
             return
 
-        try:
-            zip_bytes = await asyncio.to_thread(result.zip_path.read_bytes)
-        finally:
-            result.zip_path.unlink(missing_ok=True)
+        export_zip_path = result.zip_path
 
         user_suffix = (
             f"_user_{raw_max_user_id(filter_user_id)}"
@@ -10457,7 +10567,7 @@ async def _run_ai_logs_export(
         filename = f"ai_logs_{period_slug}{user_suffix}_{utc_now():%Y%m%d_%H%M%S}.zip"
         await _send_telegram_document_with_timeout(
             target_message,
-            BufferedInputFile(zip_bytes, filename=filename),
+            FSInputFile(export_zip_path, filename=filename),
             caption=caption[:1024],
             reply_markup=reply_markup,
         )
@@ -10468,15 +10578,22 @@ async def _run_ai_logs_export(
             filter_user_id,
             period,
         )
+        if not callback_answered:
+            await _safe_answer_ai_log_callback(callback, "Не удалось сформировать архив логов.", show_alert=True)
         err_hint = _safe_truncate_escaped(str(exc) or type(exc).__name__, 200, "…")
-        await target_message.answer(
-            "❌ Не удалось сформировать или отправить архив логов.\n"
-            f"Причина: <code>{err_hint}</code>\n"
-            "Попробуйте сузить диапазон дат или выбрать записи галочками.",
-            parse_mode="HTML",
-        )
+        try:
+            await target_message.answer(
+                "❌ Не удалось сформировать или отправить архив логов.\n"
+                f"Причина: <code>{err_hint}</code>\n"
+                "Попробуйте сузить диапазон дат или выбрать записи галочками.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            logging.exception("Failed to send AI logs export error message")
     finally:
         _ACTIVE_AI_LOG_EXPORTS.discard(lock_key)
+        if export_zip_path is not None:
+            export_zip_path.unlink(missing_ok=True)
 
 
 @router.callback_query(F.data.startswith("export_ai_logs_"))
@@ -10516,7 +10633,7 @@ def _deserialize_ai_log_date_context(raw: dict | None) -> dict | None:
     try:
         d_from = date.fromisoformat(d_from_raw) if d_from_raw else None
         d_to = date.fromisoformat(d_to_raw) if d_to_raw else None
-    except ValueError:
+    except (TypeError, ValueError):
         d_from, d_to = None, None
     return {
         "page": max(0, int(raw.get("page", 0) or 0)),
@@ -10843,6 +10960,7 @@ async def callback_ai_logs_compact(callback: CallbackQuery, state: FSMContext):
 @router.message(AdminStates.ai_logs_date_range)
 async def process_ai_logs_date_range_input(message: Message, state: FSMContext, bot: Bot):
     if not message.from_user or not await is_admin(message.from_user.id):
+        await state.clear()
         return
     if not message.text:
         await message.answer(
@@ -12841,6 +12959,9 @@ async def confirm_delete_kb_file(callback: CallbackQuery, bot: Bot):
 @router.callback_query(F.data.startswith("cancel_state_"))
 async def cancel_handler(callback: CallbackQuery, state: FSMContext):
     await state.clear()
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
 
     target_menu_callback_data = callback.data.split("_", 2)[2]
 
@@ -12863,7 +12984,7 @@ async def cancel_handler(callback: CallbackQuery, state: FSMContext):
     elif target_menu_callback_data.startswith("view_provider_models_"):
         await view_provider_model_choices(callback_mock)
     elif target_menu_callback_data == "admin_ai_main_chat":
-        await open_main_chat_settings(callback)
+        await open_main_chat_settings(callback, answer=False)
     elif target_menu_callback_data == "admin_ai_common":
         await open_ai_common_settings(callback)
     elif target_menu_callback_data == "admin_ai_audio":
@@ -14070,6 +14191,9 @@ async def admin_move_topic(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("admin_topics_page_"))
 async def admin_topics_paginated(callback: CallbackQuery, state: FSMContext | None = None):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     if state is not None:
         await state.clear()
     page = normalize_topic_page(callback.data.split("_")[-1])
@@ -14079,6 +14203,9 @@ async def admin_topics_paginated(callback: CallbackQuery, state: FSMContext | No
 
 @router.callback_query(lambda c: split_topic_page(c.data)[0] == "create_topic")
 async def admin_create_topic_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     _, topic_page = split_topic_page(callback.data)
     await callback.answer()
     await state.set_state(AdminStates.set_topic_name)
@@ -14093,18 +14220,11 @@ async def admin_create_topic_start(callback: CallbackQuery, state: FSMContext):
     )
 
 
-async def show_edit_topic_menu(callback: CallbackQuery, topic_id: int, page: int = 0):
-    await _show_edit_topic_menu(
-        callback.bot,
-        callback.message.chat.id,
-        callback.message.message_id,
-        topic_id,
-        page=page,
-    )
-
-
 @router.callback_query(F.data.startswith("toggle_topic_activity_"), StateFilter('*'))
 async def admin_toggle_topic(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
     async with async_session_maker() as session:
@@ -14118,6 +14238,9 @@ async def admin_toggle_topic(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("toggle_topic_admin_only_"), StateFilter('*'))
 async def admin_toggle_topic_admin_only(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
     async with async_session_maker() as session:
@@ -14131,6 +14254,9 @@ async def admin_toggle_topic_admin_only(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("toggle_topic_auto_start_"), StateFilter('*'))
 async def admin_toggle_topic_auto_start(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
     async with async_session_maker() as session:
@@ -14144,6 +14270,9 @@ async def admin_toggle_topic_auto_start(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("edit_topic_"), StateFilter('*'))
 async def topic_editor_router(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     await callback.answer()
     await state.clear()
 
@@ -14246,6 +14375,9 @@ async def topic_editor_router(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.set_topic_name, F.text)
 async def admin_edit_topic_name_process(message: Message, state: FSMContext, bot: Bot):
+    if not message.from_user or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     data = await state.get_data()
     topic_id = data.get('topic_id')
     message_id_to_edit = data.get('message_id_to_edit')
@@ -14308,6 +14440,9 @@ async def admin_edit_topic_name_process(message: Message, state: FSMContext, bot
 
 @router.message(AdminStates.set_topic_prompt, (F.text | F.document))
 async def admin_edit_topic_prompt_process(message: Message, state: FSMContext, bot: Bot):
+    if not message.from_user or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     data = await state.get_data()
     topic_id = data['topic_id']
     message_id_to_edit = data.get('message_id_to_edit')
@@ -14333,7 +14468,7 @@ async def admin_edit_topic_prompt_process(message: Message, state: FSMContext, b
             notification_text = f"✅ Промпт для темы обновлен из файла <code>{html.escape(doc_name)}</code>."
         except Exception as e:
             await message.delete()
-            temp_msg = await message.answer(f"❌ Ошибка при чтении файла: {e}")
+            temp_msg = await message.answer(f"❌ Ошибка при чтении файла: {html.escape(str(e))}")
             await delete_message_after_delay(temp_msg, 5)
             return
 
@@ -14365,6 +14500,9 @@ async def admin_edit_topic_prompt_process(message: Message, state: FSMContext, b
 
 @router.callback_query(F.data.startswith("delete_topic_"), StateFilter('*'))
 async def admin_delete_topic_start(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
     async with async_session_maker() as session:
@@ -14381,6 +14519,9 @@ async def admin_delete_topic_start(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("confirm_delete_topic_"))
 async def admin_delete_topic_confirm(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
     await callback.answer()
@@ -14431,6 +14572,9 @@ async def _show_assign_kb_to_topic_menu(bot: Bot, chat_id: int, message_id: int,
 
 @router.callback_query(F.data.startswith("assign_kb_topic_"), StateFilter('*'))
 async def admin_assign_kb_to_topic(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     parts = base_data.split("_")
     topic_id = int(parts[3])
@@ -14448,6 +14592,9 @@ async def admin_assign_kb_to_topic(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("kb_topic_"))
 async def admin_toggle_kb_for_topic(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     parts = base_data.split("_")
     action = parts[2]
@@ -15434,6 +15581,7 @@ async def _show_assign_collections_to_topic(bot: Bot, chat_id: int, message_id: 
     async with async_session_maker() as session:
         topic = await session.get(Topic, topic_id)
         if not topic:
+            await _edit_topic_missing_message(bot, chat_id, message_id, topic_page)
             return
         # all collections with counts
         stmt = (
@@ -18515,6 +18663,9 @@ async def admin_toggle_subscriptions_enabled(callback: CallbackQuery):
 
 @router.callback_query(lambda c: split_topic_page(c.data)[0] == "admin_toggle_topics")
 async def admin_toggle_topics_enabled(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     _, topic_page = split_topic_page(callback.data)
     async with async_session_maker() as session:
         config = await session.get(SubscriptionConfig, 1)
@@ -20320,6 +20471,7 @@ async def _save_topics_button_title(message: Message, state: FSMContext, bot: Bo
     async with async_session_maker() as session:
         config = await session.get(SubscriptionConfig, 1)
         if config is None:
+            await state.clear()
             await message.answer("Настройки не найдены.")
             return
         config.topics_btn_name = message.text
@@ -20347,6 +20499,9 @@ async def _save_topics_button_title(message: Message, state: FSMContext, bot: Bo
 
 @router.message(AdminStates.set_button_title, F.text)
 async def admin_process_button_title(message: Message, state: FSMContext, bot: Bot):
+    if not message.from_user or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     data = await state.get_data()
 
     if data.get('is_topics_btn'):
@@ -20618,6 +20773,9 @@ async def _show_edit_topic_menu(bot: Bot, chat_id: int, message_id: int, topic_i
 
 @router.callback_query(F.data.startswith("download_topic_prompt_"))
 async def download_topic_prompt(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, _ = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
     async with async_session_maker() as session:
@@ -20637,13 +20795,16 @@ async def download_topic_prompt(callback: CallbackQuery):
     )
     await callback.message.answer_document(
         file_to_send,
-        caption=f"📄 Системный промпт для темы «{topic.name}»."
+        caption=f"📄 Системный промпт для темы «{html.escape(topic.name)}»."
     )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("reset_topic_prompt_"))
 async def reset_topic_prompt(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
     async with async_session_maker() as session:
@@ -20666,6 +20827,10 @@ async def admin_topic_random_phrases_menu(
     *,
     answer_callback: bool = True,
 ):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        if answer_callback:
+            await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     if state is not None:
         await state.clear()
     base_data, topic_page = split_topic_page(callback.data)
@@ -20708,6 +20873,9 @@ async def admin_topic_random_phrases_menu(
 
 @router.callback_query(F.data.startswith("upload_topic_phrases_"))
 async def admin_upload_topic_phrases_start(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
 
@@ -20727,6 +20895,9 @@ async def admin_upload_topic_phrases_start(callback: CallbackQuery, state: FSMCo
 
 @router.message(TopicPhrasesState.waiting_for_file, F.document)
 async def process_topic_phrases_file(message: Message, state: FSMContext, bot: Bot):
+    if not message.from_user or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     data = await state.get_data()
     topic_id = data.get('topic_id')
     topic_page = topic_page_from_state_data(data)
@@ -20748,25 +20919,23 @@ async def process_topic_phrases_file(message: Message, state: FSMContext, bot: B
             return
 
         async with async_session_maker() as session:
-
+            topic = await session.get(Topic, topic_id)
+            if not topic:
+                await message.answer("Ошибка: Тема не найдена.")
+                await state.clear()
+                return
             for line in lines:
                 session.add(RandomMessage(content=line, topic_id=topic_id))
             await session.commit()
-
-        await message.answer(f"✅ Успешно добавлено {len(lines)} фраз в базу рандомайзера.")
-
-        async with async_session_maker() as session:
             count = await session.scalar(
                 select(func.count(RandomMessage.id)).where(RandomMessage.topic_id == topic_id)
             )
-            topic = await session.get(Topic, topic_id)
-        if not topic:
-            await message.answer("Ошибка: Тема не найдена.")
-            await state.clear()
-            return
+            topic_name = topic.name
+
+        await message.answer(f"✅ Успешно добавлено {len(lines)} фраз в базу рандомайзера.")
 
         text = (
-            f"🎲 <b>Случайные фразы для темы: «{html.escape(topic.name)}»</b>\n\n"
+            f"🎲 <b>Случайные фразы для темы: «{html.escape(topic_name)}»</b>\n\n"
             f"Загружено фраз: <b>{count}</b>"
         )
         builder = InlineKeyboardBuilder()
@@ -20779,12 +20948,15 @@ async def process_topic_phrases_file(message: Message, state: FSMContext, bot: B
         await state.clear()
 
     except Exception as e:
-        await message.answer(f"❌ Ошибка обработки файла: {e}")
+        await message.answer(f"❌ Ошибка обработки файла: {html.escape(str(e))}")
         await state.clear()
 
 
 @router.callback_query(F.data.startswith("clear_topic_phrases_"))
 async def admin_clear_topic_phrases(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, _ = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
 
@@ -26081,6 +26253,9 @@ async def admin_toggle_change_name_btn(callback: CallbackQuery):
 
 @router.callback_query(lambda c: split_topic_page(c.data)[0] == "admin_toggle_topics_on_top")
 async def admin_toggle_topics_on_top(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     _, topic_page = split_topic_page(callback.data)
     async with async_session_maker() as session:
         config = await session.get(SubscriptionConfig, 1)
@@ -26093,6 +26268,9 @@ async def admin_toggle_topics_on_top(callback: CallbackQuery):
 
 @router.callback_query(lambda c: split_topic_page(c.data)[0] == "admin_rename_topics_btn")
 async def admin_set_topics_btn_name(callback: CallbackQuery, state: FSMContext):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     _, topic_page = split_topic_page(callback.data)
     await state.set_state(AdminStates.set_button_title)
     await state.update_data(
@@ -26144,6 +26322,9 @@ async def process_button_title_general(message: Message, state: FSMContext, bot:
 
 @router.callback_query(F.data.startswith("toggle_topic_display_"))
 async def admin_toggle_topic_display(callback: CallbackQuery):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     parts = base_data.split("_")
     mode = parts[3]
@@ -26299,6 +26480,9 @@ async def handle_action_button_click(callback: CallbackQuery, state: FSMContext,
     StateFilter(AdminStates.set_topic_intro_msg, AdminStates.set_topic_btn_text, AdminStates.set_topic_btn_payload),
     F.text)
 async def admin_save_topic_extra_fields(message: Message, state: FSMContext, bot: Bot):
+    if not message.from_user or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     current_state = await state.get_state()
     data = await state.get_data()
     topic_id = data.get('topic_id')
@@ -26319,6 +26503,7 @@ async def admin_save_topic_extra_fields(message: Message, state: FSMContext, bot
     async with async_session_maker() as session:
         topic = await session.get(Topic, topic_id)
         if topic is None:
+            await state.clear()
             await message.answer("Тема не найдена.")
             return
         setattr(topic, target_column, value)
@@ -26338,6 +26523,9 @@ async def admin_save_topic_extra_fields(message: Message, state: FSMContext, bot
 
 @router.callback_query(F.data.startswith("clear_topic_btn_"))
 async def clear_topic_btn_handler(callback: CallbackQuery, bot: Bot):
+    if not callback.from_user or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     base_data, topic_page = split_topic_page(callback.data)
     topic_id = int(base_data.split("_")[-1])
 

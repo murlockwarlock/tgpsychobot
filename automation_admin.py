@@ -185,7 +185,10 @@ async def _reset_navigation_context(
             existing = await state.get_data()
             preserved_page = normalize_topic_page(existing.get(f"{key}_page", 0))
     await state.clear()
-    await state.update_data(**{key: topic_id, f"{key}_page": preserved_page})
+    payload: dict[str, object] = {key: topic_id}
+    if preserved_page > 0:
+        payload[f"{key}_page"] = preserved_page
+    await state.update_data(**payload)
 
 
 def _automation_menu_keyboard():
@@ -2054,15 +2057,16 @@ async def _prepare_followup_self_test_state(
         if same_campaign
         else 0
     )
+    preserved_page = normalize_topic_page(data.get("followup_return_topic_id_page", 0))
+    update_payload: dict[str, object] = {
+        "followup_return_topic_id": data.get("followup_return_topic_id"),
+        _MANUAL_FOLLOWUP_TEST_CAMPAIGN_KEY: campaign_id,
+        _MANUAL_FOLLOWUP_TEST_STEP_KEY: step_index,
+    }
+    if preserved_page > 0:
+        update_payload["followup_return_topic_id_page"] = preserved_page
     await state.clear()
-    await state.update_data(
-        followup_return_topic_id=data.get("followup_return_topic_id"),
-        followup_return_topic_id_page=normalize_topic_page(data.get("followup_return_topic_id_page", 0)),
-        **{
-            _MANUAL_FOLLOWUP_TEST_CAMPAIGN_KEY: campaign_id,
-            _MANUAL_FOLLOWUP_TEST_STEP_KEY: step_index,
-        },
-    )
+    await state.update_data(**update_payload)
     return step_index
 
 

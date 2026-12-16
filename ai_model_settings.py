@@ -448,13 +448,16 @@ def resolve_reported_output_budget(
     request_capture: Any,
     provider: str | None,
     model: str | None,
-) -> int:
-    """Resolve the output-token limit to display in budget-exhausted alerts."""
+) -> int | None:
+    """Resolve the explicit output-token limit to display in budget-exhausted alerts, or None when Auto omitted it."""
     captured = extract_capture_output_budget(request_capture)
     if captured is not None:
         return captured
-    reasoning = request_capture.get("_resolved_reasoning_effort") if isinstance(request_capture, dict) else None
-    return get_chat_output_token_limit(provider, model, reasoning)
+    capabilities = get_generation_capabilities(provider or "", model or "", "chat")
+    if capabilities.max_output_tokens_required:
+        reasoning = request_capture.get("_resolved_reasoning_effort") if isinstance(request_capture, dict) else None
+        return get_chat_output_token_limit(provider, model, reasoning)
+    return None
 
 
 def wire_max_output_tokens(settings: ResolvedModelSettings) -> int | None:

@@ -1171,7 +1171,7 @@ def get_chat_output_token_limit(provider: str | None, model: str | None, reasoni
     if p_name == PROVIDER_CLAUDE:
         if normalized_model in CLAUDE_MODEL_MAX_TOKENS:
             return CLAUDE_MODEL_MAX_TOKENS[normalized_model]
-        if normalized_model.startswith("claude-haiku-4-5"):
+        if normalized_model.lower().startswith(("claude-haiku-4-5", "claude-haiku-4.5")):
             return CLAUDE_HAIKU_4_5_MAX_TOKENS
         return CLAUDE_CHAT_MAX_TOKENS
     if p_name == PROVIDER_GEMINI:

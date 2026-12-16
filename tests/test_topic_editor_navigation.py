@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-import io
 import json
 import os
 from typing import Any
@@ -39,7 +38,7 @@ from sqlalchemy.pool import StaticPool
 
 import admin_content_authoring
 import automation_admin
-from content_authoring import read_content_value, save_content_value
+from content_authoring import read_content_value
 import database
 from database import (
     AutomationCondition,

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
 import tempfile
+import threading
 from typing import Any, Callable, Collection, Sequence
 import zipfile
 import zlib
@@ -50,7 +51,7 @@ MAX_EXPORT_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 MAX_EXPORT_COMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 TELEGRAM_EXPORT_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 TELEGRAM_EXPORT_COMPRESSED_BYTES = 50 * 1024 * 1024
-EXPORT_DB_BATCH_SIZE = 100
+EXPORT_DB_BATCH_SIZE = 25
 MAX_SELECTED_LOG_IDS = 500
 TELEGRAM_CALLBACK_DATA_MAX_BYTES = 64
 
@@ -65,8 +66,9 @@ _CODE_TO_STATUS = {v: k for k, v in _STATUS_TO_CODE.items()}
 _MSK_DATE_RANGE_RE = re.compile(r"^(\d{2}\.\d{2}\.\d{4})(?:\s*-\s*(\d{2}\.\d{2}\.\d{4}))?$")
 _COMPACT_DATE_RANGE_RE = re.compile(r"^(\d{8})\.(\d{8})$")
 _SAFE_PROVIDER_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]{1,19}$")
 
-_ZIP_ENTRY_HEADER_MARGIN = 100
+_ZIP_ENTRY_HEADER_MARGIN = 128
 _ZIP_EOCD_MARGIN = 120
 _ZIP_COMPRESS_LEVEL = 6
 _MANIFEST_FILENAME = "manifest.json"
@@ -109,6 +111,8 @@ def validate_ai_log_filters(
 
 def ai_log_period_start(period: str, *, now_utc: datetime | None = None) -> datetime | None:
     now = now_utc if now_utc is not None else utc_now()
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
     if period == "today":
         now_msk = now + _MSK_OFFSET
         return now_msk.replace(hour=0, minute=0, second=0, microsecond=0) - _MSK_OFFSET
@@ -450,19 +454,23 @@ class ParsedAILogsCallback:
 
 
 def _parse_non_negative_int(token: str) -> int:
-    value = int(token)
-    if value < 0:
-        raise ValueError(f"Expected non-negative integer, got {token!r}")
-    return value
+    if not isinstance(token, str) or not _ASCII_DIGITS_RE.fullmatch(token):
+        raise ValueError(f"Expected non-negative ASCII integer, got {token!r}")
+    return int(token)
 
 
 def _parse_optional_uid(token: str) -> int | None:
+    if not isinstance(token, str) or not _ASCII_DIGITS_RE.fullmatch(token):
+        raise ValueError(f"Expected non-negative ASCII user id, got {token!r}")
     value = int(token)
     return value if value != 0 else None
 
 
 def parse_ai_logs_compact_callback(data: str) -> ParsedAILogsCallback:
-    parts = (data or "").split(":")
+    raw = data or ""
+    if len(raw.encode("utf-8")) > TELEGRAM_CALLBACK_DATA_MAX_BYTES:
+        raise ValueError(f"Compact AI logs callback exceeds {TELEGRAM_CALLBACK_DATA_MAX_BYTES} bytes")
+    parts = raw.split(":")
     if len(parts) < 2 or parts[0] != "ail":
         raise ValueError(f"Not a compact AI logs callback: {data!r}")
     action = parts[1]
@@ -756,19 +764,48 @@ class _PreparedEntry:
 class _BoundedZipWriter:
     def __init__(
         self,
-        tmp_path: Path,
+        tmp_path: Path | None,
         *,
         max_logs: int,
         max_uncompressed_bytes: int,
         max_compressed_bytes: int | None,
+        tmp_dir: str | Path | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
-        self.tmp_path = tmp_path
+        self._lock = threading.Lock()
+        self._cancel_event = cancel_event or threading.Event()
+        self._aborted = False
         self.max_logs = max(1, int(max_logs))
         self.max_uncompressed_bytes = max(1, int(max_uncompressed_bytes))
         self.max_compressed_bytes = int(max_compressed_bytes) if max_compressed_bytes is not None else None
-        self._archive: zipfile.ZipFile | None = zipfile.ZipFile(
-            tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=_ZIP_COMPRESS_LEVEL
-        )
+        self.tmp_path: Path | None = None
+        self._archive: zipfile.ZipFile | None = None
+        if self._cancel_event.is_set():
+            self._aborted = True
+        else:
+            if tmp_path is None:
+                tmp_kwargs: dict[str, Any] = {"suffix": ".zip", "delete": False}
+                if tmp_dir is not None:
+                    tmp_kwargs["dir"] = str(tmp_dir)
+                with tempfile.NamedTemporaryFile(**tmp_kwargs) as tmp_file:
+                    created_path = Path(tmp_file.name)
+            else:
+                created_path = tmp_path
+            if self._cancel_event.is_set():
+                created_path.unlink(missing_ok=True)
+                self._aborted = True
+            else:
+                self.tmp_path = created_path
+                try:
+                    self._archive = zipfile.ZipFile(
+                        created_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=_ZIP_COMPRESS_LEVEL
+                    )
+                except BaseException:
+                    created_path.unlink(missing_ok=True)
+                    self.tmp_path = None
+                    raise
+                if self._cancel_event.is_set():
+                    self.abort()
         self.included_ids: list[int] = []
         self.manifest: list[dict[str, Any]] = []
         self.newest_created_at: datetime | None = None
@@ -780,45 +817,61 @@ class _BoundedZipWriter:
         self.truncated_reason: str | None = None
         self.first_entry_too_large = False
 
-    def append_batch(self, items: Sequence[_PreparedEntry]) -> bool:
-        """Write entries until a limit is hit. Returns False if stopped by a limit."""
-        assert self._archive is not None
-        for item in items:
-            if len(self.included_ids) >= self.max_logs:
-                self.truncated_reason = "count"
-                return False
+    def _cleanup_unlocked(self) -> None:
+        self._aborted = True
+        try:
+            if self._archive is not None:
+                try:
+                    self._archive.close()
+                except Exception:
+                    pass
+                self._archive = None
+        finally:
+            if self.tmp_path is not None:
+                self.tmp_path.unlink(missing_ok=True)
+                self.tmp_path = None
 
-            item_manifest_bytes = _indented_json_item_byte_len(item.manifest_entry)
-            if not self.manifest:
-                candidate_manifest_bytes = 4 + item_manifest_bytes
-            else:
-                candidate_manifest_bytes = self.manifest_bytes_len + 2 + item_manifest_bytes
+    def _append_item_unlocked(self, item: _PreparedEntry) -> bool:
+        if self._aborted or self._cancel_event.is_set() or self._archive is None:
+            self._cleanup_unlocked()
+            return False
+        if len(self.included_ids) >= self.max_logs:
+            self.truncated_reason = "count"
+            return False
 
-            candidate_uncompressed = self.total_txt_bytes + len(item.content_bytes) + candidate_manifest_bytes
-            if candidate_uncompressed > self.max_uncompressed_bytes:
-                self.truncated_reason = "uncompressed_bytes"
-                if not self.included_ids:
-                    self.first_entry_too_large = True
-                return False
+        item_manifest_bytes = _indented_json_item_byte_len(item.manifest_entry)
+        if not self.manifest:
+            candidate_manifest_bytes = 4 + item_manifest_bytes
+        else:
+            candidate_manifest_bytes = self.manifest_bytes_len + 2 + item_manifest_bytes
 
-            name_bytes_len = len(item.filename.encode("utf-8"))
-            entry_overhead = _ZIP_ENTRY_HEADER_MARGIN + 2 * name_bytes_len
-            if self.max_compressed_bytes is not None:
-                fixed_overhead = (
-                    self.compressed_data_bytes
-                    + self.header_overhead_bytes
-                    + entry_overhead
-                    + _MANIFEST_HEADER_OVERHEAD
-                    + _ZIP_EOCD_MARGIN
-                )
-                # Fast upper-bound check accounting for DEFLATE expansion on incompressible data.
-                if (
-                    fixed_overhead
-                    + _deflate_upper_bound(len(item.content_bytes))
-                    + _deflate_upper_bound(candidate_manifest_bytes)
-                    > self.max_compressed_bytes
-                ):
-                    entry_comp_bound = len(zlib.compress(item.content_bytes, level=_ZIP_COMPRESS_LEVEL))
+        candidate_uncompressed = self.total_txt_bytes + len(item.content_bytes) + candidate_manifest_bytes
+        if candidate_uncompressed > self.max_uncompressed_bytes:
+            self.truncated_reason = "uncompressed_bytes"
+            if not self.included_ids:
+                self.first_entry_too_large = True
+            return False
+
+        name_bytes_len = len(item.filename.encode("utf-8"))
+        entry_overhead = _ZIP_ENTRY_HEADER_MARGIN + 2 * name_bytes_len
+        if self.max_compressed_bytes is not None:
+            fixed_overhead = (
+                self.compressed_data_bytes
+                + self.header_overhead_bytes
+                + entry_overhead
+                + _MANIFEST_HEADER_OVERHEAD
+                + _ZIP_EOCD_MARGIN
+            )
+            manifest_raw_bound = _deflate_upper_bound(candidate_manifest_bytes)
+            # Fast upper-bound check accounting for DEFLATE expansion on incompressible data.
+            if (
+                fixed_overhead
+                + _deflate_upper_bound(len(item.content_bytes))
+                + manifest_raw_bound
+                > self.max_compressed_bytes
+            ):
+                entry_comp_bound = len(zlib.compress(item.content_bytes, level=_ZIP_COMPRESS_LEVEL))
+                if fixed_overhead + entry_comp_bound + manifest_raw_bound > self.max_compressed_bytes:
                     manifest_comp_bound = len(
                         zlib.compress(
                             json.dumps(self.manifest + [item.manifest_entry], ensure_ascii=False, indent=2).encode("utf-8"),
@@ -831,61 +884,123 @@ class _BoundedZipWriter:
                             self.first_entry_too_large = True
                         return False
 
-            self._archive.writestr(item.filename, item.content_bytes)
-            self.compressed_data_bytes += self._archive.getinfo(item.filename).compress_size
-            self.header_overhead_bytes += entry_overhead
-            self.total_txt_bytes += len(item.content_bytes)
-            self.manifest_bytes_len = candidate_manifest_bytes
-            self.manifest.append(item.manifest_entry)
-            self.included_ids.append(item.log_id)
-            if self.newest_created_at is None:
-                self.newest_created_at = item.created_at
-            self.oldest_created_at = item.created_at
+        self._archive.writestr(item.filename, item.content_bytes)
+        self.compressed_data_bytes += self._archive.getinfo(item.filename).compress_size
+        self.header_overhead_bytes += entry_overhead
+        self.total_txt_bytes += len(item.content_bytes)
+        self.manifest_bytes_len = candidate_manifest_bytes
+        self.manifest.append(item.manifest_entry)
+        self.included_ids.append(item.log_id)
+        if self.newest_created_at is None:
+            self.newest_created_at = item.created_at
+        self.oldest_created_at = item.created_at
         return True
 
-    def finalize(self, *, total_count: int, has_more: bool = False) -> AILogExportResult:
-        assert self._archive is not None
-        if self.included_ids:
-            manifest_bytes = json.dumps(self.manifest, ensure_ascii=False, indent=2).encode("utf-8")
-            self._archive.writestr(_MANIFEST_FILENAME, manifest_bytes)
-        self._archive.close()
-        self._archive = None
-        if not self.included_ids:
-            self.tmp_path.unlink(missing_ok=True)
-            return AILogExportResult(
-                zip_path=None,
-                included_ids=(),
-                included_count=0,
-                total_count=total_count,
-                newest_created_at=None,
-                oldest_created_at=None,
-                truncated_reason=self.truncated_reason,
-                first_entry_too_large=self.first_entry_too_large,
-                compressed_size=0,
-            )
-        reason = self.truncated_reason
-        if reason is None and has_more:
-            reason = "count"
-        effective_total = max(total_count, len(self.included_ids)) if reason is not None else len(self.included_ids)
-        return AILogExportResult(
-            zip_path=self.tmp_path,
-            included_ids=tuple(self.included_ids),
-            included_count=len(self.included_ids),
-            total_count=effective_total,
-            newest_created_at=self.newest_created_at,
-            oldest_created_at=self.oldest_created_at,
-            truncated_reason=reason,
-            first_entry_too_large=False,
-            compressed_size=self.tmp_path.stat().st_size,
-        )
+    def append_batch(self, items: Sequence[_PreparedEntry]) -> bool:
+        """Write entries until a limit is hit. Returns False if stopped by a limit."""
+        with self._lock:
+            try:
+                for item in items:
+                    if not self._append_item_unlocked(item):
+                        return False
+                return True
+            finally:
+                if self._cancel_event.is_set() and not self._aborted:
+                    self._cleanup_unlocked()
 
-    def abort(self) -> None:
-        try:
-            if self._archive is not None:
+    def append_rows(
+        self,
+        rows: Sequence[Any],
+        *,
+        content_builder: Callable[[Any], str],
+        manifest_builder: Callable[[Any, str], dict[str, Any]],
+    ) -> bool:
+        """Format and write one row at a time off the event loop, stopping as soon as a limit is hit."""
+        with self._lock:
+            try:
+                for row in rows:
+                    if self._aborted or self._cancel_event.is_set() or self._archive is None:
+                        self._cleanup_unlocked()
+                        return False
+                    if len(self.included_ids) >= self.max_logs:
+                        self.truncated_reason = "count"
+                        return False
+                    fn = safe_log_entry_filename(row)
+                    item = _PreparedEntry(
+                        log_id=int(row.id),
+                        created_at=row.created_at,
+                        filename=fn,
+                        content_bytes=content_builder(row).encode("utf-8"),
+                        manifest_entry=manifest_builder(row, fn),
+                    )
+                    if not self._append_item_unlocked(item):
+                        return False
+                return True
+            finally:
+                if self._cancel_event.is_set() and not self._aborted:
+                    self._cleanup_unlocked()
+
+    def finalize(self, *, total_count: int, has_more: bool = False) -> AILogExportResult:
+        with self._lock:
+            final_path: Path | None = None
+            try:
+                if self._aborted or self._cancel_event.is_set() or self._archive is None or self.tmp_path is None:
+                    self._cleanup_unlocked()
+                    raise asyncio.CancelledError()
+                if self.included_ids:
+                    manifest_bytes = json.dumps(self.manifest, ensure_ascii=False, indent=2).encode("utf-8")
+                    self._archive.writestr(_MANIFEST_FILENAME, manifest_bytes)
                 self._archive.close()
                 self._archive = None
-        finally:
-            self.tmp_path.unlink(missing_ok=True)
+                if not self.included_ids:
+                    self.tmp_path.unlink(missing_ok=True)
+                    self.tmp_path = None
+                    return AILogExportResult(
+                        zip_path=None,
+                        included_ids=(),
+                        included_count=0,
+                        total_count=total_count,
+                        newest_created_at=None,
+                        oldest_created_at=None,
+                        truncated_reason=self.truncated_reason,
+                        first_entry_too_large=self.first_entry_too_large,
+                        compressed_size=0,
+                    )
+                reason = self.truncated_reason
+                if reason is None and has_more:
+                    reason = "count"
+                effective_total = max(total_count, len(self.included_ids)) if reason is not None else len(self.included_ids)
+                final_path = self.tmp_path
+                size = final_path.stat().st_size
+                self.tmp_path = None
+                if self._cancel_event.is_set():
+                    final_path.unlink(missing_ok=True)
+                    raise asyncio.CancelledError()
+                return AILogExportResult(
+                    zip_path=final_path,
+                    included_ids=tuple(self.included_ids),
+                    included_count=len(self.included_ids),
+                    total_count=effective_total,
+                    newest_created_at=self.newest_created_at,
+                    oldest_created_at=self.oldest_created_at,
+                    truncated_reason=reason,
+                    first_entry_too_large=False,
+                    compressed_size=size,
+                )
+            except BaseException:
+                if final_path is not None:
+                    final_path.unlink(missing_ok=True)
+                if not self._aborted:
+                    self._cleanup_unlocked()
+                raise
+
+    def abort(self) -> None:
+        self._cancel_event.set()
+        if self._lock.acquire(blocking=False):
+            try:
+                self._cleanup_unlocked()
+            finally:
+                self._lock.release()
 
 
 async def export_ai_logs_to_zip(
@@ -917,20 +1032,17 @@ async def export_ai_logs_to_zip(
             compressed_size=0,
         )
 
-    tmp_kwargs: dict[str, Any] = {"suffix": ".zip", "delete": False}
-    if tmp_dir is not None:
-        tmp_kwargs["dir"] = str(tmp_dir)
-    with tempfile.NamedTemporaryFile(**tmp_kwargs) as tmp_file:
-        tmp_path = Path(tmp_file.name)
-
+    cancel_event = threading.Event()
     writer: _BoundedZipWriter | None = None
     try:
         writer = await asyncio.to_thread(
             _BoundedZipWriter,
-            tmp_path,
+            None,
             max_logs=max_logs,
             max_uncompressed_bytes=max_uncompressed_bytes,
             max_compressed_bytes=max_compressed_bytes,
+            tmp_dir=tmp_dir,
+            cancel_event=cancel_event,
         )
         effective_batch = max(1, int(batch_size))
         cursor_created_at: datetime | None = None
@@ -957,7 +1069,9 @@ async def export_ai_logs_to_zip(
                     stmt = stmt.where(AILog.id < cursor_id)
             stmt = stmt.order_by(AILog.created_at.desc().nulls_last(), AILog.id.desc()).limit(fetch_size + 1)
             async with session_maker() as session:
-                rows = (await session.execute(stmt)).scalars().all()
+                rows = list((await session.execute(stmt)).scalars().all())
+                if hasattr(session, "expunge_all"):
+                    session.expunge_all()
             if not rows:
                 has_more = False
                 break
@@ -965,17 +1079,12 @@ async def export_ai_logs_to_zip(
             if has_more:
                 rows = rows[:fetch_size]
 
-            prepared = [
-                _PreparedEntry(
-                    log_id=int(row.id),
-                    created_at=row.created_at,
-                    filename=(fn := safe_log_entry_filename(row)),
-                    content_bytes=content_builder(row).encode("utf-8"),
-                    manifest_entry=manifest_builder(row, fn),
-                )
-                for row in rows
-            ]
-            keep_going = await asyncio.to_thread(writer.append_batch, prepared)
+            keep_going = await asyncio.to_thread(
+                writer.append_rows,
+                rows,
+                content_builder=content_builder,
+                manifest_builder=manifest_builder,
+            )
             last_row = rows[-1]
             cursor_id = int(last_row.id)
             cursor_created_at = last_row.created_at
@@ -989,10 +1098,9 @@ async def export_ai_logs_to_zip(
 
         return await asyncio.to_thread(writer.finalize, total_count=total_count, has_more=has_more)
     except BaseException:
+        cancel_event.set()
         if writer is not None:
             writer.abort()
-        else:
-            tmp_path.unlink(missing_ok=True)
         raise
 
 

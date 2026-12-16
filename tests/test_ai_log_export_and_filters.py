@@ -8,6 +8,7 @@ from html.parser import HTMLParser
 import io
 import json
 import os
+from pathlib import Path
 from typing import Any
 import zipfile
 
@@ -33,6 +34,7 @@ from aiogram.methods import (
 )
 from aiogram.types import (
     BufferedInputFile,
+    FSInputFile,
     CallbackQuery,
     Chat,
     Document,
@@ -190,7 +192,15 @@ class _ValidatingDocSession(BaseSession):
             ).as_(bot)
         if isinstance(method, SendDocument):
             self._msg_seq += 1
-            assert isinstance(method.document, BufferedInputFile)
+            if isinstance(method.document, FSInputFile):
+                doc_path = Path(method.document.path)
+                assert doc_path.exists(), f"FSInputFile missing at send time: {doc_path}"
+                method = method.model_copy(
+                    update={"document": BufferedInputFile(doc_path.read_bytes(), filename=method.document.filename or doc_path.name)}
+                )
+                self.calls[-1] = method
+            else:
+                assert isinstance(method.document, BufferedInputFile)
             return Message(
                 message_id=self._msg_seq,
                 date=now,

@@ -367,6 +367,7 @@ async def test_telegram_admin_max_profile_uses_raw_id_and_max_identity(monkeypat
     )
     state = SimpleNamespace(update_data=AsyncMock())
     monkeypatch.setattr(handlers, "async_session_maker", lambda: _SessionContext(session))
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(handlers, "check_history_permission", AsyncMock(return_value=True))
     monkeypatch.setattr(handlers, "OWNER_IDS", set())
 

@@ -8,11 +8,11 @@ import io
 import json
 import os
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 import zipfile
 
-import aiohttp
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.enums import ChatType
@@ -20,13 +20,14 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendDocument, SendMessage
-from aiogram.types import CallbackQuery, Chat, Message as TgMessage, Update, User as TgUser
+from aiogram.types import BufferedInputFile, CallbackQuery, Chat, Document, FSInputFile, Message as TgMessage, Update, User as TgUser
 import anthropic
 import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import null, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault("BOT_TOKEN", "123456:TEST_BOT_TOKEN")
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
@@ -40,6 +41,9 @@ from ai_log_export import (
     MAX_EXPORT_UNCOMPRESSED_BYTES,
     TELEGRAM_EXPORT_COMPRESSED_BYTES,
     TELEGRAM_EXPORT_UNCOMPRESSED_BYTES,
+    ai_log_period_start,
+    export_ai_logs_to_zip,
+    parse_ai_logs_compact_callback,
 )
 from ai_model_settings import (
     REASONING_AUTO,
@@ -47,14 +51,15 @@ from ai_model_settings import (
     REASONING_MAX,
     REASONING_NONE,
     ResolvedModelSettings,
+    resolve_reported_output_budget,
     validate_model_setting,
     wire_max_output_tokens,
 )
-from database import AIConfig, AILog, AIModelSettings, Base, User
+from database import AIConfig, AILog, AIModelSettings, Base, RandomMessage, Topic, User
 from kie_chat import build_kie_chat_request
 from max_messenger_bot import ai as max_ai
 from max_messenger_bot import app as max_app_module
-from max_messenger_bot.api import MaxApiClient
+from max_messenger_bot.api import MaxApiClient, MaxApiError
 from max_messenger_bot.app import MaxBotApplication
 from max_messenger_bot.formatting import MAX_TRANSPORT_TEXT_LEN
 from max_messenger_bot.identity import MAX_ID_OFFSET
@@ -81,6 +86,7 @@ from provider_models import (
     PROVIDER_OPENAI,
     PROVIDER_OPENROUTER,
     PROVIDER_PERPLEXITY,
+    build_telegram_model_callback_data,
     get_chat_output_token_limit,
     get_provider_vision_max_tokens,
 )
@@ -130,7 +136,11 @@ def _assert_max_keyboard_contract(body: dict) -> None:
 
 @pytest_asyncio.fixture
 async def parity_db():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -414,7 +424,7 @@ async def test_max_ai_logs_dates_selection_and_continuation_e2e(parity_db, monke
 
     # Custom MSK date filter (invalid -> valid).
     date_btn = next(b["payload"] for b in _buttons(page0) if b["text"] == "📅 Даты")
-    date_prompt = await h.press(date_btn, page0)
+    assert await h.press(date_btn, page0) is not None
     assert await h.app.states.get(admin_state_id) is not None
     bad_date = await h.send_text("31.02.2026")
     assert any(b["text"] == "⬅️ Назад к логам" for b in _buttons(bad_date))
@@ -803,12 +813,20 @@ class _RecordingTgSession(BaseSession):
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[tuple[object, object]] = []
+        self.fs_paths_seen: list[Path] = []
         self._seq = 500
 
     async def close(self) -> None:
         return None
 
     async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, SendDocument) and isinstance(method.document, FSInputFile):
+            doc_path = Path(method.document.path)
+            assert doc_path.exists(), f"FSInputFile missing at send time: {doc_path}"
+            self.fs_paths_seen.append(doc_path)
+            method = method.model_copy(
+                update={"document": BufferedInputFile(doc_path.read_bytes(), filename=method.document.filename or doc_path.name)}
+            )
         self.calls.append((method, timeout))
         if isinstance(method, AnswerCallbackQuery):
             return True
@@ -1105,7 +1123,7 @@ async def test_telegram_get_ai_response_direct_closes_session_passes_timeout_pro
 
 
 @pytest.mark.asyncio
-async def test_telegram_ai_log_file_auto_zip_limits_none_message_and_timeout(parity_db, monkeypatch):
+async def test_telegram_ai_log_file_auto_zip_limits_none_message_and_timeout(parity_db, monkeypatch, tmp_path):
     async with parity_db() as s:
         s.add(
             AILog(
@@ -1120,53 +1138,62 @@ async def test_telegram_ai_log_file_auto_zip_limits_none_message_and_timeout(par
         await s.commit()
 
     monkeypatch.setattr(handlers, "async_session_maker", parity_db)
+    monkeypatch.setattr(handlers, "is_admin", _async_true)
+    monkeypatch.setattr(handlers, "TELEGRAM_AI_LOG_EXPORT_TMP_DIR", tmp_path)
     session = _RecordingTgSession()
     bot = Bot("123456:TEST_BOT_TOKEN", session=session)
-    admin_user = TgUser(id=777, is_bot=False, first_name="Admin")
-    msg = TgMessage(
-        message_id=10,
-        date=datetime.now(timezone.utc),
-        chat=Chat(id=777, type=ChatType.PRIVATE),
-        from_user=TgUser(id=999, is_bot=True, first_name="Bot"),
-        text="log detail",
-    ).as_(bot)
-    cb = CallbackQuery(id="cb1", from_user=admin_user, chat_instance="ci", data="admin_ai_log_file_50", message=msg).as_(bot)
+    try:
+        admin_user = TgUser(id=777, is_bot=False, first_name="Admin")
+        msg = TgMessage(
+            message_id=10,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=777, type=ChatType.PRIVATE),
+            from_user=TgUser(id=999, is_bot=True, first_name="Bot"),
+            text="log detail",
+        ).as_(bot)
+        cb = CallbackQuery(id="cb1", from_user=admin_user, chat_instance="ci", data="admin_ai_log_file_50", message=msg).as_(bot)
 
-    # 1. Above limit -> auto-zips single .txt and passes request_timeout=300.
-    monkeypatch.setattr(handlers, "TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES", 2048)
-    await handlers.send_ai_log_file(cb, 50)
-    doc_calls = [(m, t) for m, t in session.calls if isinstance(m, SendDocument)]
-    assert len(doc_calls) == 1
-    doc_method, doc_timeout = doc_calls[0]
-    assert doc_timeout == 300
-    assert doc_method.document.filename == "ai_log_50_Deepseek_deepseek-flash.txt.zip"
-    assert "ZIP" in (doc_method.caption or "")
-    with zipfile.ZipFile(io.BytesIO(doc_method.document.data)) as zf:
-        assert "ai_log_50_Deepseek_deepseek-flash.txt" in zf.namelist()
-        assert "A" * 10000 in zf.read("ai_log_50_Deepseek_deepseek-flash.txt").decode("utf-8")
+        # 1. Above limit -> auto-zips single .txt via FSInputFile, passes request_timeout=300, cleans up temp ZIP.
+        monkeypatch.setattr(handlers, "TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES", 2048)
+        await handlers.send_ai_log_file(cb, 50)
+        doc_calls = [(m, t) for m, t in session.calls if isinstance(m, SendDocument)]
+        assert len(doc_calls) == 1
+        doc_method, doc_timeout = doc_calls[0]
+        assert doc_timeout == 300
+        assert doc_method.document.filename == "ai_log_50_Deepseek_deepseek-flash.txt.zip"
+        assert "ZIP" in (doc_method.caption or "")
+        with zipfile.ZipFile(io.BytesIO(doc_method.document.data)) as zf:
+            assert "ai_log_50_Deepseek_deepseek-flash.txt" in zf.namelist()
+            assert "A" * 10000 in zf.read("ai_log_50_Deepseek_deepseek-flash.txt").decode("utf-8")
+        assert session.fs_paths_seen and not session.fs_paths_seen[-1].exists()
 
-    # 2. Even compressed ZIP still exceeds limit -> alert, no SendDocument.
-    session.calls.clear()
-    monkeypatch.setattr(handlers, "TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES", 50)
-    await handlers.send_ai_log_file(cb, 50)
-    assert not any(isinstance(m, SendDocument) for m, _ in session.calls)
-    alerts = [m for m, _ in session.calls if isinstance(m, AnswerCallbackQuery)]
-    assert any(a.show_alert and "50 МБ" in (a.text or "") for a in alerts)
+        # 2. Even compressed ZIP still exceeds limit -> friendly message, no SendDocument, callback already answered.
+        session.calls.clear()
+        monkeypatch.setattr(handlers, "TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES", 50)
+        await handlers.send_ai_log_file(cb, 50)
+        assert not any(isinstance(m, SendDocument) for m, _ in session.calls)
+        sent_msgs = [m for m, _ in session.calls if isinstance(m, SendMessage)]
+        assert any("50 МБ" in (m.text or "") for m in sent_msgs)
 
-    # 3. callback.message is None -> friendly alert without crashing.
-    session.calls.clear()
-    cb_none = CallbackQuery(id="cb2", from_user=admin_user, chat_instance="ci", data="admin_ai_log_file_50", message=None).as_(bot)
-    await handlers.send_ai_log_file(cb_none, 50)
-    alerts = [m for m, _ in session.calls if isinstance(m, AnswerCallbackQuery)]
-    assert any(a.show_alert for a in alerts)
+        # 3. callback.message is None -> friendly alert without crashing.
+        session.calls.clear()
+        cb_none = CallbackQuery(id="cb2", from_user=admin_user, chat_instance="ci", data="admin_ai_log_file_50", message=None).as_(bot)
+        await handlers.send_ai_log_file(cb_none, 50)
+        alerts = [m for m, _ in session.calls if isinstance(m, AnswerCallbackQuery)]
+        assert any(a.show_alert for a in alerts)
 
-    # 4. _run_ai_logs_export also forwards request_timeout=300.
-    session.calls.clear()
-    monkeypatch.setattr(handlers, "TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES", 50 * 1024 * 1024)
-    await handlers._run_ai_logs_export(cb, period="all")
-    exp_docs = [(m, t) for m, t in session.calls if isinstance(m, SendDocument)]
-    assert len(exp_docs) == 1
-    assert exp_docs[0][1] == 300
+        # 4. _run_ai_logs_export streams via FSInputFile, forwards request_timeout=300, and unlinks temp ZIP.
+        session.calls.clear()
+        session.fs_paths_seen.clear()
+        monkeypatch.setattr(handlers, "TELEGRAM_AI_LOG_EXPORT_COMPRESSED_BYTES", 50 * 1024 * 1024)
+        await handlers._run_ai_logs_export(cb, period="all")
+        exp_docs = [(m, t) for m, t in session.calls if isinstance(m, SendDocument)]
+        assert len(exp_docs) == 1
+        assert exp_docs[0][1] == 300
+        assert len(session.fs_paths_seen) == 1
+        assert not session.fs_paths_seen[0].exists()
+    finally:
+        await bot.session.close()
 
 
 @pytest.mark.asyncio
@@ -1201,7 +1228,12 @@ async def test_max_upload_timeout_single_log_limit_and_admin_state_guards(parity
     monkeypatch.setattr(raw_client, "create_upload", AsyncMock(return_value={"url": "http://upload.test/1"}))
     res = await raw_client.upload_file("file", sample)
     assert res["token"] == "tok_ok"
-    assert recorded_timeout["timeout"] == aiohttp.ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=300)
+    assert (
+        recorded_timeout["timeout"].connect == 30
+        and recorded_timeout["timeout"].sock_connect == 30
+        and recorded_timeout["timeout"].sock_read == 300
+        and 300.0 <= recorded_timeout["timeout"].total <= 301.0
+    )
 
     # 2. MAX download_ai_log_file rejects log exceeding MAX_EXPORT_COMPRESSED_BYTES without uploading.
     h = _make_max_harness(parity_db, monkeypatch)
@@ -1251,6 +1283,7 @@ async def test_telegram_fallback_admin_guards_html_escape_and_stale_state_cleanu
     session = _RecordingTgSession()
     bot = Bot("123456:TEST_BOT_TOKEN", session=session)
     storage = MemoryStorage()
+    handlers.router._parent_router = None
     dp = Dispatcher(storage=storage)
     dp.include_router(handlers.router)
 
@@ -1348,3 +1381,427 @@ async def test_telegram_fallback_admin_guards_html_escape_and_stale_state_cleanu
         assert "<bad>" not in rendered_text
     finally:
         handlers.router._parent_router = None
+        await dp.storage.close()
+        await bot.session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ("telegram", "max"))
+async def test_anthropic_sse_midstream_error_empty_partial_and_boundary(monkeypatch, surface):
+    import error_reporting
+
+    class _ChunkStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    mode = {"kind": "midstream_err"}
+    seen_stream_flags: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_stream_flags.append(bool(body.get("stream")))
+        if not body.get("stream"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_ok",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body["model"],
+                    "content": [{"type": "text", "text": "nonstream"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            )
+        if mode["kind"] == "midstream_err":
+            chunks = [
+                b'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"SECRET_SSE_THINKING"}}\n\n',
+                b'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n',
+            ]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ChunkStream(chunks))
+        if mode["kind"] == "buffered_err":
+            raw = (
+                b'event: message_start\ndata: {"type":"message_start","message":{"id":"m2","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n'
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"SECRET_SSE_THINKING"}}\n\n'
+                b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Boom"}}\n\n'
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=raw)
+        if mode["kind"] == "empty":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ChunkStream([]))
+        if mode["kind"] == "partial":
+            chunks = [
+                b'event: message_start\ndata: {"type":"message_start","message":{"id":"m3","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
+                b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+                b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}\n\n',
+            ]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ChunkStream(chunks))
+        raw_ok = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"id":"m4","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+            b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+            b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"streamed"}}\n\n'
+            b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ChunkStream([raw_ok]))
+
+    real_cls = anthropic.AsyncAnthropic
+
+    class _StreamAnthropic(real_cls):
+        def __init__(self, *args, **kwargs):
+            kwargs["http_client"] = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            super().__init__(*args, **kwargs)
+
+    target_mod = ai_integration if surface == "telegram" else max_ai
+    monkeypatch.setattr(target_mod.anthropic, "AsyncAnthropic", _StreamAnthropic)
+
+    async def call_claude(max_tokens: int):
+        if surface == "telegram":
+            return await ai_integration._call_claude_api("sk-ant", "claude-sonnet-5", [], "", "sys", max_output_tokens=max_tokens)
+        return await max_ai._call_claude("sk-ant", "claude-sonnet-5", [], "sys", None, max_output_tokens=max_tokens)
+
+    # Exact 21333 / 21334 boundary.
+    mode["kind"] = "ok"
+    assert await call_claude(21333) == "nonstream"
+    assert await call_claude(21334) == "streamed"
+    assert seen_stream_flags == [False, True]
+
+    # Mid-stream unread error must NOT raise httpx.ResponseNotRead and must not leak thinking_delta.
+    for kind in ("midstream_err", "buffered_err"):
+        mode["kind"] = kind
+        with pytest.raises(Exception) as exc_info:
+            await call_claude(21334)
+        assert not isinstance(exc_info.value, httpx.ResponseNotRead)
+        meta = error_reporting.extract_error_metadata(exc_info.value, provider="Claude")
+        assert "SECRET_SSE_THINKING" not in (meta.get("provider_response_payload") or "")
+
+    # Empty and partial SSE streams map to empty_response (NOT application_internal).
+    for kind in ("empty", "partial"):
+        mode["kind"] = kind
+        with pytest.raises(Exception) as exc_info:
+            await call_claude(21334)
+        meta = error_reporting.extract_error_metadata(exc_info.value, provider="Claude")
+        assert meta["error_classification"] == "empty_response"
+
+
+@pytest.mark.asyncio
+async def test_budget_alert_finish_reason_auto_label_and_kie_vision_redaction(parity_db, monkeypatch):
+    # 1. Auto mode for optional provider returns None (not 1_000_000 / 393_216).
+    assert resolve_reported_output_budget({}, PROVIDER_KIE, "grok-4-3") is None
+    assert resolve_reported_output_budget({}, PROVIDER_DEEPSEEK, "deepseek-flash") is None
+    assert resolve_reported_output_budget({}, PROVIDER_CLAUDE, "claude-sonnet-5") == 128000
+
+    # 2. Primary Claude truncation forwards finish_reason="max_tokens" (not "length").
+    async with parity_db() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.provider = PROVIDER_CLAUDE
+        cfg.claude_model = "claude-sonnet-5"
+        await s.commit()
+
+    claude_trunc = SimpleNamespace(
+        id="msg_t",
+        type="message",
+        stop_reason="max_tokens",
+        content=[SimpleNamespace(type="thinking", thinking="HIDDEN")],
+        usage=SimpleNamespace(input_tokens=10, output_tokens=100),
+    )
+    tg_alert = AsyncMock(return_value=True)
+    monkeypatch.setattr(ai_integration, "async_session_maker", parity_db)
+    monkeypatch.setattr(ai_integration, "send_anthropic_message", AsyncMock(return_value=claude_trunc))
+    monkeypatch.setattr(ai_integration, "send_output_budget_exhausted_alert", tg_alert)
+    monkeypatch.setattr(ai_integration, "send_terminal_ai_failure_alert", AsyncMock(return_value=True))
+    with pytest.raises(ai_integration.AIServiceError):
+        await ai_integration.get_ai_response(101, "hi", "User", "unknown")
+    assert tg_alert.await_args.kwargs["finish_reason"] == "max_tokens"
+
+    max_alert = AsyncMock(return_value=True)
+    monkeypatch.setattr(max_ai, "async_session_maker", parity_db)
+    monkeypatch.setattr(max_ai, "send_anthropic_message", AsyncMock(return_value=claude_trunc))
+    monkeypatch.setattr(max_ai, "send_output_budget_exhausted_alert", max_alert)
+    monkeypatch.setattr(max_ai, "send_terminal_ai_failure_alert", AsyncMock(return_value=True))
+    with pytest.raises(max_ai.AIServiceError):
+        await max_ai.get_ai_response(101, "hi")
+    assert max_alert.await_args.kwargs["finish_reason"] == "max_tokens"
+
+    # 3. KIE Vision redacts reasoning_content / thought in provider_response_payload.
+    secret = "SECRET_KIE_VISION_REASONING"
+    kie_vis_payload = {
+        "id": "kv-1",
+        "model": "gemini-3-flash",
+        "choices": [{
+            "finish_reason": "stop",
+            "message": {
+                "content": [
+                    {"type": "text", "thought": True, "text": secret},
+                    {"type": "text", "text": "Visible vision answer"},
+                ],
+                "reasoning_content": secret,
+            },
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 7},
+    }
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_client(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=kie_vis_payload))),
+    )
+    tg_cap: dict = {}
+    assert await ai_integration._call_kie_vision_inference("k", "https://api.kie.ai", "gemini-3-flash", "https://img/1.png", "desc", request_capture=tg_cap) == "Visible vision answer"
+    assert secret not in (tg_cap.get("provider_response_payload") or "")
+
+    max_cap: dict = {}
+    assert await max_ai._call_kie_vision_inference("k", "https://api.kie.ai", "gemini-3-flash", "https://img/1.png", "sys", "desc", request_capture=max_cap) == "Visible vision answer"
+    assert secret not in (max_cap.get("provider_response_payload") or "")
+
+
+@pytest.mark.asyncio
+async def test_audit_export_thread_offload_bounds_and_max_hardening(parity_db, monkeypatch, tmp_path):
+    # 1. Aware now_utc normalized to naive UTC; strict compact callback parsing.
+    aware_plus3 = datetime(2026, 12, 16, 1, 30, tzinfo=timezone(timedelta(hours=3)))
+    period_start = ai_log_period_start("today", now_utc=aware_plus3)
+    assert period_start == datetime(2026, 12, 15, 21, 0) and period_start.tzinfo is None
+    for bad_cb in ("ail:l:0:-1:all:aa:0", "ail:l:0:+1:all:aa:0", "ail:v:1:0:" + "9" * 60 + ":all:aa"):
+        with pytest.raises(ValueError):
+            parse_ai_logs_compact_callback(bad_cb)
+
+    # 2. export_ai_logs_to_zip runs content_builder off the event loop thread.
+    async with parity_db() as s:
+        s.add(AILog(id=201, user_id=101, provider="Deepseek", model="deepseek-flash", raw_response="row1", created_at=datetime(2026, 12, 15, 10, 0)))
+        s.add(AILog(id=202, user_id=101, provider="Deepseek", model="deepseek-flash", raw_response="row2", created_at=datetime(2026, 12, 15, 10, 1)))
+        await s.commit()
+    main_tid = threading.get_ident()
+    builder_tids: set[int] = set()
+
+    def tracking_content(row):
+        builder_tids.add(threading.get_ident())
+        return f"log {row.id}: {row.raw_response}"
+
+    res = await export_ai_logs_to_zip(
+        parity_db,
+        select(AILog),
+        total_count=2,
+        manifest_builder=lambda r, fn: {"id": r.id, "file": fn},
+        content_builder=tracking_content,
+        tmp_dir=tmp_path,
+    )
+    assert res.zip_path is not None and res.included_count == 2
+    assert main_tid not in builder_tids
+    res.zip_path.unlink(missing_ok=True)
+
+    # 3. MaxApiClient.upload_file wraps asyncio.TimeoutError as MaxApiError.
+    sample = tmp_path / "t.txt"
+    sample.write_bytes(b"hello")
+
+    class _TimeoutSession:
+        closed = False
+
+        def post(self, *args, **kwargs):
+            raise asyncio.TimeoutError("stalled body")
+
+    raw_client = MaxApiClient(token="t", base_url="http://max.test")
+    raw_client._session = _TimeoutSession()
+    monkeypatch.setattr(raw_client, "create_upload", AsyncMock(return_value={"url": "http://u.test"}))
+    with pytest.raises(MaxApiError):
+        await raw_client.upload_file("file", sample)
+
+    # 4. MAX: legacy deepseek-chat fallback reasoning saves; retired model doesn't crash; stale reasoning blocks temperature.
+    h = _make_max_harness(parity_db, monkeypatch)
+    async with parity_db() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.fallback_provider = PROVIDER_DEEPSEEK
+        cfg.fallback_model = "deepseek-chat"
+        s.add(AIModelSettings(provider=PROVIDER_DEEPSEEK, model="deepseek-flash", channel="chat", reasoning_effort=REASONING_NONE))
+        await s.commit()
+    r_picker = await h.press("admin_ai_fb_reasoning")
+    high_btn = next(b["payload"] for b in _buttons(r_picker) if b["text"] == "High")
+    fb_after = await h.press(high_btn, r_picker)
+    assert "Reasoning: <b>High</b>" in fb_after["text"]
+
+    async with parity_db() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.fallback_model = "deepseek-r1-retired-unknown"
+        await s.commit()
+    retired_msg = await h.press("admin_ai_fb_reasoning")
+    assert retired_msg is not None and "недоступ" in retired_msg["text"].lower()
+
+    # Temperature opened when reasoning=none, then flipped to high -> save rejected.
+    await h.press("admin_ai_model_temperature_Deepseek")
+    async with parity_db() as s:
+        row = await s.scalar(select(AIModelSettings).where(AIModelSettings.provider == PROVIDER_DEEPSEEK, AIModelSettings.channel == "chat"))
+        row.reasoning_effort = REASONING_HIGH
+        await s.commit()
+    await h.send_text("0.7")
+    assert "Reasoning" in " ".join(c["body"].get("text", "") for c in h.calls[-3:] if c["path"] == "/messages")
+    assert await h.app.states.get(MAX_ID_OFFSET + 777) is None
+
+    # 5. Concurrent checkbox toggles preserve both IDs (no RMW lost update).
+    await h.press("ail:se:0:0:all:aa")
+    await asyncio.gather(
+        h.press("ail:t:201:0:0:all:aa"),
+        h.press("ail:t:202:0:0:all:aa"),
+    )
+    snap = await h.app.states.get(MAX_ID_OFFSET + 777)
+    assert set(snap.data.get("selected_ids") or []) == {201, 202}
+
+    # 6. Non-admin blocked from admin_panel and admin_ai_set_kie_threshold.
+    monkeypatch.setattr(max_app_module.common, "is_admin", _async_false)
+    await h.app.states.set(MAX_ID_OFFSET + 6666, 6666, "admin_ai_set_kie_threshold", {})
+    assert await h.press("admin_panel", user_id=6666, chat_id=6666) is None
+    assert await h.app.states.get(MAX_ID_OFFSET + 6666) is None
+    # Re-set state directly to test demoted admin sending text without first pressing a button.
+    await h.app.states.set(MAX_ID_OFFSET + 6666, 6666, "admin_ai_set_kie_threshold", {})
+    denied_kie = await h.send_text("0", user_id=6666, chat_id=6666)
+    assert "Недостаточно прав" in denied_kie["text"]
+    assert await h.app.states.get(MAX_ID_OFFSET + 6666) is None
+
+
+@pytest.mark.asyncio
+async def test_telegram_topic_auth_regression_deleted_topic_phrases_and_dateless_custom(parity_db, monkeypatch):
+    import admin_content_authoring
+    import automation_admin
+
+    async with parity_db() as s:
+        s.add(Topic(id=1, name="A < B & C", is_active=True, system_prompt="sys prompt"))
+        s.add(AILog(id=301, user_id=101, provider="Deepseek", model="deepseek-flash", raw_response="ok", created_at=datetime(2026, 12, 15, 10, 0)))
+        await s.commit()
+
+    monkeypatch.setattr(handlers, "async_session_maker", parity_db)
+    monkeypatch.setattr(admin_content_authoring, "async_session_maker", parity_db)
+    session = _RecordingTgSession()
+    bot = Bot("123456:TEST_BOT_TOKEN", session=session)
+    storage = MemoryStorage()
+    admin_content_authoring.router._parent_router = None
+    handlers.router._parent_router = None
+    dp = Dispatcher(storage=storage)
+    dp.include_router(admin_content_authoring.router)
+    dp.include_router(handlers.router)
+    try:
+        seq = {"u": 0}
+
+        async def feed_cb(data: str, *, uid: int):
+            seq["u"] += 1
+            session.calls.clear()
+            msg = TgMessage(
+                message_id=30,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=uid, type=ChatType.PRIVATE),
+                from_user=TgUser(id=999, is_bot=True, first_name="Bot"),
+                text="menu",
+            )
+            await dp.feed_update(
+                bot,
+                Update(
+                    update_id=seq["u"],
+                    callback_query=CallbackQuery(
+                        id=f"c_{seq['u']}",
+                        from_user=TgUser(id=uid, is_bot=False, first_name="U"),
+                        chat_instance="ci",
+                        data=data,
+                        message=msg,
+                    ),
+                ),
+            )
+            return list(session.calls)
+
+        # Non-admin blocked on all 5 regressed topic routes + cancel_handler + compact model callback + adjacent routes.
+        monkeypatch.setattr(handlers, "is_admin", _async_false)
+        compact_cb = build_telegram_model_callback_data(PROVIDER_OPENAI, "fallback", "gpt-5.6-terra")
+        for cb_data in (
+            "admin_topics_page_0",
+            "edit_topic_1",
+            "edit_topic_name_1",
+            "edit_topic_intro_1",
+            "edit_topic_btn_text_1",
+            "toggle_topic_activity_1",
+            "delete_topic_1",
+            "confirm_delete_topic_1",
+            "cancel_state_admin_ai_text_fallback",
+            "cancel_state_edit_topic_1",
+            compact_cb,
+            "admin_ai_fallback_model",
+            "model_setting_max_tokens",
+            "admin_ai_main_chat",
+            "view_client_101",
+            "admin_ai_settings",
+            "admin_ai_log_file_301",
+        ):
+            calls = await feed_cb(cb_data, uid=4567)
+            assert not any(isinstance(m, (EditMessageText, SendMessage, SendDocument)) for m, _ in calls), f"Non-admin leaked on {cb_data}"
+
+        # Demoted admin in set_topic_name / set_topic_intro_msg / ai_logs_date_range gets state cleared.
+        st = FSMContext(storage=storage, key=StorageKey(bot_id=bot.id, chat_id=4567, user_id=4567))
+        for st_val in (handlers.AdminStates.set_topic_name, handlers.AdminStates.set_topic_intro_msg, handlers.AdminStates.ai_logs_date_range):
+            await st.set_state(st_val)
+            seq["u"] += 1
+            await dp.feed_update(
+                bot,
+                Update(
+                    update_id=seq["u"],
+                    message=TgMessage(
+                        message_id=seq["u"],
+                        date=datetime.now(timezone.utc),
+                        chat=Chat(id=4567, type=ChatType.PRIVATE),
+                        from_user=TgUser(id=4567, is_bot=False, first_name="U"),
+                        text="hacked",
+                    ),
+                ),
+            )
+            assert await st.get_state() is None
+
+        async with parity_db() as s:
+            assert (await s.get(Topic, 1)).name == "A < B & C"
+
+        # Admin: dateless "custom" and bogus period do not raise ValueError.
+        monkeypatch.setattr(handlers, "is_admin", _async_true)
+        for cb_data in ("admin_ai_log_301_0_0_custom", "admin_ai_log_301_0_0_bogus"):
+            calls = await feed_cb(cb_data, uid=777)
+            assert any(isinstance(m, EditMessageText) for m, _ in calls)
+
+        # Admin: download_topic_prompt escapes HTML in topic name.
+        calls = await feed_cb("download_topic_prompt_1", uid=777)
+        docs = [m for m, _ in calls if isinstance(m, SendDocument)]
+        assert len(docs) == 1 and "A &lt; B &amp; C" in (docs[0].caption or "")
+
+        # Admin: process_topic_phrases_file on deleted topic inserts 0 orphan rows.
+        admin_st = FSMContext(storage=storage, key=StorageKey(bot_id=bot.id, chat_id=777, user_id=777))
+        await admin_st.set_state(handlers.TopicPhrasesState.waiting_for_file)
+        await admin_st.update_data(topic_id=99999)
+        monkeypatch.setattr(bot, "get_file", AsyncMock(return_value=SimpleNamespace(file_path="p.txt")))
+        monkeypatch.setattr(bot, "download_file", AsyncMock(return_value=io.BytesIO(b"phrase 1\nphrase 2\n")))
+        session.calls.clear()
+        seq["u"] += 1
+        await dp.feed_update(
+            bot,
+            Update(
+                update_id=seq["u"],
+                message=TgMessage(
+                    message_id=seq["u"],
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=777, type=ChatType.PRIVATE),
+                    from_user=TgUser(id=777, is_bot=False, first_name="A"),
+                    document=Document(file_id="f1", file_unique_id="fu1", file_name="phrases.txt"),
+                ),
+            ),
+        )
+        async with parity_db() as s:
+            assert (await s.scalars(select(RandomMessage))).all() == []
+        assert await admin_st.get_state() is None
+
+        # _reset_navigation_context omits *_page when 0 and preserves when > 0.
+        await admin_st.update_data(followup_return_topic_id=7)
+        await automation_admin._reset_navigation_context(admin_st, "followup_return_topic_id", 7)
+        assert await admin_st.get_data() == {"followup_return_topic_id": 7}
+        await automation_admin._reset_navigation_context(admin_st, "followup_return_topic_id", 7, topic_page=2)
+        assert await admin_st.get_data() == {"followup_return_topic_id": 7, "followup_return_topic_id_page": 2}
+    finally:
+        admin_content_authoring.router._parent_router = None
+        handlers.router._parent_router = None
+        await dp.storage.close()
+        await bot.session.close()

@@ -31,6 +31,8 @@ def make_stream_callable(handler: Callable[..., Any]) -> Callable[..., _FakeAsyn
     """Wrap an async `messages.create`-style callable into a sync `messages.stream` context-manager factory."""
 
     def _stream(*_args: Any, **kwargs: Any) -> _FakeAsyncMessageStream:
+        if "stream" in kwargs:
+            raise TypeError("AsyncMessages.stream() got an unexpected keyword argument 'stream'")
         return _FakeAsyncMessageStream(handler, kwargs)
 
     return _stream

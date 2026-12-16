@@ -4,7 +4,7 @@
 
 ## Владение настройками
 
-`Настройки ИИ` содержит активного провайдера, системные prompt-блоки, логи и вход в `Провайдеры и модели`. Max tokens, Temperature и Reasoning отображаются только в карточке активной модели. Карточка и picker строятся по capability registry для конкретной пары `provider + model`; Reasoning не является общим toggle OpenRouter и не является DeepSeek-only UI concept.
+`Настройки ИИ` содержит активного провайдера, системные prompt-блоки, логи и вход в `Провайдеры и модели`. Max tokens, Temperature и Reasoning отображаются в карточке активной модели (Max tokens и Reasoning также доступны на экране `Резерв текста` для канала `fallback`). Карточка и picker строятся по capability registry для конкретной пары `provider + model`; Reasoning не является общим toggle OpenRouter и не является DeepSeek-only UI concept.
 
 | Провайдер | Max tokens | Temperature | Reasoning |
 | --- | --- | --- | --- |
@@ -56,7 +56,7 @@ OpenRouter capability хранится в `OpenRouterModelSpec.reasoning`. В н
 
 `output_limit` curated-модели отражает максимальный подтверждённый `max_completion_tokens` среди активных совместимых endpoints OpenRouter (а не минимум по самому слабому endpoint). Согласно официальной документации OpenRouter Provider Selection, при передаче `max_tokens` в Chat Completions стандартная маршрутизация OpenRouter сама направляет запрос только на endpoints, поддерживающие ответ такой длины. Catalog verifier сравнивает отдельно `top_provider.max_completion_tokens`, максимальный маршрутизируемый лимит по активным совместимым endpoints (`endpoint_max_output_limit`, при этом для динамических alias `~*` разрешается `alias_target.slug`) и статический `output_limit` каталога; `endpoint_min_output_limit` сохраняется только как справочная диагностика.
 
-Reasoning tokens входят в output budget. Ответ `finish_reason=length` с пустым content классифицируется как `output_budget_exhausted`, сохраняет только finish reason и безопасный usage summary и не запускает платный retry. `reasoning`, `reasoning_details` и аналогичные скрытые поля не попадают в user-facing text, историю, diagnostics или fallback prompt.
+Reasoning tokens входят в output budget. Ответ `finish_reason=length` с пустым content классифицируется как `output_budget_exhausted`, сохраняет только finish reason и безопасный usage summary и не запускает платный внутренний retry (для канала `fallback` выполняется не более 1 автоповтора по общей политике ретраев). `reasoning`, `reasoning_details` и аналогичные скрытые поля не попадают в user-facing text, историю, diagnostics или fallback prompt.
 
 ## Vision и STT
 

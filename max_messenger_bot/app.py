@@ -487,21 +487,41 @@ class MaxBotApplication:
         try:
             snapshot = await self.states.get(user_id)
         except OperationalError:
-            log.warning("MAX follow-up state store is unavailable during callback invalidation user_id=%s", user_id)
+            log.warning("MAX state store is unavailable during callback invalidation user_id=%s", user_id)
             return
-        if snapshot is None or snapshot.state not in admin_followups_service.MAX_FOLLOWUP_INPUT_STATES:
+        if snapshot is None:
             return
-        campaign_id = snapshot.data.get("campaign_id")
-        valid_metadata_callback = (
-            snapshot.state == "max_followup_metadata_operator"
-            and data.startswith(f"admin_fu_metadata_op_{campaign_id}_")
-        ) or (
-            snapshot.state == "max_followup_metadata_value"
-            and data == f"admin_fu_metadata_operator_edit_{campaign_id}"
-        )
-        if valid_metadata_callback:
+        if snapshot.state in admin_followups_service.MAX_FOLLOWUP_INPUT_STATES:
+            campaign_id = snapshot.data.get("campaign_id")
+            valid_metadata_callback = (
+                snapshot.state == "max_followup_metadata_operator"
+                and data.startswith(f"admin_fu_metadata_op_{campaign_id}_")
+            ) or (
+                snapshot.state == "max_followup_metadata_value"
+                and data == f"admin_fu_metadata_operator_edit_{campaign_id}"
+            )
+            if valid_metadata_callback:
+                return
+            await self.states.clear(user_id)
             return
-        await self.states.clear(user_id)
+        if data == "noop":
+            return
+        if snapshot.state in admin_ai_service.ADMIN_AI_INPUT_STATES:
+            await admin_ai_service.clear_pending_input_state(self.states, user_id)
+            return
+        if (
+            not data.startswith("ail:")
+            and not data.startswith("admin_ai_log_file_")
+            and snapshot.state in {
+                admin_ai_logs_service.AI_LOGS_DATE_RANGE_STATE,
+                admin_ai_logs_service.AI_LOGS_SELECTING_STATE,
+            }
+        ):
+            await admin_ai_logs_service.clear_ai_logs_state(
+                self.states,
+                user_id,
+                keep_selection=False,
+            )
 
     async def _guard_followup_input_state(self, user_id: int, snapshot, chat_id: int) -> bool:
         if snapshot is None or snapshot.state not in admin_followups_service.MAX_FOLLOWUP_INPUT_STATES:
@@ -1881,6 +1901,9 @@ class MaxBotApplication:
             )
             return
         if data == "admin_panel":
+            if not await common.is_admin(user_id):
+                await self.client.answer_callback(callback.callback_id, notification="Недостаточно прав.")
+                return
             await admin_ai_logs_service.clear_ai_logs_state(self.states, user_id, chat_id=chat_id)
             await admin_service.show_admin_panel(self.client, chat_id)
             return
@@ -2668,19 +2691,19 @@ class MaxBotApplication:
                 await admin_ai_service.start_fallback_model_max_tokens(self.client, self.states, chat_id, user_id)
                 return
             if data == "admin_ai_cancel_fb_max_tokens":
-                await self.states.clear(user_id)
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await self.client.answer_callback(callback.callback_id)
                 await admin_ai_service.show_fallback_screen(self.client, chat_id)
                 return
             if data.startswith("admin_ai_cancel_model_max_tokens_"):
                 provider = data.replace("admin_ai_cancel_model_max_tokens_", "", 1)
-                await self.states.clear(user_id)
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await self.client.answer_callback(callback.callback_id)
                 await admin_ai_service.show_provider_settings(self.client, chat_id, provider)
                 return
             if data.startswith("admin_ai_cancel_model_temperature_"):
                 provider = data.replace("admin_ai_cancel_model_temperature_", "", 1)
-                await self.states.clear(user_id)
+                await admin_ai_service.clear_pending_input_state(self.states, user_id)
                 await self.client.answer_callback(callback.callback_id)
                 await admin_ai_service.show_provider_settings(self.client, chat_id, provider)
                 return

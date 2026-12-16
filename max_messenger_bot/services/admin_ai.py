@@ -44,6 +44,7 @@ from ai_model_settings import (
     format_timeout_seconds,
     get_generation_capabilities,
     get_or_create_model_settings,
+    normalize_model_scope,
     resolve_fallback_timeout,
     resolve_model_settings,
     resolve_primary_timeout,
@@ -71,6 +72,7 @@ ADMIN_AI_INPUT_STATES = frozenset({
     "admin_ai_model_temperature",
     "admin_ai_set_system_prompt",
     "admin_ai_set_global_prompt_appendix",
+    "admin_ai_set_kie_threshold",
 })
 
 
@@ -792,23 +794,29 @@ async def start_model_max_tokens(
     provider: str | None = None,
     *,
     channel: str = "chat",
-    model_override: str | None = None,
 ) -> None:
+    missing_fallback = False
     async with async_session_maker() as session:
         config = await _ensure_session_config(session)
         if channel == "fallback":
-            if not config.fallback_provider or not config.fallback_model:
-                await client.send_message(chat_id=chat_id, text="Сначала выберите провайдера и модель резерва.")
-                return
-            provider = canonical_provider_name(config.fallback_provider)
-            model = str(model_override or config.fallback_model).strip()
-            cancel_callback = "admin_ai_cancel_fb_max_tokens"
-            title_suffix = " (резерв)"
+            fb_provider = str(config.fallback_provider or "").strip()
+            fb_model = str(config.fallback_model or "").strip()
+            if not fb_provider or not fb_model:
+                missing_fallback = True
+            else:
+                provider = canonical_provider_name(fb_provider)
+                model = fb_model
+                cancel_callback = "admin_ai_cancel_fb_max_tokens"
+                title_suffix = " (резерв)"
+                settings = await resolve_model_settings(session, provider, model, channel, config=config)
         else:
             provider, model = _provider_scope(config, provider or config.provider)
             cancel_callback = f"admin_ai_cancel_model_max_tokens_{provider}"
             title_suffix = ""
-        settings = await resolve_model_settings(session, provider, model, channel, config=config)
+            settings = await resolve_model_settings(session, provider, model, channel, config=config)
+    if missing_fallback:
+        await client.send_message(chat_id=chat_id, text="Сначала выберите провайдера и модель резерва.")
+        return
     limit = get_chat_output_token_limit(provider, model, settings.reasoning_effort)
     current = "Авто" if settings.max_output_tokens is None else str(settings.max_output_tokens)
     await states.set(
@@ -848,40 +856,68 @@ async def save_model_max_tokens(client: MaxApiClient, states: StateStore, chat_i
     state_data = state.data if state and isinstance(state.data, dict) else {}
     channel = state_data.get("channel") or "chat"
     cancel_callback = state_data.get("cancel_callback")
+    stale_fallback = False
+    stale_chat = False
+    validation_error: str | None = None
     async with async_session_maker() as session:
         config = await _ensure_session_config(session)
         if channel == "fallback":
-            provider = canonical_provider_name(state_data.get("provider") or config.fallback_provider) if (state_data.get("provider") or config.fallback_provider) else ""
-            model = str(state_data.get("model") or config.fallback_model or "").strip()
-            active_fb_provider = canonical_provider_name(config.fallback_provider) if config.fallback_provider else ""
+            raw_provider = str(state_data.get("provider") or config.fallback_provider or "").strip()
+            raw_model = str(state_data.get("model") or config.fallback_model or "").strip()
+            active_fb_provider = str(config.fallback_provider or "").strip()
             active_fb_model = str(config.fallback_model or "").strip()
-            if not provider or not model or active_fb_provider != provider or active_fb_model != model:
-                await states.clear(user_id)
-                await client.send_message(chat_id=chat_id, text="Резервная модель изменилась. Настройки не изменены.")
-                await show_fallback_screen(client, chat_id)
-                return
+            if (
+                not raw_provider
+                or not raw_model
+                or not active_fb_provider
+                or not active_fb_model
+                or normalize_model_scope(active_fb_provider, active_fb_model, "fallback")
+                != normalize_model_scope(raw_provider, raw_model, "fallback")
+            ):
+                stale_fallback = True
+            else:
+                provider = canonical_provider_name(active_fb_provider)
+                model = active_fb_model
         else:
             provider, model = _active_chat_scope(config)
             if state_data:
-                provider = state_data.get("provider") or provider
-                model = state_data.get("model") or model
-        settings = await resolve_model_settings(session, provider, model, channel, config=config)
-        try:
-            value = validate_model_setting(
-                provider,
-                model,
-                "max_output_tokens",
-                text.strip(),
-                reasoning_effort=settings.reasoning_effort,
-                channel=channel,
-            )
-        except ValueError as exc:
-            attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
-            await client.send_message(chat_id=chat_id, text=str(exc), attachments=attachments)
-            return
-        row = await get_or_create_model_settings(session, provider, model, channel, config=config)
-        row.max_output_tokens = value
-        await session.commit()
+                provider = canonical_provider_name(state_data.get("provider") or provider) if (state_data.get("provider") or provider) else provider
+                model = str(state_data.get("model") or model).strip()
+                active_prov, active_mod = _provider_scope(config, provider)
+                if state_data.get("model") and normalize_model_scope(active_prov, active_mod, "chat") != normalize_model_scope(provider, model, "chat"):
+                    stale_chat = True
+                    provider = active_prov
+        if not stale_fallback and not stale_chat:
+            settings = await resolve_model_settings(session, provider, model, channel, config=config)
+            try:
+                value = validate_model_setting(
+                    provider,
+                    model,
+                    "max_output_tokens",
+                    text.strip(),
+                    reasoning_effort=settings.reasoning_effort,
+                    channel=channel,
+                )
+            except ValueError as exc:
+                validation_error = str(exc)
+            else:
+                row = await get_or_create_model_settings(session, provider, model, channel, config=config)
+                row.max_output_tokens = value
+                await session.commit()
+    if stale_fallback:
+        await states.clear(user_id)
+        await client.send_message(chat_id=chat_id, text="Резервная модель изменилась. Настройки не изменены.")
+        await show_fallback_screen(client, chat_id)
+        return
+    if stale_chat:
+        await states.clear(user_id)
+        await client.send_message(chat_id=chat_id, text="Активная модель изменилась. Настройки не изменены.")
+        await show_provider_settings(client, chat_id, provider)
+        return
+    if validation_error is not None:
+        attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
+        await client.send_message(chat_id=chat_id, text=validation_error, attachments=attachments)
+        return
     await states.clear(user_id)
     if channel == "fallback":
         await show_fallback_screen(client, chat_id)
@@ -891,31 +927,40 @@ async def save_model_max_tokens(client: MaxApiClient, states: StateStore, chat_i
 
 async def show_fallback_model_reasoning(client: MaxApiClient, chat_id: int) -> None:
     config = await _get_config()
-    if not config.fallback_provider or not config.fallback_model:
+    fb_provider = str(config.fallback_provider or "").strip()
+    fb_model = str(config.fallback_model or "").strip()
+    if not fb_provider or not fb_model:
         await client.send_message(chat_id=chat_id, text="Сначала выберите провайдера и модель резерва.")
         return
-    provider = canonical_provider_name(config.fallback_provider)
-    model = str(config.fallback_model).strip()
+    provider = canonical_provider_name(fb_provider)
+    model = fb_model
     capabilities = get_generation_capabilities(provider, model, "fallback")
     if not capabilities.reasoning_effort:
         await client.send_message(chat_id=chat_id, text="Reasoning недоступен для выбранной резервной модели.")
         return
-    rows = [
-        [callback_button(
-            label,
-            f"admin_ai_fb_reasoning_save_{build_reasoning_callback_token(provider, model, value)}",
-        )]
-        for value, label in (
-            ("auto", "Авто"),
-            ("none", "Выкл"),
-            ("enabled", "Вкл"),
-            ("low", "Low"),
-            ("medium", "Medium"),
-            ("high", "High"),
-            ("max", "Max"),
+    try:
+        rows = [
+            [callback_button(
+                label,
+                f"admin_ai_fb_reasoning_save_{build_reasoning_callback_token(provider, model, value)}",
+            )]
+            for value, label in (
+                ("auto", "Авто"),
+                ("none", "Выкл"),
+                ("enabled", "Вкл"),
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("max", "Max"),
+            )
+            if value in capabilities.reasoning_effort
+        ]
+    except ModelUnavailableError:
+        await client.send_message(
+            chat_id=chat_id,
+            text="Выбранная резервная модель недоступна. Пожалуйста, выберите резервную модель заново.",
         )
-        if value in capabilities.reasoning_effort
-    ]
+        return
     rows.append([callback_button("⬅️ Назад", "admin_ai_text_fallback")])
     await client.send_message(
         chat_id=chat_id,
@@ -934,28 +979,45 @@ async def save_fallback_model_reasoning(
 ) -> None:
     provider = canonical_provider_name(provider)
     model = str(model or "").strip()
+    stale = False
+    validation_error: str | None = None
     async with async_session_maker() as session:
         config = await _ensure_session_config(session)
-        active_provider = canonical_provider_name(config.fallback_provider) if config.fallback_provider else ""
+        active_provider = str(config.fallback_provider or "").strip()
         active_model = str(config.fallback_model or "").strip()
-        if not active_provider or not active_model or active_provider != provider or active_model != model:
-            await client.send_message(chat_id=chat_id, text="Резервная модель изменилась. Настройки не изменены.")
-            await show_fallback_screen(client, chat_id)
-            return
-        try:
-            normalized = validate_model_setting(provider, model, "reasoning_effort", value, channel="fallback")
-        except ValueError as exc:
-            await client.send_message(chat_id=chat_id, text=str(exc))
-            return
-        row = await get_or_create_model_settings(session, provider, model, "fallback", config=config)
-        row.reasoning_effort = normalized
-        await session.commit()
+        if (
+            not active_provider
+            or not active_model
+            or normalize_model_scope(active_provider, active_model, "fallback")
+            != normalize_model_scope(provider, model, "fallback")
+        ):
+            stale = True
+        else:
+            norm_provider, norm_model, _ = normalize_model_scope(active_provider, active_model, "fallback")
+            try:
+                normalized = validate_model_setting(norm_provider, norm_model, "reasoning_effort", value, channel="fallback")
+            except ValueError as exc:
+                validation_error = str(exc)
+            else:
+                row = await get_or_create_model_settings(session, norm_provider, norm_model, "fallback", config=config)
+                row.reasoning_effort = normalized
+                await session.commit()
+    if stale:
+        await client.send_message(chat_id=chat_id, text="Резервная модель изменилась. Настройки не изменены.")
+        await show_fallback_screen(client, chat_id)
+        return
+    if validation_error is not None:
+        await client.send_message(chat_id=chat_id, text=validation_error)
+        return
     await show_fallback_screen(client, chat_id)
 
 
 async def start_model_temperature(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, provider: str | None = None) -> None:
     config = await _get_config()
     provider, model = _provider_scope(config, provider or config.provider)
+    if not get_generation_capabilities(provider, model, "chat").temperature:
+        await client.send_message(chat_id=chat_id, text="Температура не поддерживается выбранной моделью.")
+        return
     async with async_session_maker() as session:
         settings = await resolve_model_settings(session, provider, model, "chat", config=config)
     if provider == PROVIDER_DEEPSEEK and settings.reasoning_effort != REASONING_NONE:
@@ -985,21 +1047,46 @@ async def save_model_temperature(client: MaxApiClient, states: StateStore, chat_
     state = await states.get(user_id)
     state_data = state.data if state and isinstance(state.data, dict) else {}
     cancel_callback = state_data.get("cancel_callback")
+    stale_model = False
+    reasoning_conflict = False
+    validation_error: str | None = None
     async with async_session_maker() as session:
         config = await _ensure_session_config(session)
         provider, model = _active_chat_scope(config)
         if state_data:
-            provider = state_data.get("provider") or provider
-            model = state_data.get("model") or model
-        try:
-            value = validate_model_setting(provider, model, "temperature", text.strip().replace(",", "."))
-        except ValueError as exc:
-            attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
-            await client.send_message(chat_id=chat_id, text=str(exc), attachments=attachments)
-            return
-        row = await get_or_create_model_settings(session, provider, model, "chat", config=config)
-        row.temperature = value
-        await session.commit()
+            provider = canonical_provider_name(state_data.get("provider") or provider) if (state_data.get("provider") or provider) else provider
+            model = str(state_data.get("model") or model).strip()
+            active_prov, active_mod = _provider_scope(config, provider)
+            if state_data.get("model") and normalize_model_scope(active_prov, active_mod, "chat") != normalize_model_scope(provider, model, "chat"):
+                stale_model = True
+                provider = active_prov
+        if not stale_model:
+            current_settings = await resolve_model_settings(session, provider, model, "chat", config=config)
+            if provider == PROVIDER_DEEPSEEK and current_settings.reasoning_effort != REASONING_NONE:
+                reasoning_conflict = True
+            else:
+                try:
+                    value = validate_model_setting(provider, model, "temperature", text.strip().replace(",", "."))
+                except ValueError as exc:
+                    validation_error = str(exc)
+                else:
+                    row = await get_or_create_model_settings(session, provider, model, "chat", config=config)
+                    row.temperature = value
+                    await session.commit()
+    if stale_model:
+        await states.clear(user_id)
+        await client.send_message(chat_id=chat_id, text="Активная модель изменилась. Настройки не изменены.")
+        await show_provider_settings(client, chat_id, provider)
+        return
+    if reasoning_conflict:
+        await states.clear(user_id)
+        await client.send_message(chat_id=chat_id, text="Температура не применяется в режиме Reasoning. Настройки не изменены.")
+        await show_provider_settings(client, chat_id, provider)
+        return
+    if validation_error is not None:
+        attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
+        await client.send_message(chat_id=chat_id, text=validation_error, attachments=attachments)
+        return
     await states.clear(user_id)
     await show_provider_settings(client, chat_id, provider)
 

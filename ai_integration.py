@@ -74,11 +74,8 @@ from vector_store import search_relevant_chunks
 from user_metadata import extract_service_data, extract_service_data_details, service_data_diagnostics
 from provider_models import (
     DEEPGRAM_DEFAULT_MODEL,
-    DEEPSEEK_CHAT_MAX_TOKENS,
     DEFAULT_KIE_TRANSCRIPTION_MODEL,
     DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
-    GEMINI_CHAT_MAX_TOKENS,
-    OPENAI_CHAT_MAX_TOKENS,
     PROVIDER_CLAUDE,
     PROVIDER_DEEPSEEK,
     PROVIDER_GEMINI,
@@ -105,9 +102,11 @@ from provider_adapters import (
     anthropic_capture_payload,
     build_openrouter_vision_layout,
     build_safe_deepseek_response_payload,
+    build_safe_openai_compat_response_payload,
     call_deepgram,
     call_openrouter,
     call_perplexity,
+    close_async_client,
     extract_anthropic_message_text,
     extract_gemini_candidate_text,
     normalize_provider_error_classification,
@@ -641,7 +640,7 @@ def _extract_kie_chat_text(payload: dict) -> str:
         if isinstance(content, list):
             text_parts = []
             for item in content:
-                if isinstance(item, dict) and item.get("type") == "text":
+                if isinstance(item, dict) and item.get("type") == "text" and not item.get("thought"):
                     text_parts.append(item.get("text", ""))
             return "\n".join(part for part in text_parts if part).strip()
     return ""
@@ -1417,9 +1416,10 @@ async def _call_kie_multimodal(
                 json=payload,
             )
         raw_payload = _kie_payload_from_response(response)
+        captured_meta: dict[str, Any] = {}
         if isinstance(raw_payload, dict):
             raw_meta = extract_kie_chat_response_metadata(response, "openai_chat", stream=False, payload=raw_payload)
-            capture_provider_response_metadata(request_capture, http_status=response.status_code, **raw_meta)
+            captured_meta = capture_provider_response_metadata(request_capture, http_status=response.status_code, **raw_meta)
         response_payload = _validate_kie_json_response(
             response.status_code,
             raw_payload,
@@ -1427,6 +1427,15 @@ async def _call_kie_multimodal(
         )
         text = _extract_kie_chat_text(response_payload)
         if not text:
+            mm_finish = captured_meta.get("finish_reason")
+            if is_truncated_finish_reason(mm_finish):
+                err = AIResponseError(f"KIE multimodal исчерпал лимит токенов вывода (finish_reason={mm_finish})")
+                err.classification = "output_budget_exhausted"
+                err.http_status = response.status_code
+                err.finish_reason = mm_finish
+                if captured_meta.get("usage") is not None:
+                    err.usage = captured_meta["usage"]
+                raise err
             raise AIResponseError("KIE multimodal request returned empty content")
         return text
     except (InsufficientBalanceError, AIServiceError):
@@ -1625,6 +1634,7 @@ async def _call_claude_api(
     activity_tracker: ActivityTracker | None = None,
     max_output_tokens: int | None = None,
 ):
+    client = None
     try:
         if not api_key:
             raise AIServiceError("API key for Claude is not configured.")
@@ -1680,6 +1690,8 @@ async def _call_claude_api(
         return text
     except (AIServiceError, InsufficientBalanceError):
         raise
+    except ProviderAdapterError as e:
+        raise _wrap_provider_adapter_error(e) from None
     except Exception as e:
         logging.error(f"Claude API error: {e}")
         raise _normalize_provider_exception(
@@ -1688,6 +1700,8 @@ async def _call_claude_api(
             operation="chat",
             prefix="Ошибка при обращении к Claude API",
         ) from e
+    finally:
+        await close_async_client(client)
 
 
 async def _call_claude_vision(
@@ -1705,6 +1719,7 @@ async def _call_claude_vision(
     effective_user_prompt: str | None = None,
     stage_budget: float = 25.0,
 ) -> str:
+    client = None
     try:
         target_model = model if model else "claude-sonnet-5"
         ensure_model_available(PROVIDER_CLAUDE, target_model, channel="vision")
@@ -1820,6 +1835,8 @@ async def _call_claude_vision(
         return result
     except (AIServiceError, AIResponseError):
         raise
+    except ProviderAdapterError as e:
+        raise _wrap_provider_adapter_error(e) from None
     except Exception as e:
         logging.error("Claude vision error", exc_info=e)
         raise _normalize_provider_exception(
@@ -1828,6 +1845,8 @@ async def _call_claude_vision(
             operation="vision",
             prefix="Ошибка анализа изображения (Claude)",
         ) from e
+    finally:
+        await close_async_client(client)
 
 
 
@@ -2167,6 +2186,7 @@ async def _call_openai_api(
     activity_tracker: ActivityTracker | None = None,
     max_completion_tokens: int | None = None,
 ):
+    client = None
     try:
         if not api_key:
             raise AIServiceError("API key for OpenAI is not configured.")
@@ -2222,6 +2242,8 @@ async def _call_openai_api(
             operation="chat",
             prefix="Ошибка при обращении к OpenAI API",
         ) from e
+    finally:
+        await close_async_client(client)
 
 
 async def get_ai_response(
@@ -2771,10 +2793,17 @@ async def get_ai_response(
                 or diag_exhausted
             ):
                 diag_finish = (
-                    diag.get("finish_reason", "length")
+                    diag.get("finish_reason")
                     if isinstance(diag, dict)
-                    else getattr(diag, "finish_reason", "length")
-                ) if diag else "length"
+                    else getattr(diag, "finish_reason", None)
+                ) if diag else None
+                resolved_finish = (
+                    err_meta.get("finish_reason")
+                    or primary_capture.get("finish_reason")
+                    or getattr(primary_err, "finish_reason", None)
+                    or diag_finish
+                    or "length"
+                )
                 diag_vis_len = (
                     diag.get("visible_content_length", 0)
                     if isinstance(diag, dict)
@@ -2792,7 +2821,7 @@ async def get_ai_response(
                     user=user,
                     provider=primary_prov,
                     model=primary_mod,
-                    finish_reason=diag_finish or "length",
+                    finish_reason=resolved_finish,
                     visible_content_length=diag_vis_len or 0,
                     reasoning_content_length=diag_reas_len or 0,
                     max_tokens=resolve_reported_output_budget(
@@ -4382,7 +4411,6 @@ async def _call_gemini_vision(
         if response.status_code == 200:
             data = response.json()
             candidates = data.get('candidates') or []
-            cand = candidates[0] if candidates else {}
             finish_reason = extract_provider_finish_reason(data)
             usage_meta = extract_provider_usage(data)
 
@@ -4540,10 +4568,19 @@ async def _call_kie_vision_inference(
         usage_data = extract_provider_usage(response_payload)
         provider_code_val = raw_payload.get("code") if isinstance(raw_payload, dict) else None
 
+        text = _extract_kie_chat_text(response_payload) if isinstance(response_payload, dict) else ""
         safe_resp_payload = None
         try:
-            import json
-            safe_resp_payload = json.dumps(response_payload, ensure_ascii=False) if isinstance(response_payload, dict) else str(response_payload)
+            safe_resp_payload = (
+                build_safe_openai_compat_response_payload(
+                    response_payload,
+                    finish_reason=finish_reason,
+                    usage=usage_data,
+                    visible_text=text,
+                )
+                if isinstance(response_payload, dict)
+                else None
+            )
         except Exception:
             safe_resp_payload = None
 
@@ -4578,17 +4615,17 @@ async def _call_kie_vision_inference(
                 provider_response_payload=safe_resp_payload,
             )
 
-        if finish_reason == "length":
+        if is_truncated_finish_reason(finish_reason):
             raise attach_error_metadata(
                 AIResponseError("KIE Vision output budget exhausted"),
                 classification="output_budget_exhausted",
-                finish_reason="length",
+                finish_reason=finish_reason,
                 http_status=200,
                 diagnostics=diag_meta,
                 provider_response_payload=safe_resp_payload,
+                usage=usage_data,
             )
 
-        text = _extract_kie_chat_text(response_payload)
         if not text:
             raise attach_error_metadata(
                 AIResponseError("KIE multimodal request returned empty content"),
@@ -5645,6 +5682,7 @@ async def analyze_image_content(
                     full_name=execution_context.full_name,
                     platform=execution_context.platform,
                     request_type="vision",
+                    finish_reason=getattr(last_error, "finish_reason", None) or "length",
                     max_tokens=last_failed_budget,
                     incident_id=inc_prim.id if inc_prim else None,
                     credential_scope=prim_cred_scope,

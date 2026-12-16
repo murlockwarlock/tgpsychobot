@@ -192,6 +192,8 @@ def _content_text(content: Any) -> str:
     for item in content:
         if not isinstance(item, dict):
             continue
+        if item.get("type") in {"reasoning", "reasoning_text", "reasoning_details", "thinking", "redacted_thinking"}:
+            continue
         text = item.get("text")
         if isinstance(text, str) and not item.get("thought"):
             parts.append(text)

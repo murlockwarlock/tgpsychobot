@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime
 import html
 import math
 import re
-import tempfile  # preserved for monkeypatching in tests/test_max_ai_logs_ui.py
+import tempfile  # noqa: F401 - preserved for monkeypatching in tests/test_max_ai_logs_ui.py
 from pathlib import Path
 from typing import Any, Collection
 
@@ -36,7 +37,7 @@ from ai_log_export import (
     MAX_EXPORT_COMPRESSED_BYTES as _DEFAULT_MAX_EXPORT_COMPRESSED_BYTES,
     MAX_EXPORT_UNCOMPRESSED_BYTES as _DEFAULT_MAX_EXPORT_UNCOMPRESSED_BYTES,
     MAX_SELECTED_LOG_IDS,
-    ai_log_period_start as _ai_log_period_start,
+    ai_log_period_start as _ai_log_period_start,  # noqa: F401 - preserved for tests/test_max_ai_logs_ui.py
     apply_ai_log_filters as _shared_apply_ai_log_filters,
     build_ai_logs_export_next_callback,
     build_ai_logs_export_selected_callback,
@@ -58,6 +59,15 @@ MAX_EXPORT_UNCOMPRESSED_BYTES = _DEFAULT_MAX_EXPORT_UNCOMPRESSED_BYTES
 MAX_EXPORT_COMPRESSED_BYTES = _DEFAULT_MAX_EXPORT_COMPRESSED_BYTES
 
 AI_LOGS_SELECTING_STATE = "admin_ai_logs_selecting"
+_AI_LOG_SELECTION_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _selection_lock(user_id: int) -> asyncio.Lock:
+    lock = _AI_LOG_SELECTION_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _AI_LOG_SELECTION_LOCKS[user_id] = lock
+    return lock
 AI_LOGS_DATE_RANGE_STATE = "admin_ai_logs_date_range"
 _ACTIVE_AI_LOG_EXPORTS: set[tuple[int, int]] = set()
 
@@ -751,7 +761,11 @@ async def export_ai_logs_package(
 
         def _manifest_builder(log_entry: AILog, filename: str) -> dict:
             platform = _ai_log_platform(log_entry)
-            raw_uid = raw_max_user_id(log_entry.user_id) if (platform == "max" and log_entry.user_id is not None) else None
+            raw_uid = (
+                raw_max_user_id(log_entry.user_id)
+                if (platform == "max" and log_entry.user_id is not None and is_max_user_id(log_entry.user_id))
+                else (log_entry.user_id if platform == "max" else None)
+            )
             return build_max_manifest_entry(
                 log_entry,
                 filename,
@@ -842,7 +856,7 @@ async def export_ai_logs_package(
         await client.send_media_attachment(**send_kwargs)
     except Exception as exc:
         log.exception("Failed to export AI logs package: %s", exc)
-        await client.send_message(chat_id=chat_id, text=f"Не удалось отправить архив логов: {html.escape(str(exc))}")
+        await client.send_message(chat_id=chat_id, text=f"Не удалось отправить архив логов: {html.escape(str(exc)[:1000])}")
     finally:
         _ACTIVE_AI_LOG_EXPORTS.discard(lock_key)
         if tmp_path is not None and tmp_path.exists():
@@ -860,16 +874,26 @@ def _deserialize_date_context(raw: dict[str, Any] | None) -> dict[str, Any] | No
     try:
         d_from = date.fromisoformat(d_from_raw) if d_from_raw else None
         d_to = date.fromisoformat(d_to_raw) if d_to_raw else None
-    except ValueError:
+    except (TypeError, ValueError):
+        d_from, d_to = None, None
+    period = str(raw.get("period") or "all")
+    request_type = str(raw.get("request_type") or "all")
+    status = str(raw.get("status") or "all")
+    if request_type not in AI_LOG_TYPE_LABELS:
+        request_type = "all"
+    if status not in AI_LOG_STATUS_LABELS:
+        status = "all"
+    if not validate_ai_log_filters(period, request_type, status, date_from=d_from, date_to=d_to):
+        period = "all"
         d_from, d_to = None, None
     return {
         "page": max(0, int(raw.get("page", 0) or 0)),
         "filter_user_id": int(raw["filter_user_id"]) if raw.get("filter_user_id") else None,
-        "period": str(raw.get("period") or "all"),
+        "period": period,
         "date_from": d_from,
         "date_to": d_to,
-        "request_type": str(raw.get("request_type") or "all"),
-        "status": str(raw.get("status") or "all"),
+        "request_type": request_type,
+        "status": status,
         "selecting": bool(raw.get("selecting", False)),
     }
 
@@ -1055,18 +1079,19 @@ async def handle_ai_logs_compact_callback(
         return
 
     if action == "t" and parsed.log_id is not None:
-        selected = await _get_selected_ids(states, user_id, parsed.filter_user_id)
-        if parsed.log_id in selected:
-            selected.remove(parsed.log_id)
-        else:
-            if len(selected) >= MAX_SELECTED_LOG_IDS:
-                await client.answer_callback(
-                    callback_id,
-                    notification=f"Можно выбрать не более {MAX_SELECTED_LOG_IDS} логов за один раз.",
-                )
-                return
-            selected.add(parsed.log_id)
-        await _save_selected_ids(states, user_id, chat_id, parsed.filter_user_id, selected)
+        async with _selection_lock(user_id):
+            selected = await _get_selected_ids(states, user_id, parsed.filter_user_id)
+            if parsed.log_id in selected:
+                selected.remove(parsed.log_id)
+            else:
+                if len(selected) >= MAX_SELECTED_LOG_IDS:
+                    await client.answer_callback(
+                        callback_id,
+                        notification=f"Можно выбрать не более {MAX_SELECTED_LOG_IDS} логов за один раз.",
+                    )
+                    return
+                selected.add(parsed.log_id)
+            await _save_selected_ids(states, user_id, chat_id, parsed.filter_user_id, selected)
         await client.answer_callback(callback_id)
         await show_ai_logs_list(
             client,
@@ -1084,41 +1109,42 @@ async def handle_ai_logs_compact_callback(
         return
 
     if action == "sp":
-        selected = await _get_selected_ids(states, user_id, parsed.filter_user_id)
-        async with async_session_maker() as session:
-            query = _apply_ai_log_filters(
-                select(AILog.id),
-                filter_user_id=parsed.filter_user_id,
-                period=parsed.period,
-                date_from=parsed.date_from,
-                date_to=parsed.date_to,
-                request_type=parsed.request_type,
-                status=parsed.status,
-            )
-            total_count = (await session.execute(select(func.count()).select_from(query.subquery()))).scalar() or 0
-            total_pages = math.ceil(total_count / PER_PAGE) if total_count > 0 else 1
-            clamped_page = max(0, min(parsed.page, total_pages - 1))
-            page_ids = [
-                int(row[0])
-                for row in (
-                    await session.execute(
-                        query.order_by(AILog.created_at.desc().nulls_last(), AILog.id.desc())
-                        .offset(clamped_page * PER_PAGE)
-                        .limit(PER_PAGE)
-                    )
-                ).all()
-            ]
-        limit_hit = False
-        if page_ids and all(item in selected for item in page_ids):
-            selected.difference_update(page_ids)
-        else:
-            for item in page_ids:
-                if item not in selected:
-                    if len(selected) >= MAX_SELECTED_LOG_IDS:
-                        limit_hit = True
-                        break
-                    selected.add(item)
-        await _save_selected_ids(states, user_id, chat_id, parsed.filter_user_id, selected)
+        async with _selection_lock(user_id):
+            selected = await _get_selected_ids(states, user_id, parsed.filter_user_id)
+            async with async_session_maker() as session:
+                query = _apply_ai_log_filters(
+                    select(AILog.id),
+                    filter_user_id=parsed.filter_user_id,
+                    period=parsed.period,
+                    date_from=parsed.date_from,
+                    date_to=parsed.date_to,
+                    request_type=parsed.request_type,
+                    status=parsed.status,
+                )
+                total_count = (await session.execute(select(func.count()).select_from(query.subquery()))).scalar() or 0
+                total_pages = math.ceil(total_count / PER_PAGE) if total_count > 0 else 1
+                clamped_page = max(0, min(parsed.page, total_pages - 1))
+                page_ids = [
+                    int(row[0])
+                    for row in (
+                        await session.execute(
+                            query.order_by(AILog.created_at.desc().nulls_last(), AILog.id.desc())
+                            .offset(clamped_page * PER_PAGE)
+                            .limit(PER_PAGE)
+                        )
+                    ).all()
+                ]
+            limit_hit = False
+            if page_ids and all(item in selected for item in page_ids):
+                selected.difference_update(page_ids)
+            else:
+                for item in page_ids:
+                    if item not in selected:
+                        if len(selected) >= MAX_SELECTED_LOG_IDS:
+                            limit_hit = True
+                            break
+                        selected.add(item)
+            await _save_selected_ids(states, user_id, chat_id, parsed.filter_user_id, selected)
         await client.answer_callback(
             callback_id,
             notification=f"Достигнут лимит: не более {MAX_SELECTED_LOG_IDS} логов." if limit_hit else None,

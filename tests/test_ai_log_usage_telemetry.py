@@ -21,8 +21,10 @@ from aiogram.client.session.base import BaseSession
 from aiogram.enums import ChatType
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendDocument, SendMessage
+from pathlib import Path
 from aiogram.types import (
     BufferedInputFile,
+    FSInputFile,
     CallbackQuery,
     Chat,
     Document,
@@ -154,7 +156,15 @@ class ValidatingTelegramDocSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
         if isinstance(method, SendDocument):
-            assert isinstance(method.document, BufferedInputFile)
+            if isinstance(method.document, FSInputFile):
+                doc_path = Path(method.document.path)
+                assert doc_path.exists(), f"FSInputFile missing at send time: {doc_path}"
+                method = method.model_copy(
+                    update={"document": BufferedInputFile(doc_path.read_bytes(), filename=method.document.filename or doc_path.name)}
+                )
+            else:
+                assert isinstance(method.document, BufferedInputFile)
+            self.calls[-1] = method
             SendDocument.model_validate({
                 "chat_id": method.chat_id,
                 "document": method.document,

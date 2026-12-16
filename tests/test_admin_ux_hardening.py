@@ -777,6 +777,7 @@ async def test_menu_label_card_stays_ru_only_when_multilingual_off(factory, monk
     from database import SubscriptionConfig
 
     monkeypatch.setattr(module, "async_session_maker", factory)
+    monkeypatch.setattr(module, "allowed", AsyncMock(return_value=True))
     async with factory() as session:
         config = await session.get(BotGeneralConfig, 1)
         config.multilingual_authoring_enabled = False
