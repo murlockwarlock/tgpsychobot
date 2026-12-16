@@ -741,11 +741,24 @@ async def test_max_duplicate_issuance_new_turn_vs_same_event_and_retry(session_f
     assert any(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE in t for t in sent6), sent6
 
     # 6. MAX _handle_voice propagates body.mid via ContextVar and resets afterward
+    import io, wave
+    wav_io = io.BytesIO()
+    with wave.open(wav_io, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 16000)
+    real_wav = wav_io.getvalue()
+    async with session_factory() as session:
+        cfg_v = await session.get(AIConfig, 1)
+        cfg_v.transcription_provider = "OpenAI"
+        cfg_v.openai_api_key = "sk-test-max-voice"
+        await session.commit()
     seen_voice_mid = []
-    async def fake_voice(_client, _chat_id, _uid, _audio):
+    async def fake_voice(_client, _chat_id, _uid, _audio, *_args, **_kwargs):
         seen_voice_mid.append(common.current_source_message_id.get())
     monkeypatch.setattr(common, "run_ai_dialogue_with_voice", fake_voice)
-    monkeypatch.setattr(client, "download_attachment", AsyncMock(return_value=b"ogg"))
+    monkeypatch.setattr(client, "download_attachment", AsyncMock(return_value=real_wav))
     from max_messenger_bot.models import parse_message
     v_msg = parse_message({
         "update_type": "message_created",

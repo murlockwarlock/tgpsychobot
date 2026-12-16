@@ -648,7 +648,7 @@ async def _record_ai_provider_failure_impl(
         from database import AIConfig
         ai_cfg = await session.get(AIConfig, 1)
         current_api_k = get_provider_api_key(ai_cfg, prov_norm) if ai_cfg else None
-        current_b_url = getattr(ai_cfg, "kie_base_url", None) if (ai_cfg and prov_norm == "KIE") else None
+        current_b_url = (getattr(ai_cfg, "kie_base_url", None) or "https://api.kie.ai") if (ai_cfg and prov_norm == "KIE") else None
         current_active_scope = (
             get_provider_account_fingerprint(current_api_k, current_b_url)
             if current_api_k

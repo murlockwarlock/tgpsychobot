@@ -1927,17 +1927,28 @@ async def call_deepgram(
     filename: str,
     *,
     model: str = DEEPGRAM_DEFAULT_MODEL,
-    timeout: float = 60.0,
+    timeout: float = 600.0,
     request_capture: dict | None = None,
     activity_tracker: Any | None = None,
 ) -> str:
+    from audio_transcription import (
+        DEEPGRAM_MAX_FILE_BYTES,
+        UnsupportedAudioFormatError,
+        resolve_audio_mime_type,
+    )
+
     if not api_key:
         raise ProviderAdapterError("API ключ Deepgram не задан", category="auth")
     if not file_bytes:
         raise ProviderAdapterError("Пустой аудиофайл", category="invalid_request")
+    if len(file_bytes) > DEEPGRAM_MAX_FILE_BYTES:
+        raise ProviderAdapterError("Размер аудиофайла превышает лимит Deepgram (2 ГБ)", category="invalid_request")
     if model not in DEEPGRAM_TRANSCRIPTION_MODELS:
         raise ProviderAdapterError("Недопустимая модель Deepgram", category="invalid_model")
-    mime_type = mimetypes.guess_type(filename)[0] or "audio/ogg"
+    try:
+        mime_type = resolve_audio_mime_type("Deepgram", filename)
+    except UnsupportedAudioFormatError as exc:
+        raise ProviderAdapterError(str(exc), category="invalid_request") from exc
     params = {"model": model, "smart_format": "true"}
     if model == "nova-2":
         params["detect_language"] = "true"
@@ -1978,10 +1989,12 @@ async def call_deepgram(
                     content=file_bytes,
                 )
             from provider_failures import parse_provider_failure
+            json_parse_error: Exception | None = None
             try:
                 data = response.json()
-            except (ValueError, TypeError):
+            except (ValueError, TypeError) as exc:
                 data = {}
+                json_parse_error = exc
             failure = parse_provider_failure("Deepgram", "transcription", response.status_code, data, getattr(response, "headers", None) or {})
             if failure is not None:
                 legacy_category = "server_error" if failure.classification == "provider_5xx" else failure.classification
@@ -1993,13 +2006,14 @@ async def call_deepgram(
                     await asyncio.sleep(delay)
                     continue
                 raise error
-            data = response.json()
-            transcript = (
-                data.get("results", {})
-                .get("channels", [{}])[0]
-                .get("alternatives", [{}])[0]
-                .get("transcript", "")
-            )
+            if json_parse_error is not None or not isinstance(data, dict):
+                raise ProviderAdapterError("Deepgram вернул некорректный ответ", status=response.status_code, category="malformed_response") from json_parse_error
+            results = data.get("results")
+            channels = results.get("channels") if isinstance(results, dict) else None
+            first_channel = channels[0] if isinstance(channels, list) and channels else None
+            alternatives = first_channel.get("alternatives") if isinstance(first_channel, dict) else None
+            first_alt = alternatives[0] if isinstance(alternatives, list) and alternatives else None
+            transcript = first_alt.get("transcript", "") if isinstance(first_alt, dict) else ""
             if not isinstance(transcript, str) or not transcript.strip():
                 raise ProviderAdapterError("Deepgram вернул пустую транскрипцию", status=response.status_code, category="empty_response")
             if request_capture is not None:
@@ -2012,6 +2026,8 @@ async def call_deepgram(
             if attempt == 0:
                 await asyncio.sleep(0)
                 continue
+            if isinstance(exc, httpx.TimeoutException):
+                raise ProviderAdapterError("Таймаут обращения к Deepgram", category="timeout") from exc
             raise ProviderAdapterError("Ошибка сети Deepgram", category="network") from exc
         except (TypeError, ValueError, KeyError, IndexError) as exc:
             raise ProviderAdapterError("Deepgram вернул некорректный ответ", category="malformed_response") from exc

@@ -73,6 +73,7 @@ from ai_log_context import (
 from vector_store import search_relevant_chunks
 from user_metadata import extract_service_data, extract_service_data_details, service_data_diagnostics
 from provider_models import (
+    ALL_TRANSCRIPTION_PROVIDERS,
     DEEPGRAM_DEFAULT_MODEL,
     DEFAULT_KIE_TRANSCRIPTION_MODEL,
     DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
@@ -279,13 +280,21 @@ def _normalize_provider_exception(exception: Exception, *, provider: str, operat
 
 
 def _wrap_provider_adapter_error(exc: ProviderAdapterError) -> AIServiceError:
-    error = AIServiceError(str(exc))
+    if getattr(exc, "failure", None) is not None:
+        classification = exc.failure.classification
+    else:
+        classification = normalize_provider_error_classification(getattr(exc, "classification", "provider"))
+    if classification == "insufficient_balance_quota":
+        error_type: type[AIServiceError] = InsufficientBalanceError
+    elif classification in {"empty_response", "invalid_response", "malformed_response", "output_budget_exhausted"}:
+        error_type = AIResponseError
+    else:
+        error_type = AIServiceError
+    error = error_type(str(exc))
     if getattr(exc, "failure", None) is not None:
         from provider_failures import attach_failure
         attach_failure(error, exc.failure)
-        error.classification = exc.failure.classification
-    else:
-        error.classification = normalize_provider_error_classification(getattr(exc, "classification", "provider"))
+    error.classification = classification
     error.http_status = getattr(exc, "http_status", None)
     if getattr(exc, "provider_response_payload", None) is not None:
         error.provider_response_payload = exc.provider_response_payload
@@ -676,63 +685,28 @@ def _extract_openai_chat_text(
     return content
 
 
-def _is_kie_transient_failure(error: Exception | str) -> bool:
-    text = str(error).lower()
-    markers = [
-        "connecterror",
-        "readerror",
-        "remoteprotocolerror",
-        "server exception",
-        "temporarily",
-        "timed out",
-        "timeout",
-        "maintained",
-        "maintenance",
-        "internal error",
-        "try again later",
-        "server is currently being maintained",
-    ]
-    return any(marker in text for marker in markers)
+def _is_kie_transient_failure(error: Exception) -> bool:
+    if not isinstance(error, Exception) or isinstance(error, InsufficientBalanceError):
+        return False
+    from ai_retry_policy import is_retryable_ai_error
+    from provider_failures import normalize_exception
+
+    if getattr(error, "failure", None) is not None or getattr(error, "classification", None):
+        return is_retryable_ai_error(error, provider=PROVIDER_KIE)
+    failure = normalize_exception(error, PROVIDER_KIE, "transcription")
+    return bool(failure.network_attempted and failure.retryable)
 
 
 async def _prepare_kie_transcription_audio(
     file_bytes: bytes,
     filename: str,
 ) -> tuple[bytes, str]:
-    if not filename.lower().endswith((".ogg", ".oga", ".opus")):
-        return file_bytes, filename
+    from audio_transcription import convert_ogg_to_wav_16k_mono
 
     try:
-        process = await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            "pipe:0",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-f",
-            "wav",
-            "pipe:1",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        wav_bytes, stderr = await process.communicate(file_bytes)
-    except Exception as exc:
-        raise AIServiceError(f"Не удалось запустить конвертацию OGG для KIE: {exception_summary(exc)}") from exc
-
-    if process.returncode != 0 or not wav_bytes:
-        ffmpeg_error = stderr.decode("utf-8", errors="replace").strip()
-        raise AIServiceError(
-            f"Не удалось конвертировать OGG в WAV для KIE: {ffmpeg_error or f'ffmpeg exit {process.returncode}'}"
-        )
-
-    stem = os.path.splitext(filename)[0]
-    return wav_bytes, f"{stem}.wav"
+        return await convert_ogg_to_wav_16k_mono(file_bytes, filename)
+    except RuntimeError as exc:
+        raise AIServiceError(str(exc)) from exc
 
 
 async def _retry_kie_transcription_step(step: str, operation, attempts: int = 3):
@@ -1509,7 +1483,31 @@ async def _poll_kie_task(api_key: str, base_url: str, task_id: str, *, timeout_s
 
     async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
         while True:
-            response = await client.get(url, headers=headers, params={"taskId": task_id})
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                err = AIServiceError(f"KIE task timed out: task_id={task_id}")
+                err.classification = "timeout"
+                raise err
+            try:
+                response = await client.get(
+                    url,
+                    headers=headers,
+                    params={"taskId": task_id},
+                    timeout=min(60.0, remaining),
+                )
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                now = asyncio.get_running_loop().time()
+                if now >= deadline:
+                    raise _normalize_provider_exception(
+                        exc,
+                        provider=PROVIDER_KIE,
+                        operation="kie_poll",
+                        prefix=f"KIE task polling failed: task_id={task_id}",
+                    ) from exc
+                logging.warning("Transient KIE poll error task_id=%s: %s", task_id, exception_summary(exc))
+                await asyncio.sleep(min(delay, max(0.0, deadline - now)))
+                delay = min(delay * 1.5, 8.0)
+                continue
             payload = _validate_kie_json_response(
                 response.status_code,
                 _kie_payload_from_response(response),
@@ -1522,9 +1520,12 @@ async def _poll_kie_task(api_key: str, base_url: str, task_id: str, *, timeout_s
             if state in {"fail", "failed", "error"}:
                 fail_msg = payload.get("failMsg") or payload.get("errorMessage") or "unknown task failure"
                 raise AIServiceError(f"KIE task failed: task_id={task_id} message={fail_msg}")
-            if asyncio.get_running_loop().time() >= deadline:
-                raise AIServiceError(f"KIE task timed out: task_id={task_id} state={state}")
-            await asyncio.sleep(delay)
+            now = asyncio.get_running_loop().time()
+            if now >= deadline:
+                err = AIServiceError(f"KIE task timed out: task_id={task_id} state={state}")
+                err.classification = "timeout"
+                raise err
+            await asyncio.sleep(min(delay, max(0.0, deadline - now)))
             delay = min(delay * 1.5, 8.0)
 
 
@@ -2000,175 +2001,267 @@ async def _call_deepseek_api(
 
 
 
-async def _call_openai_transcribe(api_key: str, file_bytes: bytes, filename: str) -> str:
+async def _call_openai_transcribe(
+    api_key: str,
+    file_bytes: bytes,
+    filename: str,
+    *,
+    model: str = DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
+    timeout: float = 600.0,
+) -> str:
+    from audio_transcription import (
+        TranscriptionUserError,
+        resolve_openai_upload_filename,
+        validate_audio_limits,
+    )
+
+    client = None
     try:
-        ensure_model_available(PROVIDER_OPENAI, "whisper-1", channel="transcription")
-        client = AsyncOpenAI(api_key=api_key, max_retries=0)
+        validate_audio_limits(provider=PROVIDER_OPENAI, file_size_bytes=len(file_bytes))
+        upload_filename = resolve_openai_upload_filename(filename)
+        target_model = (model or "").strip() or DEFAULT_OPENAI_TRANSCRIPTION_MODEL
+        ensure_model_available(PROVIDER_OPENAI, target_model, channel="transcription")
+        client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=os.getenv("BASE_URL_OPENAI", "https://api.openai.com/v1"),
+            timeout=timeout,
+            max_retries=0,
+        )
 
         transcription = await client.audio.transcriptions.create(
-            model="whisper-1",
-            file=(filename, file_bytes)
+            model=target_model,
+            file=(upload_filename, file_bytes),
         )
-        return transcription.text
-    except (AIServiceError, InsufficientBalanceError):
+        text = getattr(transcription, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            err = AIResponseError("OpenAI вернул пустую транскрипцию.")
+            err.classification = "empty_response"
+            raise err
+        return text.strip()
+    except (AIServiceError, InsufficientBalanceError, TranscriptionUserError):
         raise
+    except ModelUnavailableError as exc:
+        err = AIServiceError(str(exc))
+        err.classification = "invalid_model_or_resource"
+        raise err from exc
     except Exception as e:
-        logging.error(f"OpenAI API transcription error: {e}")
+        logging.error(f"OpenAI API transcription error: {exception_summary(e)}")
         raise _normalize_provider_exception(
             e,
             provider=PROVIDER_OPENAI,
             operation="transcription",
             prefix="Ошибка при транскрибации (OpenAI API)",
         ) from e
+    finally:
+        if client is not None:
+            await close_async_client(client)
 
 
-async def transcribe_voice_message(file_bytes: bytes, filename: str) -> str:
-    from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success, record_ai_provider_failure
+async def transcribe_voice_message(
+    file_bytes: bytes,
+    filename: str,
+    *,
+    user_id: int | None = None,
+    duration_sec: float | None = None,
+) -> str:
+    from ai_incident_manager import (
+        get_provider_account_fingerprint,
+        record_ai_operation_success,
+        record_ai_provider_failure,
+    )
+    from audio_transcription import (
+        OPENAI_TRANSCRIPTION_TIMEOUT_SEC,
+        TranscriptionUserError,
+        get_transcription_api_key,
+        normalize_transcription_provider,
+        record_transcription_ai_log,
+        resolve_audio_mime_type,
+        resolve_configured_transcription_model,
+        resolve_openai_upload_filename,
+        validate_audio_limits,
+    )
+
     async with async_session_maker() as session:
         ai_config = await session.get(AIConfig, 1)
-        if not ai_config:
-            raise AIServiceError("Конфигурация ИИ не найдена.")
+    if not ai_config:
+        raise AIServiceError("Конфигурация ИИ не найдена.")
 
-        provider = ai_config.transcription_provider
+    provider = normalize_transcription_provider(getattr(ai_config, "transcription_provider", None))
+    if provider is None:
+        raise TranscriptionUserError(
+            "disabled",
+            "Извините, но распознавание голосовых сообщений в данный момент отключено администратором.",
+        )
+    if provider not in ALL_TRANSCRIPTION_PROVIDERS:
+        raise AIServiceError(f"Неизвестный провайдер транскрибации: {provider}")
 
-        if provider == "OpenAI":
-            api_key = ai_config.openai_api_key
-            if not api_key:
-                raise AIServiceError(f"API ключ для {provider} (для транскрибации) не установлен администратором.")
-            attempt_started_at = datetime.utcnow()
-            try:
-                response_text = await _call_openai_transcribe(api_key, file_bytes, filename)
-                from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success
-                await record_ai_operation_success(None, "OpenAI", get_provider_account_fingerprint(api_key), "transcription", "whisper-1", attempt_started_at=attempt_started_at)
-            except Exception as oai_err:
-                from ai_incident_manager import get_provider_account_fingerprint, record_ai_provider_failure
-                await record_ai_provider_failure(None, "OpenAI", oai_err, "transcription", model="whisper-1", credential_scope=get_provider_account_fingerprint(api_key), attempt_started_at=attempt_started_at)
-                raise
+    model = resolve_configured_transcription_model(ai_config, provider) or ""
+    validate_audio_limits(
+        provider=provider,
+        file_size_bytes=len(file_bytes),
+        duration_sec=duration_sec,
+    )
+    if provider == PROVIDER_OPENAI:
+        resolve_openai_upload_filename(filename)
+    elif provider in {PROVIDER_GEMINI, PROVIDER_DEEPGRAM}:
+        resolve_audio_mime_type(provider, filename)
 
-        elif provider == "Gemini":
-            api_key = ai_config.gemini_api_key
-            model = get_default_model(PROVIDER_GEMINI, channel="transcription")
-            if not api_key:
-                raise AIServiceError(f"API ключ для {provider} (для транскрибации) не установлен администратором.")
-            attempt_started_at = datetime.utcnow()
+    api_key = get_transcription_api_key(ai_config, provider)
+    if not api_key:
+        raise AIServiceError(f"API ключ для {provider} (для транскрибации) не установлен администратором.")
+
+    try:
+        ensure_model_available(provider, model, channel="transcription")
+    except ModelUnavailableError as exc:
+        err = AIServiceError(str(exc))
+        err.classification = "invalid_model_or_resource"
+        err.provider = provider
+        err.operation = "transcription"
+        err.provider_attempts = (_build_ai_attempt(provider, model, err, attempt_role="primary"),)
+        await record_transcription_ai_log(
+            async_session_maker,
+            platform="telegram",
+            user_id=user_id,
+            provider=provider,
+            model=model,
+            filename=filename,
+            byte_size=len(file_bytes),
+            duration_sec=duration_sec,
+            latency_ms=0,
+            status="error",
+            error=err,
+        )
+        raise err from exc
+
+    kie_base_url = _get_kie_base_url(ai_config) if provider == PROVIDER_KIE else None
+    kie_upload_base_url = _get_kie_upload_base_url(ai_config) if provider == PROVIDER_KIE else None
+    credential_scope = get_provider_account_fingerprint(api_key, kie_base_url) if provider == PROVIDER_KIE else get_provider_account_fingerprint(api_key)
+    request_capture: dict[str, Any] = {}
+    attempt_started_at = datetime.utcnow()
+    started_mono = time.monotonic()
+
+    try:
+        if provider == PROVIDER_OPENAI:
+            response_text = await _call_openai_transcribe(
+                api_key,
+                file_bytes,
+                filename,
+                model=model,
+                timeout=OPENAI_TRANSCRIPTION_TIMEOUT_SEC,
+            )
+        elif provider == PROVIDER_GEMINI:
+            response_text = await _call_gemini_transcribe(
+                api_key,
+                model,
+                file_bytes,
+                filename,
+                request_capture=request_capture,
+            )
+        elif provider == PROVIDER_KIE:
+            response_text = await _call_kie_transcribe(
+                api_key,
+                kie_base_url,
+                kie_upload_base_url,
+                model,
+                file_bytes,
+                filename,
+            )
+        elif provider == PROVIDER_DEEPGRAM:
             try:
-                response_text = await _call_gemini_transcribe(api_key, model, file_bytes, filename)
-                from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success
-                await record_ai_operation_success(None, "Gemini", get_provider_account_fingerprint(api_key), "transcription", model, attempt_started_at=attempt_started_at)
-            except Exception as gem_err:
-                from ai_incident_manager import get_provider_account_fingerprint, record_ai_provider_failure
-                await record_ai_provider_failure(None, "Gemini", gem_err, "transcription", model=model, credential_scope=get_provider_account_fingerprint(api_key), attempt_started_at=attempt_started_at)
-                raise
-        elif provider == "KIE":
-            api_key = ai_config.kie_api_key
-            model = getattr(ai_config, "kie_transcription_model", None) or getattr(ai_config, "kie_model", None) or DEFAULT_KIE_TRANSCRIPTION_MODEL
-            if not api_key:
-                raise AIServiceError(f"API ключ для {provider} (для транскрибации) не установлен администратором.")
-            kie_ok = False
-            kie_started_at = datetime.utcnow()
-            try:
-                response_text = await _call_kie_transcribe(
+                response_text = await call_deepgram(
                     api_key,
-                    _get_kie_base_url(ai_config),
-                    _get_kie_upload_base_url(ai_config),
-                    model,
                     file_bytes,
                     filename,
+                    model=model,
+                    request_capture=request_capture,
                 )
-                kie_ok = True
-            except (InsufficientBalanceError, AIServiceError) as kie_exc:
-                openai_api_key = ai_config.openai_api_key
-                kie_fp = get_provider_account_fingerprint(api_key, _get_kie_base_url(ai_config))
-                if not openai_api_key:
-                    try:
-                        from ai_incident_manager import record_ai_provider_failure
-                        await record_ai_provider_failure(None, "KIE", kie_exc, "transcription", model=model, credential_scope=kie_fp, attempt_started_at=kie_started_at)
-                    except Exception as inc_exc:
-                        logging.warning("Failed to record KIE transcription failure: %s", inc_exc)
-                    raise
-
-                logging.info(
-                    "Handled AI notice: KIE transcription fallback to OpenAI Whisper | stage=transcription | provider=KIE | model=%s",
-                    model,
-                )
-                fb_ok = False
-                fb_started_at = datetime.utcnow()
-                try:
-                    response_text = await _call_openai_transcribe(openai_api_key, file_bytes, filename)
-                    fb_ok = True
-                except (InsufficientBalanceError, AIServiceError) as fallback_exc:
-                    try:
-                        from ai_incident_manager import record_ai_provider_failure
-                        oai_fp = get_provider_account_fingerprint(openai_api_key)
-                        await record_ai_provider_failure(
-                            None, "KIE", kie_exc, "transcription", model=model,
-                            fallback_provider="OpenAI", fallback_model="whisper-1", fallback_succeeded=False,
-                            credential_scope=kie_fp,
-                            attempt_started_at=kie_started_at,
-                        )
-                        await record_ai_provider_failure(
-                            None, "OpenAI", fallback_exc, "transcription", model="whisper-1",
-                            credential_scope=oai_fp,
-                            attempt_started_at=fb_started_at,
-                        )
-                    except Exception as inc_exc:
-                        logging.warning("Failed to record transcription failures: %s", inc_exc)
-                    fallback_exc.provider_attempts = (
-                        _build_ai_attempt("KIE", model, kie_exc, attempt_role="primary"),
-                        _build_ai_attempt(
-                            "OpenAI",
-                            "whisper-1",
-                            fallback_exc,
-                            include_context=False,
-                            attempt_role="fallback",
-                        ),
-                    )
-                    raise fallback_exc from kie_exc
-
-                if fb_ok:
-                    try:
-                        from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success, record_ai_provider_failure
-                        oai_fp = get_provider_account_fingerprint(openai_api_key)
-                        await record_ai_provider_failure(
-                            None, "KIE", kie_exc, "transcription", model=model,
-                            fallback_provider="OpenAI", fallback_model="whisper-1", fallback_succeeded=True,
-                            credential_scope=kie_fp,
-                            attempt_started_at=kie_started_at,
-                        )
-                        await record_ai_operation_success(
-                            None, "OpenAI", oai_fp, "transcription", "whisper-1",
-                            attempt_started_at=fb_started_at,
-                        )
-                    except Exception as inc_exc:
-                        logging.warning("Failed to record transcription fallback status: %s", inc_exc)
-
-            if kie_ok:
-                try:
-                    from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success
-                    await record_ai_operation_success(
-                        None, "KIE", get_provider_account_fingerprint(api_key, _get_kie_base_url(ai_config)), "transcription", model,
-                        attempt_started_at=kie_started_at,
-                    )
-                except Exception as inc_exc:
-                    logging.warning("Failed to record KIE transcription success: %s", inc_exc)
-
-        elif provider == PROVIDER_DEEPGRAM:
-            api_key = getattr(ai_config, "deepgram_api_key", None)
-            model = getattr(ai_config, "deepgram_model", None) or DEEPGRAM_DEFAULT_MODEL
-            attempt_started_at = datetime.utcnow()
-            try:
-                response_text = await call_deepgram(api_key, file_bytes, filename, model=model)
-                from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success
-                await record_ai_operation_success(None, "Deepgram", get_provider_account_fingerprint(api_key), "transcription", model, attempt_started_at=attempt_started_at)
             except ProviderAdapterError as exc:
-                from ai_incident_manager import get_provider_account_fingerprint, record_ai_provider_failure
-                await record_ai_provider_failure(None, "Deepgram", exc, "transcription", model=model, credential_scope=get_provider_account_fingerprint(api_key), attempt_started_at=attempt_started_at)
                 raise _wrap_provider_adapter_error(exc) from exc
-
         else:
             raise AIServiceError(f"Неизвестный провайдер транскрибации: {provider}")
+    except TranscriptionUserError:
+        raise
+    except Exception as err:
+        latency_ms = int((time.monotonic() - started_mono) * 1000)
+        if not getattr(err, "provider_attempts", None):
+            err.provider_attempts = (_build_ai_attempt(provider, model, err, attempt_role="primary"),)
+        try:
+            await record_ai_provider_failure(
+                None,
+                provider,
+                err,
+                "transcription",
+                model=model,
+                credential_scope=credential_scope,
+                attempt_started_at=attempt_started_at,
+            )
+        except Exception as inc_exc:
+            logging.warning("Failed to record %s transcription failure: %s", provider, inc_exc)
+        await record_transcription_ai_log(
+            async_session_maker,
+            platform="telegram",
+            user_id=user_id,
+            provider=provider,
+            model=model,
+            filename=filename,
+            byte_size=len(file_bytes),
+            duration_sec=duration_sec,
+            latency_ms=latency_ms,
+            status="error",
+            error=err,
+            extra_capture=request_capture,
+        )
+        raise
 
-        return response_text
+    if not isinstance(response_text, str) or not response_text.strip():
+        empty_err = AIResponseError(f"{provider} вернул пустую транскрипцию.")
+        empty_err.classification = "empty_response"
+        empty_err.provider_attempts = (_build_ai_attempt(provider, model, empty_err, attempt_role="primary"),)
+        latency_ms = int((time.monotonic() - started_mono) * 1000)
+        await record_transcription_ai_log(
+            async_session_maker,
+            platform="telegram",
+            user_id=user_id,
+            provider=provider,
+            model=model,
+            filename=filename,
+            byte_size=len(file_bytes),
+            duration_sec=duration_sec,
+            latency_ms=latency_ms,
+            status="error",
+            error=empty_err,
+            extra_capture=request_capture,
+        )
+        raise empty_err
+
+    cleaned_text = response_text.strip()
+    latency_ms = int((time.monotonic() - started_mono) * 1000)
+    try:
+        await record_ai_operation_success(
+            None,
+            provider,
+            credential_scope,
+            "transcription",
+            model,
+            attempt_started_at=attempt_started_at,
+        )
+    except Exception as inc_exc:
+        logging.warning("Failed to record %s transcription success: %s", provider, inc_exc)
+    await record_transcription_ai_log(
+        async_session_maker,
+        platform="telegram",
+        user_id=user_id,
+        provider=provider,
+        model=model,
+        filename=filename,
+        byte_size=len(file_bytes),
+        duration_sec=duration_sec,
+        latency_ms=latency_ms,
+        status="success",
+        transcript_text=cleaned_text,
+        extra_capture=request_capture,
+    )
+    return cleaned_text
 
 
 async def _call_openai_api(
@@ -3603,106 +3696,102 @@ async def get_ai_response(
         return visible_text
 
 
-async def _call_gemini_transcribe(api_key: str, model: str, file_bytes: bytes, filename: str) -> str:
-    import httpx
-    import base64
+async def _call_gemini_transcribe(
+    api_key: str,
+    model: str,
+    file_bytes: bytes,
+    filename: str,
+    *,
+    request_capture: dict | None = None,
+    timeout: float = 600.0,
+) -> str:
+    from audio_transcription import (
+        GeminiFilesApiError,
+        TranscriptionUserError,
+        call_gemini_generate_transcription,
+    )
 
     try:
         transport = _build_async_transport_from_env("GEMINI_PROXY")
-
-        mime_type, _ = mimetypes.guess_type(filename)
-        if not mime_type or not mime_type.startswith('audio/'):
-            mime_type = 'audio/ogg'
-
-        b64_data = base64.b64encode(file_bytes).decode('utf-8')
-        target_model = model if model else get_default_model(PROVIDER_GEMINI, channel="transcription")
+        target_model = (model or "").strip() or get_default_model(PROVIDER_GEMINI, channel="transcription")
         ensure_model_available(PROVIDER_GEMINI, target_model, channel="transcription")
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent?key={api_key}"
-
-        payload = {
-            "contents": [{
-                "parts": [
-                    {"text": "Сделай транскрипцию этой речи. Язык речи: русский. Верни только текст."},
-                    {
-                        "inline_data": {
-                            "mime_type": mime_type,
-                            "data": b64_data
-                        }
-                    }
-                ]
-            }]
-        }
-
-        headers = {'Content-Type': 'application/json'}
-
-        async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=60.0) as client:
-            response = await client.post(url, json=payload, headers=headers)
-
-            if response.status_code != 200:
-                try:
-                    error_data = response.json()
-                except (TypeError, ValueError):
-                    error_data = {}
-                error_payload = error_data.get('error', {}) if isinstance(error_data, dict) else {}
-                error_msg = _nonempty_provider_reason(
-                    error_payload.get('message') if isinstance(error_payload, dict) else None,
-                    _nonempty_provider_reason(
-                        getattr(response, 'text', None),
-                        f"HTTP {response.status_code} без описания",
-                    ),
+        status_code, data, resp_headers = await call_gemini_generate_transcription(
+            api_key=api_key,
+            model=target_model,
+            file_bytes=file_bytes,
+            filename=filename,
+            transport=transport,
+            timeout=timeout,
+            request_capture=request_capture,
+        )
+        _raise_gemini_payload_failure(
+            data,
+            status=status_code,
+            operation="transcription",
+            prefix="Ошибка при транскрибации (Gemini API)",
+            headers=resp_headers,
+        )
+        try:
+            candidates = data.get("candidates", [])
+            if not candidates:
+                _raise_gemini_payload_failure(
+                    {"error": {"code": "empty_response", "message": "Gemini returned no transcription candidates"}},
+                    status=status_code,
+                    operation="transcription",
+                    prefix="Ошибка при транскрибации (Gemini API)",
+                    headers=resp_headers,
                 )
 
-                logging.error(f"Gemini Transcribe REST Error: {response.status_code} - {error_msg}")
-                raise _provider_http_failure("Gemini", "transcription", response.status_code, error_data, error_msg, getattr(response, "headers", None))
+            has_parts, text = extract_gemini_candidate_text(candidates)
+            if not has_parts:
+                _raise_gemini_payload_failure(
+                    {"error": {"code": "invalid_response", "message": "Gemini transcription candidate had no text"}},
+                    status=status_code,
+                    operation="transcription",
+                    prefix="Ошибка при транскрибации (Gemini API)",
+                    headers=resp_headers,
+                )
+            if not text.strip():
+                _raise_gemini_payload_failure(
+                    {"error": {"code": "empty_response", "message": "Gemini transcription text was empty"}},
+                    status=status_code,
+                    operation="transcription",
+                    prefix="Ошибка при транскрибации (Gemini API)",
+                    headers=resp_headers,
+                )
+            return text.strip()
+        except (KeyError, IndexError) as e:
+            logging.error("Gemini transcribe parsing error: %s", exception_summary(e))
+            error = AIResponseError("Gemini returned an invalid transcription response")
+            error.classification = "invalid_response"
+            raise error from e
 
-            data = response.json()
-            _raise_gemini_payload_failure(
-                data,
-                status=response.status_code,
-                operation="transcription",
-                prefix="Ошибка при транскрибации (Gemini API)",
-                headers=getattr(response, "headers", None),
-            )
-            try:
-                candidates = data.get('candidates', [])
-                if not candidates:
-                    _raise_gemini_payload_failure(
-                        {"error": {"code": "empty_response", "message": "Gemini returned no transcription candidates"}},
-                        status=response.status_code,
-                        operation="transcription",
-                        prefix="Ошибка при транскрибации (Gemini API)",
-                        headers=getattr(response, "headers", None),
-                    )
-
-                has_parts, text = extract_gemini_candidate_text(candidates)
-                if not has_parts:
-                    _raise_gemini_payload_failure(
-                        {"error": {"code": "invalid_response", "message": "Gemini transcription candidate had no text"}},
-                        status=response.status_code,
-                        operation="transcription",
-                        prefix="Ошибка при транскрибации (Gemini API)",
-                        headers=getattr(response, "headers", None),
-                    )
-                if not text.strip():
-                    _raise_gemini_payload_failure(
-                        {"error": {"code": "empty_response", "message": "Gemini transcription text was empty"}},
-                        status=response.status_code,
-                        operation="transcription",
-                        prefix="Ошибка при транскрибации (Gemini API)",
-                        headers=getattr(response, "headers", None),
-                    )
-                return text
-            except (KeyError, IndexError) as e:
-                logging.error(f"Gemini transcribe parsing error: {e}. Data: {data}")
-                error = AIResponseError("Gemini returned an invalid transcription response")
-                error.classification = "invalid_response"
-                raise error from e
-
-    except (AIServiceError, InsufficientBalanceError):
+    except GeminiFilesApiError as exc:
+        logging.error("Gemini Transcribe REST Error: status=%s stage=%s", exc.status_code, exc.stage)
+        _raise_gemini_payload_failure(
+            exc.body if isinstance(exc.body, dict) and exc.body else {"error": {"message": exc.message}},
+            status=exc.status_code or 500,
+            operation="transcription",
+            prefix="Ошибка при транскрибации (Gemini API)",
+            headers=exc.headers,
+        )
+        raise _provider_http_failure(
+            "Gemini",
+            "transcription",
+            exc.status_code or 500,
+            exc.body if isinstance(exc.body, dict) else {},
+            exc.message,
+            exc.headers,
+        ) from exc
+    except (AIServiceError, InsufficientBalanceError, TranscriptionUserError):
         raise
+    except ModelUnavailableError as exc:
+        err = AIServiceError(str(exc))
+        err.classification = "invalid_model_or_resource"
+        raise err from exc
     except Exception as e:
-        logging.error(f"Gemini API transcription error: {e}")
+        logging.error("Gemini API transcription error: %s", exception_summary(e))
         raise _normalize_provider_exception(
             e,
             provider=PROVIDER_GEMINI,
@@ -3712,8 +3801,14 @@ async def _call_gemini_transcribe(api_key: str, model: str, file_bytes: bytes, f
 
 
 async def _call_kie_transcribe(api_key: str, base_url: str, upload_base_url: str, model: str, file_bytes: bytes, filename: str) -> str:
-    ensure_model_available(PROVIDER_KIE, model, channel="transcription")
+    from audio_transcription import KIE_TRANSCRIPTION_POLL_TIMEOUT_SEC
+
     try:
+        ensure_model_available(PROVIDER_KIE, model, channel="transcription")
+        if model != DEFAULT_KIE_TRANSCRIPTION_MODEL:
+            err = AIServiceError(f"Модель транскрибации KIE '{model}' не поддерживается.")
+            err.classification = "invalid_model_or_resource"
+            raise err
         upload_bytes, upload_filename = await _prepare_kie_transcription_audio(file_bytes, filename)
         file_url = await _retry_kie_transcription_step(
             "upload",
@@ -3725,49 +3820,53 @@ async def _call_kie_transcribe(api_key: str, base_url: str, upload_base_url: str
                 "audio",
             ),
         )
-        if model == "elevenlabs/speech-to-text":
-            task_id = await _retry_kie_transcription_step(
-                "create_task",
-                lambda: _create_kie_task(
-                    api_key,
-                    base_url,
-                    model,
-                    {
-                        "audio_url": file_url,
-                        "language_code": "ru",
-                        "tag_audio_events": False,
-                        "diarize": False,
-                    },
-                ),
+        task_id = await _retry_kie_transcription_step(
+            "create_task",
+            lambda: _create_kie_task(
+                api_key,
+                base_url,
+                model,
+                {
+                    "audio_url": file_url,
+                    "language_code": "ru",
+                    "tag_audio_events": False,
+                    "diarize": False,
+                },
+            ),
+        )
+        try:
+            task_payload = await _poll_kie_task(
+                api_key,
+                base_url,
+                task_id,
+                timeout_sec=KIE_TRANSCRIPTION_POLL_TIMEOUT_SEC,
             )
-            task_payload = await _poll_kie_task(api_key, base_url, task_id)
             result = _extract_kie_task_result(task_payload)
             transcription = _find_first_string_value(
                 result,
                 ("text", "transcript", "transcription", "content", "result"),
             )
-            if not transcription:
-                raise AIResponseError(f"KIE STT returned no transcription text: task_id={task_id} payload={task_payload}")
-            return transcription
-
-        prompt = "Сделай точную транскрипцию аудио. Язык речи: русский. Верни только текст без пояснений."
-        return await _call_kie_multimodal(
-            api_key,
-            base_url,
-            model,
-            "Ты — сервис точной транскрибации речи.",
-            [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": file_url}},
-            ],
-            temperature=0.0,
-            channel="transcription",
-        )
+            if not isinstance(transcription, str) or not transcription.strip():
+                empty_err = AIResponseError(f"KIE STT returned no transcription text: task_id={task_id}")
+                empty_err.classification = "empty_response"
+                raise _attach_kie_task_failure(empty_err, task_id, "transcription")
+            return transcription.strip()
+        except Exception as task_exc:
+            raise _attach_kie_task_failure(task_exc, task_id, "transcription")
     except (InsufficientBalanceError, AIServiceError):
         raise
+    except ModelUnavailableError as exc:
+        err = AIServiceError(str(exc))
+        err.classification = "invalid_model_or_resource"
+        raise err from exc
     except Exception as e:
         logging.warning("KIE transcription error: %s", exception_summary(e))
-        raise AIServiceError(f"Ошибка при транскрибации (KIE API): {exception_summary(e)}") from e
+        raise _normalize_provider_exception(
+            e,
+            provider=PROVIDER_KIE,
+            operation="transcription",
+            prefix="Ошибка при транскрибации (KIE API)",
+        ) from e
 
 
 async def _call_gemini_image_generation(api_key: str, model: str, prompt: str) -> bytes:

@@ -1163,13 +1163,15 @@ async def test_telegram_voice_message_hung_cleanup_and_transcription_preserved(c
     async with clean_env() as session:
         cfg = await session.get(AIConfig, 1)
         cfg.transcription_provider = "OpenAI"
+        cfg.openai_api_key = "sk-test-voice"
         cfg.max_voice_duration_sec = 180
         await session.commit()
 
     tg = ControlledTelegramSession()
     release_all = asyncio.Event()
     tg.block_all_deletes_release = release_all
-    monkeypatch.setattr(handlers, "transcribe_voice_message", AsyncMock(return_value="Привет голосом"))
+    transcribe_mock = AsyncMock(return_value="Привет голосом")
+    monkeypatch.setattr(handlers, "transcribe_voice_message", transcribe_mock)
     monkeypatch.setattr(handlers, "process_user_prompt", AsyncMock())
     monkeypatch.setattr(handlers, "_sync_user_birthdate_from_telegram", AsyncMock())
 
@@ -1213,12 +1215,13 @@ async def test_telegram_voice_message_hung_cleanup_and_transcription_preserved(c
         assert 1003 in tg.edited_messages
         assert 1003 not in tg.delete_started
 
-        # (c) No subscription -> transcription_msg 1004 scheduled for non-blocking cleanup, paywall sent
+        # (c) No subscription -> rejected BEFORE download/transcription; paywall sent, single_flight released
         async with clean_env() as session:
             sub = await session.get(SubscriptionConfig, 1)
             sub.subscriptions_enabled = True
             await session.commit()
         monkeypatch.setattr(handlers, "process_user_prompt", AsyncMock())
+        calls_before = transcribe_mock.await_count
         voice_u3 = Update(
             update_id=92,
             message=Message(
@@ -1231,12 +1234,12 @@ async def test_telegram_voice_message_hung_cleanup_and_transcription_preserved(c
         )
         await asyncio.wait_for(dp.feed_update(bot, voice_u3), timeout=2.0)
         assert not single_flight.is_busy("telegram", 101)
-        assert 1004 in tg.delete_started
+        assert transcribe_mock.await_count == calls_before
         assert any("подписк" in t.lower() for t in tg.sent_messages.values())
 
         release_all.set()
         await handlers.wait_pending_message_cleanups(timeout=2.0)
-        assert {mid for _, mid in tg.deleted_ids} == {1001, 1004}
+        assert {mid for _, mid in tg.deleted_ids} == {1001}
     finally:
         release_all.set()
         await _close_tg_dispatcher(bot, dp)
@@ -1683,6 +1686,7 @@ async def test_telegram_shutdown_drains_direct_voice_photo_and_button_handlers(c
     async with clean_env() as session:
         cfg = await session.get(AIConfig, 1)
         cfg.transcription_provider = "OpenAI"
+        cfg.openai_api_key = "sk-test-shutdown"
         cfg.max_voice_duration_sec = 180
         session.add(
             User(

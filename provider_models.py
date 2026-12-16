@@ -592,7 +592,14 @@ GEMINI_IMAGE_MODELS = (
     DEFAULT_GEMINI_IMAGE_MODEL,
     "gemini-3-pro-image",
 )
-DEFAULT_OPENAI_TRANSCRIPTION_MODEL = "whisper-1"
+DEFAULT_OPENAI_TRANSCRIPTION_MODEL = "gpt-transcribe"
+OPENAI_TRANSCRIPTION_MODELS = (
+    DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
+    "whisper-1",
+)
+DEPRECATED_TRANSCRIPTION_MODELS: dict[str, str] = {
+    "whisper-1": "2027-02-26",
+}
 DEFAULT_KIE_TRANSCRIPTION_MODEL = "elevenlabs/speech-to-text"
 
 
@@ -740,9 +747,7 @@ SELECTABLE_IMAGE_EDIT_MODELS: dict[str, tuple[str, ...]] = {
 
 # Active audio transcription models
 SELECTABLE_TRANSCRIPTION_MODELS: dict[str, tuple[str, ...]] = {
-    PROVIDER_OPENAI: (
-        DEFAULT_OPENAI_TRANSCRIPTION_MODEL,
-    ),
+    PROVIDER_OPENAI: OPENAI_TRANSCRIPTION_MODELS,
     PROVIDER_GEMINI: (
         "gemini-3.7-flash",
     ),

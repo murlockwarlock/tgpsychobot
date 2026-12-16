@@ -57,6 +57,18 @@ from ai_model_settings import (
     REASONING_HIGH,
     REASONING_MAX,
 )
+from audio_transcription import (
+    MIN_VOICE_DURATION_LIMIT_SEC,  # noqa: F401 (re-exported for max_messenger_bot.app)
+    TRANSCRIPTION_MODEL_INFO,
+    apply_transcription_model_to_config,
+    format_audio_limits_line,
+    format_transcription_summary,
+    get_transcription_api_key,
+    normalize_transcription_provider,
+    resolve_configured_transcription_model,
+    resolve_transcription_duration_limit,
+    select_or_default_transcription_model,
+)
 
 FALLBACK_PROVIDERS = list(get_capability_providers("fallback"))
 
@@ -128,15 +140,7 @@ def _provider_model(provider: str | None, model: str | None) -> str:
 
 
 def _transcription_model(config: AIConfig, provider: str | None) -> str:
-    provider = canonical_provider_name(provider)
-    if provider == PROVIDER_DEEPGRAM:
-        return getattr(config, "deepgram_model", None) or get_default_model(provider, channel="transcription")
-    if provider == PROVIDER_KIE:
-        return getattr(config, "kie_transcription_model", None) or get_default_model(provider, channel="transcription")
-    try:
-        return get_default_model(provider, channel="transcription")
-    except ModelUnavailableError:
-        return "не выбрана"
+    return resolve_configured_transcription_model(config, provider) or "не выбрана"
 
 
 def _split_provider_model_payload(payload: str) -> tuple[str | None, str]:
@@ -193,7 +197,7 @@ async def show_settings(client: MaxApiClient, chat_id: int) -> None:
         "🤖 <b>Настройки ИИ</b>\n\n"
         f"▫️ Текущий провайдер: <b>{html.escape(config.provider or 'Не задан')}</b>\n"
         f"▫️ Активная модель: <code>{html.escape(model_name)}</code>\n\n"
-        f"🎙 <b>Аудио:</b> {html.escape(config.transcription_provider or 'OpenAI')}\n"
+        f"🎙 <b>Аудио:</b> {html.escape(format_transcription_summary(config))}\n"
         f"🖼 <b>Vision:</b> {html.escape(config.vision_provider)} / <code>{html.escape(config.vision_model)}</code>\n"
         f"⏱️ <b>Лимит аудио:</b> {config.max_voice_duration_sec} сек."
     )
@@ -279,13 +283,7 @@ async def show_keys(client: MaxApiClient, chat_id: int) -> None:
     vision_fb_provider = getattr(config, 'vision_fallback_provider', None)
     vision_fb_model = getattr(config, 'vision_fallback_model', None) or _vision_fallback_model_for_provider(config, vision_fb_provider)
     vision_fallback_info = _provider_model(vision_fb_provider, vision_fb_model)
-    transcription_provider = getattr(config, "transcription_provider", None) or "None"
-    if transcription_provider == PROVIDER_DEEPGRAM:
-        transcription_info = f"{transcription_provider} · {getattr(config, 'deepgram_model', None) or get_default_model(PROVIDER_DEEPGRAM, channel='transcription')}"
-    elif transcription_provider == "None":
-        transcription_info = "выключено"
-    else:
-        transcription_info = transcription_provider
+    transcription_info = format_transcription_summary(config)
     kie_key = config.kie_api_key
     kie_threshold = config.kie_credit_alert_threshold
     text = (
@@ -334,15 +332,39 @@ async def show_main_chat(client: MaxApiClient, chat_id: int) -> None:
 
 async def show_audio(client: MaxApiClient, chat_id: int) -> None:
     config = await _get_config()
-    provider = config.transcription_provider or "выключено"
-    model = _transcription_model(config, provider) if provider != "выключено" else "не выбрана"
+    provider = normalize_transcription_provider(getattr(config, "transcription_provider", None))
+    provider_label = provider or "выключено"
+    model = resolve_configured_transcription_model(config, provider) if provider else None
+    limit_sec = resolve_transcription_duration_limit(config)
+    warnings: list[str] = []
+    if provider and provider not in get_capability_providers("transcription"):
+        warnings.append("⚠️ Провайдер не поддерживается — выберите актуального.")
+    elif provider:
+        if not get_transcription_api_key(config, provider):
+            warnings.append("⚠️ API-ключ не задан.")
+        selectable = get_selectable_models(provider, channel="transcription")
+        if model and model not in selectable:
+            warnings.append("⚠️ Модель не поддерживается — выберите актуальную.")
+    warning_block = ("\n\n" + "\n".join(warnings)) if warnings else ""
+    limits_line = format_audio_limits_line(provider, platform="max")
     rows = [
         [callback_button("🏢 Выбрать провайдера", "admin_ai_select_transcription_provider")],
         [callback_button("🤖 Выбрать модель", "admin_ai_audio_model")],
         [callback_button("⏱️ Лимит аудио", "admin_ai_set_audio_limit")],
         [callback_button("◀️ Назад", "admin_ai_keys")],
     ]
-    await client.send_message(chat_id=chat_id, text=f"<b>🎙 Аудио</b>\n\nПровайдер: <b>{html.escape(provider)}</b>\nМодель: <code>{html.escape(model or 'не выбрана')}</code>\nЛимит: <b>{config.max_voice_duration_sec} сек.</b>", attachments=inline_keyboard(rows))
+    await client.send_message(
+        chat_id=chat_id,
+        text=(
+            "<b>🎙 Аудио</b>\n\n"
+            f"Провайдер: <b>{html.escape(provider_label)}</b>\n"
+            f"Модель: <code>{html.escape(model or 'не выбрана')}</code>\n"
+            f"Лимит: <b>{limit_sec} сек.</b>\n"
+            f"Лимиты API: {html.escape(limits_line)}"
+            f"{warning_block}"
+        ),
+        attachments=inline_keyboard(rows),
+    )
 
 
 async def show_vision(client: MaxApiClient, chat_id: int) -> None:
@@ -526,28 +548,31 @@ async def choose_capability_provider(client: MaxApiClient, chat_id: int, channel
                 config.image_edit_provider = "None"
                 config.image_edit_model = ""
             await session.commit()
-        await show_keys(client, chat_id)
+        if channel == "transcription":
+            await show_audio(client, chat_id)
+        else:
+            await show_keys(client, chat_id)
         return
     provider = canonical_provider_name(provider_value)
     if provider not in get_capability_providers(channel):
         await client.send_message(chat_id=chat_id, text="Провайдер не поддерживает этот канал.")
         return
-    model = get_default_model(provider, channel=channel)
     async with async_session_maker() as session:
         config = await _ensure_session_config(session)
         if channel == "transcription":
+            model = select_or_default_transcription_model(config, provider)
             config.transcription_provider = provider
-            if provider == PROVIDER_DEEPGRAM:
-                config.deepgram_model = model
-            elif provider == PROVIDER_KIE:
-                config.kie_transcription_model = model
+            apply_transcription_model_to_config(config, provider, model)
         elif channel == "vision":
+            model = get_default_model(provider, channel=channel)
             config.vision_provider = provider
             config.vision_model = model
         elif channel == "image_gen":
+            model = get_default_model(provider, channel=channel)
             config.image_generation_provider = provider
             config.image_generation_model = model
         elif channel == "image_edit":
+            model = get_default_model(provider, channel=channel)
             config.image_edit_provider = provider
             config.image_edit_model = model
         await session.commit()
@@ -578,12 +603,23 @@ async def show_channel_models(client: MaxApiClient, chat_id: int, provider: str,
             current = config.image_generation_model
         elif channel == "image_edit":
             current = config.image_edit_model
-    rows = [[callback_button(f"✅ {m}" if m == current else m, f"admin_ai_set_channel_model_{channel}_{provider}_{m}")] for m in models]
+    provider = canonical_provider_name(provider)
+    model_info = TRANSCRIPTION_MODEL_INFO.get(provider, {}) if channel == "transcription" else {}
+    rows = [
+        [
+            callback_button(
+                f"✅ {model_info.get(m, {}).get('name', m)}" if m == current else model_info.get(m, {}).get("name", m),
+                f"admin_ai_set_channel_model_{channel}_{provider}_{m}",
+            )
+        ]
+        for m in models
+    ]
     rows.append([callback_button("⬅️ Назад", back_callback)])
     await client.send_message(chat_id=chat_id, text=f"Выберите модель для {provider}:", attachments=inline_keyboard(rows))
 
 
 async def set_channel_model(client: MaxApiClient, chat_id: int, channel: str, provider: str, model: str) -> None:
+    provider = canonical_provider_name(provider)
     try:
         normalized = validate_model_selection(provider, model, channel=channel)
     except ModelUnavailableError:
@@ -593,10 +629,7 @@ async def set_channel_model(client: MaxApiClient, chat_id: int, channel: str, pr
         config = await _ensure_session_config(session)
         if channel == "transcription":
             config.transcription_provider = provider
-            if provider == PROVIDER_DEEPGRAM:
-                config.deepgram_model = normalized
-            elif provider == PROVIDER_KIE:
-                config.kie_transcription_model = normalized
+            apply_transcription_model_to_config(config, provider, normalized)
         elif channel == "vision":
             config.vision_provider = provider
             config.vision_model = normalized
@@ -796,6 +829,7 @@ async def start_model_max_tokens(
     channel: str = "chat",
 ) -> None:
     missing_fallback = False
+    unsupported = False
     async with async_session_maker() as session:
         config = await _ensure_session_config(session)
         if channel == "fallback":
@@ -810,12 +844,19 @@ async def start_model_max_tokens(
                 title_suffix = " (резерв)"
                 settings = await resolve_model_settings(session, provider, model, channel, config=config)
         else:
-            provider, model = _provider_scope(config, provider or config.provider)
-            cancel_callback = f"admin_ai_cancel_model_max_tokens_{provider}"
-            title_suffix = ""
-            settings = await resolve_model_settings(session, provider, model, channel, config=config)
+            raw_provider = canonical_provider_name(provider or config.provider)
+            if raw_provider == PROVIDER_DEEPGRAM:
+                unsupported = True
+            else:
+                provider, model = _provider_scope(config, raw_provider)
+                cancel_callback = f"admin_ai_cancel_model_max_tokens_{provider}"
+                title_suffix = ""
+                settings = await resolve_model_settings(session, provider, model, channel, config=config)
     if missing_fallback:
         await client.send_message(chat_id=chat_id, text="Сначала выберите провайдера и модель резерва.")
+        return
+    if unsupported or not get_generation_capabilities(provider, model, channel).max_output_tokens:
+        await client.send_message(chat_id=chat_id, text="Ограничение токенов не поддерживается выбранной моделью.")
         return
     limit = get_chat_output_token_limit(provider, model, settings.reasoning_effort)
     current = "Авто" if settings.max_output_tokens is None else str(settings.max_output_tokens)
@@ -1014,7 +1055,11 @@ async def save_fallback_model_reasoning(
 
 async def start_model_temperature(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, provider: str | None = None) -> None:
     config = await _get_config()
-    provider, model = _provider_scope(config, provider or config.provider)
+    raw_provider = canonical_provider_name(provider or config.provider)
+    if raw_provider == PROVIDER_DEEPGRAM:
+        await client.send_message(chat_id=chat_id, text="Температура не поддерживается выбранной моделью.")
+        return
+    provider, model = _provider_scope(config, raw_provider)
     if not get_generation_capabilities(provider, model, "chat").temperature:
         await client.send_message(chat_id=chat_id, text="Температура не поддерживается выбранной моделью.")
         return
@@ -1113,24 +1158,90 @@ async def start_set_key(
             channel="transcription" if provider == PROVIDER_DEEPGRAM else "chat",
         )
         data.update({"model_settings": True, "provider": scoped_provider, "model": scoped_model})
+    cancel_callback = f"admin_ai_cancel_set_key_{provider}" if return_to_model_settings else "admin_ai_cancel_set_key"
+    data["cancel_callback"] = cancel_callback
     await states.set(user_id, chat_id, "admin_ai_set_key", data)
-    await client.send_message(chat_id=chat_id, text=f"Введите новый API key для {provider}.")
+    await client.send_message(
+        chat_id=chat_id,
+        text=f"Введите новый API key для {provider}.",
+        attachments=_prompt_input_keyboard(cancel_callback),
+    )
+
+
+_ALLOWED_KEY_AND_EXTRA_FIELDS = frozenset(KEY_FIELDS.values()) | frozenset(KIE_EXTRA_FIELDS.keys())
+_KEY_FIELD_TO_PROVIDER = {col: prov for prov, col in KEY_FIELDS.items()}
+_ALLOWED_INT_FIELDS = frozenset({
+    "context_limit_first",
+    "context_limit_recent",
+    "max_voice_duration_sec",
+    "primary_timeout",
+    "fallback_timeout",
+})
 
 
 async def save_key(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, text: str) -> None:
+    from urllib.parse import urlsplit
+
     snapshot = await states.get(user_id)
-    field = snapshot.data.get("field") if snapshot else None
-    if not field:
-        await client.send_message(chat_id=chat_id, text="Состояние ключа потеряно.")
+    data = snapshot.data if snapshot and isinstance(snapshot.data, dict) else {}
+    field = data.get("field")
+    if not field or field not in _ALLOWED_KEY_AND_EXTRA_FIELDS:
+        await states.clear(user_id)
+        await client.send_message(chat_id=chat_id, text="Недопустимое поле настройки. Изменения не сохранены.")
         return
-    async with async_session_maker() as session:
-        config = await _ensure_session_config(session)
-        setattr(config, field, text.strip())
-        await session.commit()
-    model_settings = bool(snapshot.data.get("model_settings")) if snapshot else False
+    value = (text or "").strip()
+    if not value:
+        cancel_callback = data.get("cancel_callback")
+        await client.send_message(
+            chat_id=chat_id,
+            text="Значение не может быть пустым. Настройки не изменены.",
+            attachments=_prompt_input_keyboard(cancel_callback) if cancel_callback else None,
+        )
+        return
+    if field == "kie_transcription_model":
+        try:
+            value = validate_model_selection(PROVIDER_KIE, value, channel="transcription")
+        except ModelUnavailableError:
+            await client.send_message(chat_id=chat_id, text="Недопустимая модель транскрибации KIE. Настройки не изменены.")
+            return
+    elif field in {"kie_base_url", "kie_upload_base_url"}:
+        parsed = urlsplit(value)
+        if parsed.scheme != "https" or not parsed.hostname or any(ch.isspace() for ch in value):
+            await client.send_message(chat_id=chat_id, text="URL должен начинаться с https:// и содержать корректный хост.")
+            return
+        value = value.rstrip("/")
+
+    key_provider = _KEY_FIELD_TO_PROVIDER.get(field)
+    if key_provider is not None:
+        from ai_incident_manager import IncidentSecurityError, handle_key_rotation
+        try:
+            async with async_session_maker() as session:
+                async with session.begin():
+                    config = await _ensure_session_config(session)
+                    old_key = getattr(config, field, None)
+                    b_url = (getattr(config, "kie_base_url", None) or "https://api.kie.ai") if key_provider == PROVIDER_KIE else None
+                    setattr(config, field, value)
+                    await handle_key_rotation(
+                        origin_instance_id=None,
+                        provider=key_provider,
+                        new_key=value,
+                        base_url=b_url,
+                        old_key=old_key,
+                        session=session,
+                    )
+        except IncidentSecurityError:
+            await states.clear(user_id)
+            await client.send_message(chat_id=chat_id, text="Ошибка авторизации экземпляра бота. Настройки не изменены.")
+            return
+    else:
+        async with async_session_maker() as session:
+            config = await _ensure_session_config(session)
+            setattr(config, field, value)
+            await session.commit()
+    model_settings = bool(data.get("model_settings"))
     await states.clear(user_id)
     if model_settings:
-        await show_provider_settings(client, chat_id, snapshot.data.get("provider") or "Deepseek")
+        await show_provider_settings(client, chat_id, data.get("provider") or "Deepseek")
     else:
         await show_keys(client, chat_id)
 
@@ -1207,10 +1318,8 @@ async def set_model(client: MaxApiClient, chat_id: int, provider: str, model_nam
     async with async_session_maker() as session:
         config = await _ensure_session_config(session)
         setattr(config, field, normalized_model)
-        if provider == PROVIDER_DEEPGRAM:
-            config.transcription_provider = PROVIDER_DEEPGRAM
         await session.commit()
-    await show_provider_settings(client, chat_id, provider) if channel == "chat" else await show_provider_settings(client, chat_id, provider)
+    await show_provider_settings(client, chat_id, provider)
 
 
 async def toggle_transcription(client: MaxApiClient, chat_id: int) -> None:
@@ -1286,8 +1395,9 @@ async def save_int(client: MaxApiClient, states: StateStore, chat_id: int, user_
         attachments = _prompt_input_keyboard(cancel_callback) if cancel_callback else None
         await client.send_message(chat_id=chat_id, text=f"Введите целое число не меньше {minimum}.", attachments=attachments)
         return
-    field = snapshot.data.get("field") if snapshot else None
-    if not field:
+    field = snapshot.data.get("field") if snapshot and isinstance(snapshot.data, dict) else None
+    if not field or field not in _ALLOWED_INT_FIELDS:
+        await states.clear(user_id)
         await client.send_message(chat_id=chat_id, text="Состояние настройки потеряно.")
         return
     async with async_session_maker() as session:
@@ -1299,6 +1409,8 @@ async def save_int(client: MaxApiClient, states: StateStore, chat_id: int, user_
         await show_main_chat(client, chat_id)
     elif field == "fallback_timeout":
         await show_fallback_screen(client, chat_id)
+    elif field == "max_voice_duration_sec":
+        await show_audio(client, chat_id)
     elif field in {"context_limit_first", "context_limit_recent"}:
         await show_common(client, chat_id)
     else:
@@ -1782,6 +1894,14 @@ async def save_kie_threshold(client: MaxApiClient, states: StateStore, chat_id: 
 
 
 async def start_set_kie_field(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, field: str) -> None:
-    await states.set(user_id, chat_id, "admin_ai_set_key", {"field": field, "provider": "KIE_extra"})
-    label = KIE_EXTRA_FIELDS.get(field, field)
-    await client.send_message(chat_id=chat_id, text=f"Введите новое значение для {label}:")
+    if field not in KIE_EXTRA_FIELDS:
+        await client.send_message(chat_id=chat_id, text="Недопустимое поле настройки KIE.")
+        return
+    cancel_callback = "admin_ai_cancel_set_key"
+    await states.set(user_id, chat_id, "admin_ai_set_key", {"field": field, "provider": "KIE_extra", "cancel_callback": cancel_callback})
+    label = KIE_EXTRA_FIELDS[field]
+    await client.send_message(
+        chat_id=chat_id,
+        text=f"Введите новое значение для {label}:",
+        attachments=_prompt_input_keyboard(cancel_callback),
+    )

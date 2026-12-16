@@ -446,10 +446,12 @@ async def test_telegram_capability_picker_persists_provider_and_model(
 ):
     callback = SimpleNamespace(
         data=f"admin_choose_capability_{channel}_{provider}",
+        from_user=SimpleNamespace(id=1),
         message=SimpleNamespace(edit_text=AsyncMock()),
         answer=AsyncMock(),
     )
     monkeypatch.setattr(handlers, "async_session_maker", settings_db)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(handlers, "admin_ai_keys_models", AsyncMock())
 
     await handlers.choose_capability_provider(callback)

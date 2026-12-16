@@ -708,6 +708,10 @@ async def handle_compact_model_callback(callback: CallbackQuery, state: FSMConte
         await _reject_model_callback(callback, provider=provider)
         return
 
+    picker_return = None
+    if state is not None:
+        picker_return = (await state.get_data()).get("model_picker_return")
+
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         if not config:
@@ -732,21 +736,22 @@ async def handle_compact_model_callback(callback: CallbackQuery, state: FSMConte
             config.image_edit_provider = provider
             config.image_edit_model = normalized_model
         elif channel == "transcription":
-            config.transcription_provider = provider
-            if provider == PROVIDER_KIE:
-                config.kie_transcription_model = normalized_model
-            elif provider == PROVIDER_DEEPGRAM:
-                config.deepgram_model = normalized_model
+            from audio_transcription import apply_transcription_model_to_config
+
+            editing_provider_card = (
+                provider == PROVIDER_DEEPGRAM
+                and picker_return == f"view_models_{PROVIDER_DEEPGRAM}"
+            )
+            if not editing_provider_card:
+                config.transcription_provider = provider
+            apply_transcription_model_to_config(config, provider, normalized_model)
         else:
             await _reject_model_callback(callback)
             return
         await session.commit()
 
-    picker_return = None
-    if state is not None:
-        picker_return = (await state.get_data()).get("model_picker_return")
-        if picker_return:
-            await state.update_data(model_picker_return=None)
+    if state is not None and picker_return:
+        await state.update_data(model_picker_return=None)
 
     await callback.answer(f"✅ Модель изменена на {normalized_model}")
     if channel == "chat" and getattr(callback, "message", None):
@@ -768,8 +773,6 @@ async def handle_compact_model_callback(callback: CallbackQuery, state: FSMConte
         await open_image_generation_settings(callback, answer=False)
     elif channel == "image_edit" and getattr(callback, "message", None):
         await open_image_edit_settings(callback, answer=False)
-    elif channel in {"fallback", "vision_fallback", "vision", "image_gen", "image_edit", "transcription"} and getattr(callback, "message", None):
-        await admin_ai_keys_models(callback)
 
 
 _AI_BUTTON_CLAIMS_MAX = 2048
@@ -1746,15 +1749,13 @@ def _resolve_ai_provider_model(config: AIConfig | None, channel: str) -> tuple[s
             model = get_default_model(provider, channel="chat")
         return provider, model
     if channel == "transcription":
-        provider = config.transcription_provider
-        if provider == "Gemini":
-            model = config.gemini_model
-        elif provider == "KIE":
-            model = getattr(config, "kie_transcription_model", None)
-        elif provider == PROVIDER_DEEPGRAM:
-            model = getattr(config, "deepgram_model", None) or DEEPGRAM_DEFAULT_MODEL
-        else:
-            model = "whisper-1" if provider == "OpenAI" else None
+        from audio_transcription import (
+            normalize_transcription_provider,
+            resolve_configured_transcription_model,
+        )
+
+        provider = normalize_transcription_provider(getattr(config, "transcription_provider", None))
+        model = resolve_configured_transcription_model(config, provider) if provider else None
         return provider, model
     if channel == "vision":
         return config.vision_provider, config.vision_model
@@ -6809,14 +6810,17 @@ async def set_ai_provider(callback: CallbackQuery, bot: Bot):
 
 @router.callback_query(F.data == "admin_ai_keys")
 async def admin_ai_keys_models(callback: CallbackQuery, state: FSMContext | None = None):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     if state is not None:
         await state.clear()
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
 
-    trans_provider = getattr(config, 'transcription_provider', 'OpenAI') if config else 'OpenAI'
-    if config and getattr(config, 'transcription_provider', None) == PROVIDER_DEEPGRAM:
-        trans_provider = f"{PROVIDER_DEEPGRAM} / {getattr(config, 'deepgram_model', None) or DEEPGRAM_DEFAULT_MODEL}"
+    from audio_transcription import format_transcription_summary
+
+    trans_provider = format_transcription_summary(config)
     vis_provider = getattr(config, 'vision_provider', PROVIDER_GEMINI) if config else PROVIDER_GEMINI
     vis_model = _display_capability_model(
         vis_provider,
@@ -7017,8 +7021,9 @@ async def _render_active_model_settings(target: CallbackQuery | Message):
     await _render_provider_model_settings(target, _active_chat_model_scope(config)[0])
 
 
-async def _edit_provider_model_settings(bot: Bot, chat_id: int, message_id: int, provider: str):
-    text, markup = await _provider_model_settings_render_data(provider)
+async def _edit_provider_model_settings(bot: Bot, chat_id: int, message_id: int, provider: str, *, channel: str | None = None):
+    effective_channel = channel or ("transcription" if canonical_provider_name(provider) == PROVIDER_DEEPGRAM else "chat")
+    text, markup = await _provider_model_settings_render_data(provider, channel=effective_channel)
     await bot.edit_message_text(
         chat_id=chat_id,
         message_id=message_id,
@@ -7316,7 +7321,14 @@ async def _start_model_max_tokens_for_provider(
                 await callback.answer("Сначала выберите провайдера и модель резерва.", show_alert=True)
                 return
         else:
-            provider, model = _provider_model_scope(config, provider)
+            canonical = canonical_provider_name(provider)
+            if canonical == PROVIDER_DEEPGRAM:
+                await callback.answer("Ограничение токенов не поддерживается для Deepgram.", show_alert=True)
+                return
+            provider, model = _provider_model_scope(config, canonical)
+        if not get_generation_capabilities(provider, model, channel).max_output_tokens:
+            await callback.answer("Ограничение токенов не поддерживается для этой модели.", show_alert=True)
+            return
         settings = await resolve_model_settings(session, provider, model, channel, config=config)
     limit = get_chat_output_token_limit(provider, model, settings.reasoning_effort)
     current = "Авто" if settings.max_output_tokens is None else str(settings.max_output_tokens)
@@ -7401,6 +7413,9 @@ async def save_model_max_tokens(message: Message, state: FSMContext, bot: Bot):
 
 @router.callback_query(F.data == "model_setting_temperature")
 async def start_model_temperature(callback: CallbackQuery, state: FSMContext):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
     provider = _active_chat_model_scope(config)[0] if config else PROVIDER_DEEPSEEK
@@ -7409,6 +7424,9 @@ async def start_model_temperature(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("model_setting_temperature_"))
 async def start_model_temperature_for_provider(callback: CallbackQuery, state: FSMContext):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     provider = canonical_provider_name(callback.data.replace("model_setting_temperature_", "", 1))
     await _start_model_temperature_for_provider(callback, state, provider)
 
@@ -7419,7 +7437,14 @@ async def _start_model_temperature_for_provider(callback: CallbackQuery, state: 
         if not config:
             await callback.answer("Ошибка: конфигурация ИИ не найдена.", show_alert=True)
             return
-        provider, model = _provider_model_scope(config, provider)
+        canonical = canonical_provider_name(provider)
+        if canonical == PROVIDER_DEEPGRAM:
+            await callback.answer("Температура не поддерживается для Deepgram.", show_alert=True)
+            return
+        provider, model = _provider_model_scope(config, canonical)
+        if not get_generation_capabilities(provider, model, "chat").temperature:
+            await callback.answer("Температура не поддерживается для этой модели.", show_alert=True)
+            return
         settings = await resolve_model_settings(session, provider, model, "chat", config=config)
     if provider == PROVIDER_DEEPSEEK and settings.reasoning_effort != REASONING_NONE:
         await callback.answer("Температура не применяется в режиме Reasoning.", show_alert=True)
@@ -7436,10 +7461,14 @@ async def _start_model_temperature_for_provider(callback: CallbackQuery, state: 
         settings_model=model,
     )
     await state.set_state(AdminStates.set_model_temperature)
+    await callback.answer()
 
 
 @router.message(AdminStates.set_model_temperature, F.text)
 async def save_model_temperature(message: Message, state: FSMContext, bot: Bot):
+    if not getattr(message, "from_user", None) or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     raw_value = message.text.strip().replace(",", ".")
     state_data = await state.get_data()
     async with async_session_maker() as session:
@@ -7467,6 +7496,9 @@ async def save_model_temperature(message: Message, state: FSMContext, bot: Bot):
 
 @router.callback_query(F.data == "model_setting_api_key")
 async def start_model_api_key(callback: CallbackQuery, state: FSMContext):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
     provider = _active_chat_model_scope(config)[0] if config else PROVIDER_DEEPSEEK
@@ -7475,6 +7507,9 @@ async def start_model_api_key(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("model_setting_api_key_"))
 async def start_model_api_key_for_provider(callback: CallbackQuery, state: FSMContext):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     provider = canonical_provider_name(callback.data.replace("model_setting_api_key_", "", 1))
     await _start_model_api_key_for_provider(callback, state, provider)
 
@@ -7519,16 +7554,21 @@ async def _show_capability_provider_picker(
     *,
     include_off: bool = False,
     back_callback: str = "admin_ai_keys",
+    answer: bool = True,
 ):
     await callback.message.edit_text(
         title,
         reply_markup=_capability_picker_keyboard(channel, include_off=include_off, back_callback=back_callback),
     )
-    await callback.answer()
+    if answer:
+        await callback.answer()
 
 
 @router.callback_query(F.data == "admin_select_transcription_provider")
 async def select_transcription_provider(callback: CallbackQuery):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     await _show_capability_provider_picker(callback, "transcription", "Выберите провайдера распознавания голосовых:", include_off=True, back_callback="admin_ai_audio")
 
 
@@ -7549,6 +7589,9 @@ async def select_image_edit_provider(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("admin_choose_capability_"))
 async def choose_capability_provider(callback: CallbackQuery, state: FSMContext | None = None):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     payload = callback.data.replace("admin_choose_capability_", "", 1)
     channel, _, provider_value = payload.rpartition("_")
     if channel not in {"transcription", "vision", "image", "image_gen", "image_edit"}:
@@ -7560,7 +7603,9 @@ async def choose_capability_provider(callback: CallbackQuery, state: FSMContext 
         if channel == "transcription":
             async with async_session_maker() as session:
                 config = await session.get(AIConfig, 1)
-            if config:
+                if not config:
+                    await callback.answer("Ошибка: конфигурация ИИ не найдена.", show_alert=True)
+                    return
                 config.transcription_provider = "None"
                 await session.commit()
             await callback.answer("Распознавание выключено")
@@ -7587,31 +7632,39 @@ async def choose_capability_provider(callback: CallbackQuery, state: FSMContext 
     if provider not in get_capability_providers(channel):
         await callback.answer("Провайдер не поддерживает этот канал.", show_alert=True)
         return
-    model = get_default_model(provider, channel=channel)
+    from audio_transcription import (
+        TRANSCRIPTION_MODEL_INFO,
+        apply_transcription_model_to_config,
+        select_or_default_transcription_model,
+    )
+
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
         if not config:
             await callback.answer("Ошибка: конфигурация ИИ не найдена.", show_alert=True)
             return
         if channel == "transcription":
+            model = select_or_default_transcription_model(config, provider)
             config.transcription_provider = provider
-            if provider == PROVIDER_DEEPGRAM:
-                config.deepgram_model = model
-            elif provider == PROVIDER_KIE:
-                config.kie_transcription_model = model
+            apply_transcription_model_to_config(config, provider, model)
         elif channel == "vision":
+            model = get_default_model(provider, channel=channel)
             config.vision_provider = provider
             config.vision_model = model
         elif channel == "image_gen":
+            model = get_default_model(provider, channel=channel)
             config.image_generation_provider = provider
             config.image_generation_model = model
         elif channel == "image_edit":
+            model = get_default_model(provider, channel=channel)
             config.image_edit_provider = provider
             config.image_edit_model = model
+        else:
+            model = get_default_model(provider, channel=channel)
         await session.commit()
     await callback.answer(f"✅ Провайдер: {provider}")
     models = get_selectable_models(provider, channel=channel)
-    info = MODELS_INFO.get(provider, {})
+    info = {**MODELS_INFO.get(provider, {}), **(TRANSCRIPTION_MODEL_INFO.get(provider, {}) if channel == "transcription" else {})}
     back_callback = {
         "transcription": "admin_ai_audio",
         "vision": "admin_ai_vision",
@@ -7625,6 +7678,7 @@ async def choose_capability_provider(callback: CallbackQuery, state: FSMContext 
             {model_id: info.get(model_id, {"name": model_id, "desc": "Доступная модель."}) for model_id in models},
             channel=channel,
             back_callback=back_callback,
+            current_model=model,
         ),
     )
     if state is not None:
@@ -7898,6 +7952,9 @@ async def admin_toggle_test_btn(callback: CallbackQuery):
 
 @router.callback_query(F.data == "admin_toggle_transcription")
 async def admin_toggle_transcription(callback: CallbackQuery):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     await select_transcription_provider(callback)
 
 
@@ -8547,20 +8604,42 @@ async def set_metadata_reset_settings(callback: CallbackQuery):
 
 @router.callback_query(F.data == "admin_ai_audio")
 async def open_audio_settings(callback: CallbackQuery, *, answer: bool = True):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    from audio_transcription import (
+        format_audio_limits_line,
+        get_transcription_api_key,
+        normalize_transcription_provider,
+        resolve_configured_transcription_model,
+        resolve_transcription_duration_limit,
+    )
+
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
-    provider = getattr(config, "transcription_provider", None) if config else None
-    model = None
-    if provider == PROVIDER_DEEPGRAM:
-        model = getattr(config, "deepgram_model", None)
-    elif provider == PROVIDER_KIE:
-        model = getattr(config, "kie_transcription_model", None)
-    if provider and provider != "None" and not model:
-        try:
-            model = get_default_model(provider, channel="transcription")
-        except ModelUnavailableError:
-            model = None
-    text = f"🎙 <b>Аудио</b>\n\nПровайдер: <b>{provider or 'выключено'}</b>\nМодель: <code>{model or 'не выбрана'}</code>\nЛимит: <b>{getattr(config, 'max_voice_duration_sec', 180)} сек.</b>"
+    provider = normalize_transcription_provider(getattr(config, "transcription_provider", None) if config else None)
+    provider_label = provider or "выключено"
+    model = resolve_configured_transcription_model(config, provider) if provider else None
+    limit_sec = resolve_transcription_duration_limit(config)
+    warnings: list[str] = []
+    if provider and provider not in get_capability_providers("transcription"):
+        warnings.append("⚠️ Провайдер не поддерживается — выберите актуального.")
+    elif provider:
+        if not get_transcription_api_key(config, provider):
+            warnings.append("⚠️ API-ключ не задан.")
+        selectable = get_selectable_models(provider, channel="transcription")
+        if model and model not in selectable:
+            warnings.append("⚠️ Модель не поддерживается — выберите актуальную.")
+    warning_block = ("\n\n" + "\n".join(warnings)) if warnings else ""
+    limits_line = format_audio_limits_line(provider, platform="telegram")
+    text = (
+        "🎙 <b>Аудио</b>\n\n"
+        f"Провайдер: <b>{html.escape(provider_label)}</b>\n"
+        f"Модель: <code>{html.escape(model or 'не выбрана')}</code>\n"
+        f"Лимит: <b>{limit_sec} сек.</b>\n"
+        f"Лимиты API: {html.escape(limits_line)}"
+        f"{warning_block}"
+    )
     builder = InlineKeyboardBuilder()
     builder.button(text="🏢 Выбрать провайдера", callback_data="admin_select_transcription_provider")
     builder.button(text="🤖 Выбрать модель", callback_data="admin_audio_model")
@@ -8574,18 +8653,38 @@ async def open_audio_settings(callback: CallbackQuery, *, answer: bool = True):
 
 @router.callback_query(F.data == "admin_audio_model")
 async def open_audio_model_picker(callback: CallbackQuery, state: FSMContext | None = None):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    from audio_transcription import (
+        TRANSCRIPTION_MODEL_INFO,
+        normalize_transcription_provider,
+        resolve_configured_transcription_model,
+    )
+
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
-        provider = getattr(config, "transcription_provider", None) if config else None
-    if not provider or provider == "None":
+    provider = normalize_transcription_provider(getattr(config, "transcription_provider", None) if config else None)
+    if not provider or provider not in get_capability_providers("transcription"):
         await callback.answer("Сначала выберите провайдера.", show_alert=True)
-        await _show_capability_provider_picker(callback, "transcription", "Выберите провайдера распознавания голосовых:", include_off=True, back_callback="admin_ai_audio")
+        await _show_capability_provider_picker(
+            callback,
+            "transcription",
+            "Выберите провайдера распознавания голосовых:",
+            include_off=True,
+            back_callback="admin_ai_audio",
+            answer=False,
+        )
         return
     models = get_selectable_models(provider, channel="transcription")
-    info = MODELS_INFO.get(provider, {})
-    current_model = getattr(config, "deepgram_model", None) if provider == PROVIDER_DEEPGRAM else getattr(config, "kie_transcription_model", None)
+    info = {**MODELS_INFO.get(provider, {}), **TRANSCRIPTION_MODEL_INFO.get(provider, {})}
+    current_model = resolve_configured_transcription_model(config, provider)
+    lines = [f"Выберите модель аудио (<b>{html.escape(provider)}</b>):"]
+    for model_id in models:
+        meta = info.get(model_id, {"name": model_id, "desc": "Доступная модель."})
+        lines.append(f"▪️ <b>{html.escape(meta['name'])}</b> — {html.escape(meta.get('desc', ''))}")
     await callback.message.edit_text(
-        f"Выберите модель аудио ({provider}):",
+        "\n".join(lines),
         reply_markup=kb.model_selection_keyboard(
             provider,
             {model: info.get(model, {"name": model, "desc": "Доступная модель."}) for model in models},
@@ -8593,6 +8692,7 @@ async def open_audio_model_picker(callback: CallbackQuery, state: FSMContext | N
             back_callback="admin_ai_audio",
             current_model=current_model,
         ),
+        parse_mode="HTML",
     )
     if state is not None:
         await state.update_data(model_picker_return="admin_ai_audio")
@@ -8779,6 +8879,9 @@ async def admin_change_vision_fallback_model(callback: CallbackQuery):
 @router.message(AdminStates.set_api_key)
 @router.message(AdminStates.set_model)
 async def process_api_input(message: Message, state: FSMContext, bot: Bot):
+    if not getattr(message, "from_user", None) or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
     data = await state.get_data()
     provider = canonical_provider_name(data['provider'])
     current_state = await state.get_state()
@@ -8866,6 +8969,10 @@ async def process_api_input(message: Message, state: FSMContext, bot: Bot):
             return
 
     await state.clear()
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
 
     if data.get("settings_message_id") and data.get("settings_chat_id") and data.get("settings_provider"):
         await _edit_provider_model_settings(
@@ -8879,7 +8986,6 @@ async def process_api_input(message: Message, state: FSMContext, bot: Bot):
 
     notification = "ключ API" if is_key else "модель"
     await send_temp_notification(message.from_user.id, bot, f"✅ Новый {notification} для {provider} сохранен.")
-    await message.delete()
 
 
 @router.callback_query(F.data == "admin_edit_shared_prompt_block")
@@ -9326,6 +9432,9 @@ def _provider_pricing_footer(provider: str, provider_models: dict) -> str:
 
 @router.callback_query(F.data.startswith("view_models_"))
 async def view_models_by_provider(callback: CallbackQuery, state: FSMContext | None = None):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     provider = canonical_provider_name(callback.data.replace("view_models_", "", 1))
     channel = "transcription" if provider == PROVIDER_DEEPGRAM else "chat"
     if state is not None and (await state.get_data()).get("model_picker_return"):
@@ -9336,6 +9445,9 @@ async def view_models_by_provider(callback: CallbackQuery, state: FSMContext | N
 
 @router.callback_query(F.data.startswith("view_provider_models_"))
 async def view_provider_model_choices(callback: CallbackQuery, state: FSMContext | None = None):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     provider = canonical_provider_name(callback.data.replace("view_provider_models_", "", 1))
     channel = "transcription" if provider == PROVIDER_DEEPGRAM else "chat"
     if provider == PROVIDER_PERPLEXITY:
@@ -9438,6 +9550,9 @@ async def view_perplexity_models(callback: CallbackQuery, state: FSMContext | No
 
 @router.callback_query(F.data.startswith("set_key_") | F.data.startswith("set_model_"))
 async def process_selection(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
     parts = callback.data.split("_")
     action_type = parts[0]
     provider = parts[2] if action_type == "set" and len(parts) > 2 else parts[-1]
@@ -9447,6 +9562,7 @@ async def process_selection(callback: CallbackQuery, state: FSMContext, bot: Bot
         await state.set_state(AdminStates.set_api_key)
         await state.update_data(provider=provider)
         await callback.message.edit_text(prompt_text, reply_markup=kb.back_to_previous_menu("admin_ai_keys"))
+        await callback.answer()
         return
 
     if action_type == "set" and parts[1] == "model":
@@ -13328,7 +13444,7 @@ async def cancel_handler(callback: CallbackQuery, state: FSMContext):
     elif target_menu_callback_data == "admin_ai_common":
         await open_ai_common_settings(callback)
     elif target_menu_callback_data == "admin_ai_audio":
-        await open_audio_settings(callback)
+        await open_audio_settings(callback, answer=False)
     elif target_menu_callback_data == "admin_ai_vision":
         await open_vision_settings(callback)
     elif target_menu_callback_data == "admin_ai_image_generation":
@@ -21823,6 +21939,20 @@ async def _create_robokassa_invoice_impl(callback: CallbackQuery, state: FSMCont
 
 @router.message(F.voice, StateFilter(None))
 async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
+    from audio_transcription import (
+        TELEGRAM_MAX_FILE_BYTES,
+        TranscriptionUserError,
+        format_bytes_mb,
+        format_duration_minutes,
+        get_transcription_api_key,
+        normalize_transcription_provider,
+        resolve_configured_transcription_model,
+        resolve_transcription_duration_limit,
+        split_plain_text_for_html_italic,
+        validate_audio_limits,
+    )
+    from provider_models import ALL_TRANSCRIPTION_PROVIDERS, ensure_model_available
+
     user_id = message.from_user.id
     locale = await _get_user_locale(user_id)
 
@@ -21836,185 +21966,53 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
     thinking_msg = None
     transcription_msg = None
     tracked_task = _enter_active_telegram_ai_task()
+
+    async def _deliver_voice_error(text: str) -> None:
+        nonlocal thinking_msg
+        if thinking_msg is not None:
+            try:
+                await thinking_msg.edit_text(text)
+                thinking_msg = None
+                return
+            except Exception:
+                _schedule_ai_processing_message_cleanup(
+                    thinking_msg,
+                    user_id=user_id,
+                    context="handle_voice_message.error_edit_fallback",
+                )
+                thinking_msg = None
+        await message.answer(text)
+
     try:
         if tracked_task is None:
             return
         async with async_session_maker() as session:
             ai_config = await session.get(AIConfig, 1)
-            if not ai_config:
-                ai_config = AIConfig()
 
-            max_duration_sec = ai_config.max_voice_duration_sec
-            transcription_provider = ai_config.transcription_provider
+            provider = normalize_transcription_provider(
+                getattr(ai_config, "transcription_provider", None) if ai_config else None
+            )
+            max_duration_sec = resolve_transcription_duration_limit(ai_config)
 
-        if transcription_provider == 'None':
-            await message.answer(
-                translate(
-                    "ui.voice.disabled",
-                    locale,
-                    fallback="Извините, но распознавание голосовых сообщений в данный момент отключено администратором.",
+            if provider is None:
+                await message.answer(
+                    translate(
+                        "ui.voice.disabled",
+                        locale,
+                        fallback="Извините, но распознавание голосовых сообщений в данный момент отключено администратором.",
+                    )
                 )
-            )
-            return
-
-        if message.voice.duration > max_duration_sec:
-            max_duration_minutes = max_duration_sec / 60
-            if max_duration_minutes.is_integer():
-                minutes_str = f"{int(max_duration_minutes)}"
-            else:
-                minutes_str = f"{max_duration_minutes:.1f}"
-
-            await message.answer(
-                translate(
-                    "ui.voice.too_long",
-                    locale,
-                    fallback="К сожалению, слишком длинное голосовое сообщение ({duration} сек.).\nПопробуйте ещё раз, максимум до {minutes} минут(ы).",
-                ).format(duration=message.voice.duration, minutes=minutes_str)
-            )
-            return
-
-        thinking_msg = await message.answer(
-            translate("ui.voice.processing", locale, fallback="🤖 Распознаю ваше голосовое сообщение...")
-        )
-
-        try:
-            file_info = await bot.get_file(message.voice.file_id)
-            file_bytes_io = await bot.download_file(file_info.file_path)
-            file_bytes = file_bytes_io.read()
-
-            filename = f"{message.voice.file_id}.ogg"
-
-            prompt_text = await transcribe_voice_message(file_bytes, filename)
-
-            if prompt_text.startswith("❌ Ошибка:"):
-                await thinking_msg.edit_text(prompt_text)
-                thinking_msg = None
                 return
 
-            try:
-                escaped_prompt = html.escape(prompt_text)
-                chunks = split_message(escaped_prompt, 4000)
-                italicized_chunks = [f"<i>{chunk}</i>" for chunk in chunks]
-
-                first_chunk_to_send = italicized_chunks[0]
-                if len(first_chunk_to_send) > 4096:
-                    first_chunk_to_send = f"<i>{chunks[0][:4000]}</i>"
-
-                await thinking_msg.edit_text(first_chunk_to_send)
-                transcription_msg = thinking_msg
-                thinking_msg = None
-
-                if len(italicized_chunks) > 1:
-                    for chunk in italicized_chunks[1:]:
-                        await _safe_send_html(
-                            lambda text, pm: message.answer(text, parse_mode=pm),
-                            chunk,
-                        )
-                        await asyncio.sleep(0.3)
-
-            except TelegramBadRequest as e:
-                if thinking_msg is not None:
-                    _schedule_ai_processing_message_cleanup(
-                        thinking_msg,
-                        user_id=user_id,
-                        context="handle_voice_message.transcription_edit_fallback",
-                    )
-                    thinking_msg = None
-                logging.warning(f"Failed to edit transcription text: {e}. Sending as new messages.")
-                escaped_prompt = html.escape(prompt_text)
-                chunks = split_message(escaped_prompt, 4000)
-                italicized_chunks = [f"<i>{chunk}</i>" for chunk in chunks]
-
-                for chunk in italicized_chunks:
-                    await _safe_send_html(
-                        lambda text, pm: message.answer(text, parse_mode=pm),
-                        chunk,
-                    )
-                    await asyncio.sleep(0.3)
-
-        except InsufficientBalanceError as e:
-            provider, model = _resolve_ai_provider_model(ai_config, "transcription")
-            await _report_ai_failure(
-                bot,
-                title="Критическая ошибка API транскрибации",
-                user=message.from_user,
-                provider=provider,
-                model=model,
-                stage="voice_transcription_balance",
-                details=str(e),
-                extra={"duration_sec": message.voice.duration},
-                exception=e,
-                include_traceback=False,
-            )
-            balance_error_text = translate(
-                "ui.voice.balance_error",
-                locale,
-                fallback="К сожалению, сервис транскрибации временно недоступен из-за технической проблемы. Мы уже работаем над ее решением.",
-            )
-            if thinking_msg is not None:
-                await thinking_msg.edit_text(balance_error_text)
-                thinking_msg = None
-            else:
-                await message.answer(balance_error_text)
-            return
-        except AIServiceError as e:
-            provider, model = _resolve_ai_provider_model(ai_config, "transcription")
-            await _report_ai_failure(
-                bot,
-                title="Сбой транскрибации",
-                user=message.from_user,
-                provider=provider,
-                model=model,
-                stage="voice_transcription",
-                details=str(e),
-                extra={"duration_sec": message.voice.duration},
-                exception=e,
-                include_traceback=False,
-            )
-            unavailable_text = await _resolve_user_system_text(
-                user_id,
-                "ui.ai.service_unavailable",
-                locale,
-                fallback="К сожалению, сервис временно недоступен из-за технической проблемы.",
-            )
-            if thinking_msg is not None:
-                await thinking_msg.edit_text(unavailable_text)
-                thinking_msg = None
-            else:
-                await message.answer(unavailable_text)
-            return
-        except Exception as e:
-            provider, model = _resolve_ai_provider_model(ai_config, "transcription")
-            await _report_ai_failure(
-                bot,
-                title="Непредвиденная ошибка обработки голосового",
-                user=message.from_user,
-                provider=provider,
-                model=model,
-                stage="voice_handler_unexpected",
-                details=str(e),
-                extra={"duration_sec": message.voice.duration},
-                exception=e,
-                include_traceback=False,
-            )
-            unexpected_text = translate(
-                "ui.voice.unexpected_error",
-                locale,
-                fallback="Произошла непредвиденная ошибка при обработке аудио. Попробуйте ещё раз через несколько минут.",
-            )
-            if thinking_msg is not None:
-                await thinking_msg.edit_text(unexpected_text)
-                thinking_msg = None
-            else:
-                await message.answer(unexpected_text)
-            return
-
-        async with async_session_maker() as session:
             user = await session.get(User, user_id, options=[selectinload(User.subscription)])
-
+            is_user_admin = await is_admin(user_id)
             if not user:
-                user = User(id=user_id, username=message.from_user.username, first_name=message.from_user.full_name,
-                            is_admin=await is_admin(user_id))
+                user = User(
+                    id=user_id,
+                    username=message.from_user.username,
+                    first_name=message.from_user.full_name,
+                    is_admin=is_user_admin,
+                )
                 session.add(user)
                 await session.flush()
             else:
@@ -22028,16 +22026,8 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
             sub_config = await session.get(SubscriptionConfig, 1)
             subscriptions_active = sub_config.subscriptions_enabled if sub_config else True
 
-            is_user_admin = await is_admin(user_id)
             if not is_user_admin and subscriptions_active:
                 if not user.subscription or user.subscription.end_date < datetime.utcnow():
-                    if transcription_msg is not None:
-                        _schedule_ai_processing_message_cleanup(
-                            transcription_msg,
-                            user_id=user_id,
-                            context="handle_voice_message.subscription_required",
-                        )
-                        transcription_msg = None
                     await message.answer(
                         await resolve_system_text(
                             session,
@@ -22054,31 +22044,229 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                                 ),
                                 callback_data="show_subscription_info_from_chat",
                             )]
-                        ])
+                        ]),
                     )
                     return
 
-            if await _request_profile_onboarding_if_needed(message, state, user, bot, initial_prompt=prompt_text):
+            if await _request_profile_onboarding_if_needed(message, state, user, bot, initial_prompt=None):
                 return
 
             if not user.accepted_disclaimer:
                 disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
-
                 if disclaimer_content.get('is_visible', True):
                     await state.set_state(UserStates.awaiting_disclaimer_acceptance)
-                    await state.update_data(initial_prompt=prompt_text)
+                    await state.update_data(initial_prompt=None)
                     text_to_send = _localized_disclaimer_text(disclaimer_content, locale)
+                    resend_note = "\n\n<i>После принятия дисклеймера отправьте голосовое сообщение повторно.</i>"
                     await message.answer(
-                        text_to_send,
+                        f"{text_to_send}{resend_note}",
                         reply_markup=kb.confirm_disclaimer_keyboard(await _get_user_locale(user_id)),
                     )
                     return
-                else:
-                    stmt = update(User).where(User.id == user_id).values(accepted_disclaimer=True)
-                    await session.execute(stmt)
-                    await session.commit()
+                stmt = update(User).where(User.id == user_id).values(accepted_disclaimer=True)
+                await session.execute(stmt)
+                await session.commit()
 
-            await process_user_prompt(message, user_id, prompt_text, bot, state)
+        voice_file_size = getattr(message.voice, "file_size", None)
+        try:
+            validate_audio_limits(
+                provider=provider,
+                platform="telegram",
+                file_size_bytes=voice_file_size,
+                duration_sec=message.voice.duration,
+                max_duration_sec=max_duration_sec,
+            )
+        except TranscriptionUserError as exc:
+            if exc.code == "duration_too_long" and exc.details.get("source") == "admin":
+                await message.answer(
+                    translate(
+                        "ui.voice.too_long",
+                        locale,
+                        fallback="К сожалению, слишком длинное голосовое сообщение ({duration} сек.).\nПопробуйте ещё раз, максимум до {minutes} минут(ы).",
+                    ).format(duration=message.voice.duration, minutes=format_duration_minutes(max_duration_sec))
+                )
+            else:
+                await message.answer(exc.user_message)
+            return
+
+        configured_model = resolve_configured_transcription_model(ai_config, provider) or ""
+        config_error_msg: str | None = None
+        if provider not in ALL_TRANSCRIPTION_PROVIDERS:
+            config_error_msg = f"Неизвестный провайдер транскрибации: {provider}"
+        elif not get_transcription_api_key(ai_config, provider):
+            config_error_msg = f"API ключ для {provider} (для транскрибации) не установлен администратором."
+        else:
+            try:
+                ensure_model_available(provider, configured_model, channel="transcription")
+            except ModelUnavailableError as exc:
+                config_error_msg = str(exc)
+
+        if config_error_msg is not None:
+            await _report_ai_failure(
+                bot,
+                title="Сбой конфигурации транскрибации",
+                user=message.from_user,
+                provider=provider,
+                model=configured_model or None,
+                stage="voice_transcription",
+                details=config_error_msg,
+                extra={"duration_sec": message.voice.duration},
+                include_traceback=False,
+            )
+            unavailable_text = await _resolve_user_system_text(
+                user_id,
+                "ui.ai.service_unavailable",
+                locale,
+                fallback="К сожалению, сервис временно недоступен из-за технической проблемы.",
+            )
+            await message.answer(unavailable_text)
+            return
+
+        thinking_msg = await message.answer(
+            translate("ui.voice.processing", locale, fallback="🤖 Распознаю ваше голосовое сообщение...")
+        )
+
+        try:
+            try:
+                file_info = await bot.get_file(message.voice.file_id)
+            except TelegramBadRequest as exc:
+                if "file is too big" in str(exc).lower():
+                    raise TranscriptionUserError(
+                        "file_too_large",
+                        f"Аудиофайл слишком большой. Telegram позволяет скачивать файлы размером до {format_bytes_mb(TELEGRAM_MAX_FILE_BYTES)}.",
+                    ) from exc
+                raise
+
+            file_info_size = getattr(file_info, "file_size", None)
+            if file_info_size is not None:
+                validate_audio_limits(
+                    provider=provider,
+                    platform="telegram",
+                    file_size_bytes=file_info_size,
+                    duration_sec=message.voice.duration,
+                    max_duration_sec=max_duration_sec,
+                )
+
+            file_bytes_io = await bot.download_file(file_info.file_path)
+            file_bytes = file_bytes_io.read() if hasattr(file_bytes_io, "read") else bytes(file_bytes_io or b"")
+            validate_audio_limits(
+                provider=provider,
+                platform="telegram",
+                file_size_bytes=len(file_bytes),
+                duration_sec=message.voice.duration,
+                max_duration_sec=max_duration_sec,
+            )
+
+            filename = f"{message.voice.file_id}.ogg"
+            prompt_text = await transcribe_voice_message(
+                file_bytes,
+                filename,
+                user_id=user_id,
+                duration_sec=message.voice.duration,
+            )
+            italicized_chunks = split_plain_text_for_html_italic(prompt_text, max_len=4000)
+            if not italicized_chunks:
+                await _deliver_voice_error("Не удалось распознать речь в голосовом сообщении. Попробуйте записать ещё раз.")
+                return
+            prompt_text = prompt_text.strip()
+
+            try:
+                await thinking_msg.edit_text(italicized_chunks[0], parse_mode="HTML")
+                transcription_msg = thinking_msg
+                thinking_msg = None
+
+                for chunk in italicized_chunks[1:]:
+                    await _safe_send_html(
+                        lambda text, pm: message.answer(text, parse_mode=pm),
+                        chunk,
+                    )
+                    await asyncio.sleep(0.3)
+
+            except TelegramBadRequest as e:
+                if thinking_msg is not None:
+                    _schedule_ai_processing_message_cleanup(
+                        thinking_msg,
+                        user_id=user_id,
+                        context="handle_voice_message.transcription_edit_fallback",
+                    )
+                    thinking_msg = None
+                logging.warning(f"Failed to edit transcription text: {e}. Sending as new messages.")
+                for chunk in italicized_chunks:
+                    await _safe_send_html(
+                        lambda text, pm: message.answer(text, parse_mode=pm),
+                        chunk,
+                    )
+                    await asyncio.sleep(0.3)
+
+        except TranscriptionUserError as e:
+            await _deliver_voice_error(e.user_message)
+            return
+        except InsufficientBalanceError as e:
+            rep_provider, rep_model = _resolve_ai_provider_model(ai_config, "transcription")
+            await _report_ai_failure(
+                bot,
+                title="Критическая ошибка API транскрибации",
+                user=message.from_user,
+                provider=rep_provider,
+                model=rep_model,
+                stage="voice_transcription_balance",
+                details=str(e),
+                extra={"duration_sec": message.voice.duration},
+                exception=e,
+                include_traceback=False,
+            )
+            balance_error_text = translate(
+                "ui.voice.balance_error",
+                locale,
+                fallback="К сожалению, сервис транскрибации временно недоступен из-за технической проблемы. Мы уже работаем над ее решением.",
+            )
+            await _deliver_voice_error(balance_error_text)
+            return
+        except AIServiceError as e:
+            rep_provider, rep_model = _resolve_ai_provider_model(ai_config, "transcription")
+            await _report_ai_failure(
+                bot,
+                title="Сбой транскрибации",
+                user=message.from_user,
+                provider=rep_provider,
+                model=rep_model,
+                stage="voice_transcription",
+                details=str(e),
+                extra={"duration_sec": message.voice.duration},
+                exception=e,
+                include_traceback=False,
+            )
+            unavailable_text = await _resolve_user_system_text(
+                user_id,
+                "ui.ai.service_unavailable",
+                locale,
+                fallback="К сожалению, сервис временно недоступен из-за технической проблемы.",
+            )
+            await _deliver_voice_error(unavailable_text)
+            return
+        except Exception as e:
+            rep_provider, rep_model = _resolve_ai_provider_model(ai_config, "transcription")
+            await _report_ai_failure(
+                bot,
+                title="Непредвиденная ошибка обработки голосового",
+                user=message.from_user,
+                provider=rep_provider,
+                model=rep_model,
+                stage="voice_handler_unexpected",
+                details=str(e),
+                extra={"duration_sec": message.voice.duration},
+                exception=e,
+                include_traceback=False,
+            )
+            unexpected_text = translate(
+                "ui.voice.unexpected_error",
+                locale,
+                fallback="Произошла непредвиденная ошибка при обработке аудио. Попробуйте ещё раз через несколько минут.",
+            )
+            await _deliver_voice_error(unexpected_text)
+            return
+
+        await process_user_prompt(message, user_id, prompt_text, bot, state)
     finally:
         if thinking_msg is not None:
             _schedule_ai_processing_message_cleanup(
@@ -22087,65 +22275,79 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                 context="handle_voice_message.finally",
             )
             thinking_msg = None
+        _ = transcription_msg
         _exit_active_telegram_ai_task(tracked_task)
         single_flight.release(lease)
 
 
 @router.callback_query(F.data == "set_audio_limit")
 async def set_audio_limit_start(callback: CallbackQuery, state: FSMContext):
+    if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
+        await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
+        return
+    from audio_transcription import format_duration_minutes, resolve_transcription_duration_limit
+
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
-        current_limit = config.max_voice_duration_sec if config else 180
+    current_limit = resolve_transcription_duration_limit(config)
 
     await state.set_state(AdminStates.set_voice_limit)
     await state.update_data(message_id_to_edit=callback.message.message_id)
 
-    current_limit_min = current_limit / 60
-    if current_limit_min.is_integer():
-        minutes_str = f"{int(current_limit_min)}"
-    else:
-        minutes_str = f"{current_limit_min:.1f}"
-
     await callback.message.edit_text(
         f"⏱️ <b>Лимит длительности аудио</b>\n\n"
-        f"Текущий лимит: <b>{current_limit} сек.</b> ({minutes_str} мин.)\n\n"
-        f"Введите новое значение в секундах (например, `180` для 3 минут):",
-        reply_markup=kb.back_to_previous_menu("admin_ai_audio")
+        f"Текущий лимит: <b>{current_limit} сек.</b> ({format_duration_minutes(current_limit)} мин.)\n\n"
+        f"Введите новое значение в секундах (целое число не меньше 1, например, <code>180</code> для 3 минут):",
+        reply_markup=kb.back_to_previous_menu("admin_ai_audio"),
+        parse_mode="HTML",
     )
+    await callback.answer()
 
 
 @router.message(AdminStates.set_voice_limit, F.text)
 async def process_audio_limit(message: Message, state: FSMContext, bot: Bot):
-    try:
-        new_limit_sec = int(message.text)
-        if new_limit_sec <= 0:
-            raise ValueError("Limit must be positive")
+    if not getattr(message, "from_user", None) or not await is_admin(message.from_user.id):
+        await state.clear()
+        return
+    from audio_transcription import MIN_VOICE_DURATION_LIMIT_SEC
 
+    try:
+        new_limit_sec = int((message.text or "").strip())
+        if new_limit_sec < MIN_VOICE_DURATION_LIMIT_SEC:
+            raise ValueError("Limit must be positive")
     except ValueError:
-        await message.delete()
-        temp_msg = await message.answer("❌ Ошибка: Введите корректное целое число (например, `180`).")
+        try:
+            await message.delete()
+        except TelegramBadRequest:
+            pass
+        temp_msg = await message.answer(
+            "❌ Ошибка: Введите корректное целое число не меньше 1 (например, <code>180</code>).",
+            parse_mode="HTML",
+        )
         await delete_message_after_delay(temp_msg, 4)
         return
 
     data = await state.get_data()
     message_id_to_edit = data.get('message_id_to_edit')
 
-    transcription_provider = 'OpenAI'
-    config = None
     async with async_session_maker() as session:
-        stmt = update(AIConfig).where(AIConfig.id == 1).values(max_voice_duration_sec=new_limit_sec)
-        await session.execute(stmt)
+        config = await session.get(AIConfig, 1)
+        if config is None:
+            config = AIConfig(id=1, max_voice_duration_sec=new_limit_sec)
+            session.add(config)
+        else:
+            config.max_voice_duration_sec = new_limit_sec
         await session.commit()
 
-        config = await session.get(AIConfig, 1)
-        if config:
-            transcription_provider = config.transcription_provider
-
     await state.clear()
-    await message.delete()
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
 
     if message_id_to_edit:
         message_proxy = SimpleNamespace(
+            from_user=message.from_user,
             message=SimpleNamespace(
                 chat=message.chat,
                 message_id=message_id_to_edit,
@@ -22155,9 +22357,12 @@ async def process_audio_limit(message: Message, state: FSMContext, bot: Bot):
                     text=text,
                     **kwargs,
                 ),
-            )
+            ),
         )
-        await open_audio_settings(message_proxy)
+        try:
+            await open_audio_settings(message_proxy, answer=False)
+        except TelegramBadRequest:
+            pass
 
     temp_msg = await message.answer(f"✅ Лимит аудио обновлен: {new_limit_sec} сек.")
     await delete_message_after_delay(temp_msg, 3)
