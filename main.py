@@ -11,6 +11,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from aiogram.client.default import DefaultBotProperties
 
 from config import BOT_TOKEN, OWNER_IDS
+import handlers
 from handlers import router
 from automation_admin import router as automation_admin_router
 from admin_content_authoring import router as content_authoring_router
@@ -192,6 +193,7 @@ def setup_scheduler(
 
 async def on_startup(bot: Bot, dispatcher: Dispatcher):
     logging.info("Configuring startup...")
+    handlers.reset_telegram_ai_runtime_shutdown()
     try:
         from notification_routing import validate_process_notification_configuration_async
         is_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST"))
@@ -399,6 +401,8 @@ async def on_shutdown(bot: Bot, dispatcher: Dispatcher):
     scheduler = dispatcher.get('_scheduler')
     if scheduler is not None and scheduler.running:
         scheduler.shutdown(wait=False)
+
+    await handlers.shutdown_telegram_ai_runtime()
 
     max_followup_client = dispatcher.get("_followup_max_client")
     set_runtime_max_client(None)

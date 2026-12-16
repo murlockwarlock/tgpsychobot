@@ -4343,6 +4343,7 @@ async def create_web_app() -> web.Application:
             await asyncio.sleep(30)
 
     async def on_startup(app: web.Application) -> None:
+        common.reopen_message_cleanups()
         app["cert_recovery_task"] = asyncio.create_task(_cert_recovery_loop())
         if settings.use_polling:
             app["polling_task"] = asyncio.create_task(polling_loop(bot_app, client, background_tasks))
@@ -4351,6 +4352,7 @@ async def create_web_app() -> web.Application:
             max_log.info("MAX webhook app started path=%s", settings.webhook_path)
 
     async def on_shutdown(app: web.Application) -> None:
+        common.begin_message_cleanup_shutdown()
         polling_task = app.get("polling_task")
         cert_recovery_task = app.get("cert_recovery_task")
         background_tasks: set[asyncio.Task[None]] = app.get("background_tasks", set())
@@ -4371,6 +4373,7 @@ async def create_web_app() -> web.Application:
             for bg_task in remaining_tasks:
                 bg_task.cancel()
             await asyncio.gather(*remaining_tasks, return_exceptions=True)
+        await common.cancel_pending_message_cleanups(close=True)
         await client.__aexit__(None, None, None)
         max_log.info("MAX application shutdown completed")
 

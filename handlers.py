@@ -34,6 +34,7 @@ import threading
 import zipfile
 from pathlib import Path
 import time
+import weakref
 from typing import Any
 from collections import OrderedDict, deque
 import secrets
@@ -99,6 +100,11 @@ from ai_integration import (
     _get_kie_base_url,
 )
 from error_reporting import classify_ai_error, exception_summary, notify_admins_about_error, sanitize_secret_values
+from message_cleanup import (
+    BackgroundCleanupTracker,
+    DEFAULT_MESSAGE_CLEANUP_TIMEOUT_SEC,
+    is_benign_delete_error,
+)
 from effective_subscription import is_active_subscription, load_active_subscription
 from subscription_notifications import is_trial_expiring_subscription
 from time_helpers import format_msk
@@ -1847,16 +1853,230 @@ async def _send_ai_processing_message(
         return None
 
 
+AI_PROCESSING_MESSAGE_CLEANUP_TIMEOUT_SEC = DEFAULT_MESSAGE_CLEANUP_TIMEOUT_SEC
+_message_cleanup_tracker = BackgroundCleanupTracker("telegram", logger=logging.getLogger(__name__))
+_telegram_runtime_closing_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+_active_telegram_ai_tasks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[asyncio.Task[Any], int]
+] = weakref.WeakKeyDictionary()
+_TRACKED_NO_TASK = object()
+
+
 async def _delete_ai_processing_message(processing_message) -> None:
     if processing_message is None:
         return
     delete = getattr(processing_message, "delete", None)
     if not callable(delete):
         return
+    chat_id = getattr(getattr(processing_message, "chat", None), "id", None)
+    message_id = getattr(processing_message, "message_id", None)
     try:
         await delete()
     except Exception as exc:
-        logging.warning("Failed to delete AI processing message: %s", exc)
+        if is_benign_delete_error(exc):
+            logging.info(
+                "Ignored benign delete error for AI processing message chat_id=%s message_id=%s: %s: %s",
+                chat_id,
+                message_id,
+                type(exc).__name__,
+                exception_summary(exc),
+            )
+        else:
+            logging.warning(
+                "Failed to delete AI processing message chat_id=%s message_id=%s: %s: %s",
+                chat_id,
+                message_id,
+                type(exc).__name__,
+                exception_summary(exc),
+            )
+
+
+def _schedule_ai_processing_message_cleanup(
+    processing_message,
+    *,
+    bot=None,
+    chat_id: int | None = None,
+    user_id: int | None = None,
+    context: str = "",
+    timeout: float | None = None,
+):
+    if processing_message is None:
+        return None
+    message_id = getattr(processing_message, "message_id", None)
+    resolved_chat_id = chat_id
+    if resolved_chat_id is None:
+        resolved_chat_id = getattr(getattr(processing_message, "chat", None), "id", None)
+    owner = bot if bot is not None else (getattr(processing_message, "bot", None) or processing_message)
+
+    use_bot_delete = bot is not None and resolved_chat_id is not None and message_id is not None
+    if use_bot_delete:
+        target_bot = bot
+        target_chat_id = resolved_chat_id
+        target_message_id = message_id
+
+        async def _op() -> None:
+            _keep_owner = owner  # noqa: F841
+            await target_bot.delete_message(chat_id=target_chat_id, message_id=target_message_id)
+    else:
+        target_message = processing_message
+
+        async def _op() -> None:
+            _keep_owner = owner  # noqa: F841
+            await _delete_ai_processing_message(target_message)
+
+    dedup_key = None
+    if isinstance(message_id, (int, str)) and not isinstance(message_id, bool):
+        chat_key = (
+            resolved_chat_id
+            if isinstance(resolved_chat_id, (int, str)) and not isinstance(resolved_chat_id, bool)
+            else None
+        )
+        dedup_key = (id(owner), chat_key, message_id)
+
+    label_parts = [
+        part
+        for part in (
+            context or None,
+            f"user_id={user_id}" if user_id is not None else None,
+            f"chat_id={resolved_chat_id}" if resolved_chat_id is not None else None,
+            f"message_id={message_id}" if message_id is not None else None,
+        )
+        if part
+    ]
+    effective_timeout = AI_PROCESSING_MESSAGE_CLEANUP_TIMEOUT_SEC if timeout is None else timeout
+    return _message_cleanup_tracker.schedule(
+        _op,
+        label=" ".join(label_parts) or "processing_message",
+        timeout=effective_timeout,
+        dedup_key=dedup_key,
+    )
+
+
+def pending_message_cleanup_count() -> int:
+    return _message_cleanup_tracker.pending_count()
+
+
+async def wait_pending_message_cleanups(timeout: float = 5.0) -> None:
+    await _message_cleanup_tracker.wait_all(timeout=timeout)
+
+
+async def cancel_pending_message_cleanups(timeout: float = 5.0, *, close: bool = False) -> int:
+    return await _message_cleanup_tracker.cancel_pending(timeout=timeout, close=close)
+
+
+def _telegram_runtime_is_closing() -> bool:
+    try:
+        return asyncio.get_running_loop() in _telegram_runtime_closing_loops
+    except RuntimeError:
+        return False
+
+
+def _enter_active_telegram_ai_task():
+    """Register the current asyncio task for shutdown draining, or return None if shutting down."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if loop in _telegram_runtime_closing_loops:
+        return None
+    current_task = asyncio.current_task()
+    if current_task is None:
+        return _TRACKED_NO_TASK
+    tasks = _active_telegram_ai_tasks.setdefault(loop, {})
+    tasks[current_task] = tasks.get(current_task, 0) + 1
+    return (loop, current_task)
+
+
+def _exit_active_telegram_ai_task(token) -> None:
+    if token is None or token is _TRACKED_NO_TASK:
+        return
+    loop, current_task = token
+    tasks = _active_telegram_ai_tasks.get(loop)
+    if tasks is None:
+        return
+    remaining = tasks.get(current_task, 0) - 1
+    if remaining <= 0:
+        tasks.pop(current_task, None)
+    else:
+        tasks[current_task] = remaining
+
+
+def reset_telegram_ai_runtime_shutdown() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _telegram_runtime_closing_loops.discard(loop)
+    _message_cleanup_tracker.reopen(loop)
+
+
+async def shutdown_telegram_ai_runtime(timeout: float = 5.0) -> None:
+    """Stop new Telegram AI scheduling, drain active user/recovery tasks, then cancel pending cleanups."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _telegram_runtime_closing_loops.add(loop)
+    _message_cleanup_tracker.begin_shutdown(loop)
+
+    total_timeout = max(0.0, float(timeout))
+    deadline = time.monotonic() + total_timeout
+    current_task = asyncio.current_task()
+    for _ in range(5):
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        seen: set[int] = set()
+        active_tasks = _active_telegram_ai_tasks.get(loop)
+        candidates = list(user_processing_tasks.values()) + (list(active_tasks.keys()) if active_tasks else [])
+        for task in candidates:
+            if (
+                task is not None
+                and task is not current_task
+                and id(task) not in seen
+                and task.get_loop() is loop
+                and not task.done()
+            ):
+                seen.add(id(task))
+                tasks_to_cancel.append(task)
+        if not tasks_to_cancel:
+            break
+        for task in tasks_to_cancel:
+            task.cancel()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logging.warning(
+                "Timed out cancelling %s active Telegram AI/recovery task(s) during shutdown",
+                len(tasks_to_cancel),
+            )
+            break
+        done, still_pending = await asyncio.wait(tasks_to_cancel, timeout=remaining)
+        for done_task in done:
+            if not done_task.cancelled():
+                try:
+                    done_task.exception()
+                except BaseException:
+                    pass
+        if still_pending:
+            logging.warning(
+                "Timed out cancelling %s active Telegram AI/recovery task(s) during shutdown",
+                len(still_pending),
+            )
+            break
+
+    for uid in list(user_message_buffer_leases.keys()):
+        lease = user_message_buffer_leases.pop(uid, None)
+        if lease is not None:
+            single_flight.release(lease)
+    for uid in list(user_processing_tasks.keys()):
+        task = user_processing_tasks.get(uid)
+        if task is None or (task.get_loop() is loop and task.done()):
+            user_processing_tasks.pop(uid, None)
+    user_message_buffers.clear()
+    user_message_buffer_event_ids.clear()
+    user_isolated_turn_queues.clear()
+
+    remaining_cleanup = max(0.0, deadline - time.monotonic())
+    cleanup_timeout = max(remaining_cleanup, min(1.0, total_timeout))
+    await cancel_pending_message_cleanups(timeout=cleanup_timeout, close=True)
 
 
 async def _cancel_task(task: asyncio.Task | None) -> None:
@@ -3190,54 +3410,62 @@ async def process_pending_telegram_certificate_continuations(
     limit: int = 20,
 ) -> int:
     """Reconcile expired Telegram receipt leases and recover unstarted post-issuance work."""
-    try:
-        await reconcile_stuck_receipts(async_session_maker, platform="telegram")
-    except Exception:
-        log.exception("Telegram receipt reconciliation failed")
-
-    try:
-        items = await find_due_pending_receipts(
-            async_session_maker,
-            platform="telegram",
-            grace_seconds=grace_seconds,
-            limit=limit,
-        )
-    except Exception:
-        log.exception("Failed to query due Telegram template receipts")
+    tracked_task = _enter_active_telegram_ai_task()
+    if tracked_task is None:
         return 0
-
-    processed = 0
-    for item in items:
-        active_task = user_processing_tasks.get(item.user_id)
-        if active_task is not None and not active_task.done():
-            continue
-        lease = single_flight.try_claim("telegram", item.user_id)
-        if lease is None:
-            continue
+    try:
         try:
-            if item.needs_event:
-                ev_res = await record_issuance_event_and_data(
-                    async_session_maker,
-                    item.receipt_id,
-                    user_id=item.user_id,
-                )
-                if ev_res.event_names:
-                    await _process_pending_automation_events_best_effort(bot, item.user_id)
-                if not ev_res.recorded or not ev_res.scope_current:
-                    processed += 1
-                    continue
-            if item.needs_continuation:
-                await _run_telegram_certificate_continuation(bot, item.user_id, item.receipt_id)
-                processed += 1
+            await reconcile_stuck_receipts(async_session_maker, platform="telegram")
         except Exception:
-            log.exception(
-                "Telegram template receipt recovery failed receipt_id=%s user_id=%s",
-                item.receipt_id,
-                item.user_id,
+            log.exception("Telegram receipt reconciliation failed")
+
+        try:
+            items = await find_due_pending_receipts(
+                async_session_maker,
+                platform="telegram",
+                grace_seconds=grace_seconds,
+                limit=limit,
             )
-        finally:
-            single_flight.release(lease)
-    return processed
+        except Exception:
+            log.exception("Failed to query due Telegram template receipts")
+            return 0
+
+        processed = 0
+        for item in items:
+            if _telegram_runtime_is_closing():
+                break
+            active_task = user_processing_tasks.get(item.user_id)
+            if active_task is not None and not active_task.done():
+                continue
+            lease = single_flight.try_claim("telegram", item.user_id)
+            if lease is None:
+                continue
+            try:
+                if item.needs_event:
+                    ev_res = await record_issuance_event_and_data(
+                        async_session_maker,
+                        item.receipt_id,
+                        user_id=item.user_id,
+                    )
+                    if ev_res.event_names:
+                        await _process_pending_automation_events_best_effort(bot, item.user_id)
+                    if not ev_res.recorded or not ev_res.scope_current:
+                        processed += 1
+                        continue
+                if item.needs_continuation:
+                    await _run_telegram_certificate_continuation(bot, item.user_id, item.receipt_id)
+                    processed += 1
+            except Exception:
+                log.exception(
+                    "Telegram template receipt recovery failed receipt_id=%s user_id=%s",
+                    item.receipt_id,
+                    item.user_id,
+                )
+            finally:
+                single_flight.release(lease)
+        return processed
+    finally:
+        _exit_active_telegram_ai_task(tracked_task)
 
 
 async def _telegram_scoped_kickoff_is_current(
@@ -3409,7 +3637,11 @@ async def process_buffered_messages(
         if is_continuation_turn and not (response_text or "").strip():
             raise AIServiceError("ИИ вернул пустой ответ")
         if is_continuation_turn and re.search(r'\bRENDER_IMG_MEDIA\b', response_text, re.I):
-            await _delete_ai_processing_message(processing_message)
+            _schedule_ai_processing_message_cleanup(
+                processing_message,
+                user_id=user_id,
+                context="process_buffered_messages.suppressed_template",
+            )
             processing_message = None
             log.warning(
                 "Suppressed unexpected RENDER_IMG_MEDIA directive during continuation turn "
@@ -3442,7 +3674,11 @@ async def process_buffered_messages(
         if media_delivery is not None:
             await _cancel_task(typing_task)
             typing_task = None
-            await _delete_ai_processing_message(processing_message)
+            _schedule_ai_processing_message_cleanup(
+                processing_message,
+                user_id=user_id,
+                context="process_buffered_messages.media_delivery",
+            )
             processing_message = None
             persisted_user_msg_id: int | None = None
             if (
@@ -3998,7 +4234,12 @@ async def process_buffered_messages(
         return KickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(e))
     finally:
         await _cancel_task(typing_task)
-        await _delete_ai_processing_message(processing_message)
+        _schedule_ai_processing_message_cleanup(
+            processing_message,
+            user_id=user_id,
+            context="process_buffered_messages.finally",
+        )
+        processing_message = None
 
 
 def _get_user_scheduling_lock(user_id: int) -> asyncio.Lock:
@@ -4026,6 +4267,14 @@ def _schedule_telegram_drain_runner_locked(
     *,
     initial_delay: float = 0.0,
 ) -> asyncio.Task | None:
+    if _telegram_runtime_is_closing():
+        leftover_lease = user_message_buffer_leases.pop(user_id, None)
+        if leftover_lease is not None:
+            single_flight.release(leftover_lease)
+        user_message_buffers.pop(user_id, None)
+        user_message_buffer_event_ids.pop(user_id, None)
+        user_isolated_turn_queues.pop(user_id, None)
+        return None
     task = user_processing_tasks.get(user_id)
     if task and not task.done():
         return task
@@ -4517,7 +4766,10 @@ async def process_response_button(callback: CallbackQuery, state: FSMContext, bo
         )
         return
 
+    tracked_task = _enter_active_telegram_ai_task()
     try:
+        if tracked_task is None:
+            return
         accepted, button_text = await _prepare_ai_button_submission(
             callback,
             bot,
@@ -4539,6 +4791,7 @@ async def process_response_button(callback: CallbackQuery, state: FSMContext, bo
             visible_user_text=button_text,
         )
     finally:
+        _exit_active_telegram_ai_task(tracked_task)
         single_flight.release(lease)
 
 
@@ -4616,6 +4869,8 @@ async def process_ai_retry(callback: CallbackQuery, state: FSMContext, bot: Bot)
             )
             return
 
+        if _telegram_runtime_is_closing():
+            return
         lease = single_flight.try_claim("telegram", user_id)
         if lease is None:
             busy = True
@@ -11376,22 +11631,39 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
     thinking_msg_can_be_edited = True
 
     async def _send_processing_error(text: str):
+        nonlocal thinking_msg, thinking_msg_can_be_edited
         if thinking_msg_can_be_edited and thinking_msg is not None:
-            await thinking_msg.edit_text(text)
-        else:
-            await bot.send_message(chat_id=user_id, text=text)
+            try:
+                await thinking_msg.edit_text(text)
+                thinking_msg = None
+                thinking_msg_can_be_edited = False
+                return
+            except Exception as edit_exc:
+                logging.warning(
+                    "Failed to edit thinking message with error: %s",
+                    exception_summary(edit_exc),
+                )
+                _schedule_ai_processing_message_cleanup(
+                    thinking_msg,
+                    user_id=user_id,
+                    context="process_user_prompt.error_edit_fallback",
+                )
+                thinking_msg = None
+                thinking_msg_can_be_edited = False
+        await bot.send_message(chat_id=user_id, text=text)
 
     ai_prompt_text = prompt_text
-    async with async_session_maker() as session:
-        ai_config = await session.get(AIConfig, 1)
-    if topic_id:
-        random_phrase = await get_random_message_by_topic(topic_id)
-        if random_phrase:
-            ai_prompt_text = (
-                f"{prompt_text}\n\n"
-                f"[СИСТЕМНАЯ ИНФОРМАЦИЯ: Для ответа используй следующий контекст или метафору (интегрируй это в ответ органично, если уместно): «{random_phrase}»]"
-            )
+    ai_config = None
     try:
+        async with async_session_maker() as session:
+            ai_config = await session.get(AIConfig, 1)
+        if topic_id:
+            random_phrase = await get_random_message_by_topic(topic_id)
+            if random_phrase:
+                ai_prompt_text = (
+                    f"{prompt_text}\n\n"
+                    f"[СИСТЕМНАЯ ИНФОРМАЦИЯ: Для ответа используй следующий контекст или метафору (интегрируй это в ответ органично, если уместно): «{random_phrase}»]"
+                )
         resp_cap = {}
         response_text = await get_ai_response(
             user_id,
@@ -11412,7 +11684,13 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             source_db_message_id=prompt_user_msg_id,
         )
         if media_delivery is not None:
-            await _delete_ai_processing_message(thinking_msg)
+            _schedule_ai_processing_message_cleanup(
+                thinking_msg,
+                user_id=user_id,
+                context="process_user_prompt.media_delivery",
+            )
+            thinking_msg = None
+            thinking_msg_can_be_edited = False
             if (
                 not media_delivery.assistant_history_persisted
                 and media_delivery.content is not None
@@ -11451,8 +11729,16 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
         if should_start_test:
             if clean_text:
                 await thinking_msg.edit_text(markdown_to_html(clean_text), parse_mode="HTML")
+                thinking_msg = None
+                thinking_msg_can_be_edited = False
             else:
-                await thinking_msg.delete()
+                _schedule_ai_processing_message_cleanup(
+                    thinking_msg,
+                    user_id=user_id,
+                    context="process_user_prompt.start_test",
+                )
+                thinking_msg = None
+                thinking_msg_can_be_edited = False
             await _start_test_from_ai_directive(bot, user_id, state)
             return
 
@@ -11468,7 +11754,12 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             before_show_imgs, after_show_imgs = _split_show_img_positions(show_imgs)
             sent_show_img_names: set[str] = set()
             if before_show_imgs:
-                await _delete_ai_processing_message(thinking_msg)
+                _schedule_ai_processing_message_cleanup(
+                    thinking_msg,
+                    user_id=user_id,
+                    context="process_user_prompt.before_show_imgs",
+                )
+                thinking_msg = None
                 thinking_msg_can_be_edited = False
             await send_show_images(
                 bot,
@@ -11510,6 +11801,8 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                             parse_mode="HTML",
                             reply_markup=response_text_markup,
                         )
+                        thinking_msg = None
+                        thinking_msg_can_be_edited = False
                     except Exception:
                         fixed_html = _fix_unclosed_html_tags(html_text)
                         try:
@@ -11518,8 +11811,16 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                                 parse_mode="HTML",
                                 reply_markup=response_text_markup,
                             )
+                            thinking_msg = None
+                            thinking_msg_can_be_edited = False
                         except Exception:
-                            await thinking_msg.delete()
+                            _schedule_ai_processing_message_cleanup(
+                                thinking_msg,
+                                user_id=user_id,
+                                context="process_user_prompt.gen_img_edit_fallback",
+                            )
+                            thinking_msg = None
+                            thinking_msg_can_be_edited = False
                             chunks = split_html_text(html_text)
                             for index, chunk in enumerate(chunks):
                                 chunk_markup = response_text_markup if index == len(chunks) - 1 else None
@@ -11538,6 +11839,8 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                         await _resolve_user_system_text(user_id, "ui.ai.choose_action", locale, fallback="Выберите действие:"),
                         reply_markup=response_text_markup,
                     )
+                    thinking_msg = None
+                    thinking_msg_can_be_edited = False
                 else:
                     await bot.send_message(
                         chat_id=user_id,
@@ -11545,7 +11848,13 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                         reply_markup=response_text_markup,
                     )
             elif thinking_msg_can_be_edited:
-                await thinking_msg.delete()
+                _schedule_ai_processing_message_cleanup(
+                    thinking_msg,
+                    user_id=user_id,
+                    context="process_user_prompt.gen_img_empty_text",
+                )
+                thinking_msg = None
+                thinking_msg_can_be_edited = False
 
             upload_task = _start_chat_action_loop(bot, user_id, "upload_photo")
             try:
@@ -11586,6 +11895,8 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                             parse_mode="HTML",
                             reply_markup=response_text_markup,
                         )
+                        thinking_msg = None
+                        thinking_msg_can_be_edited = False
                     except Exception:
                         fixed_html = _fix_unclosed_html_tags(html_response)
                         try:
@@ -11594,8 +11905,16 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                                 parse_mode="HTML",
                                 reply_markup=response_text_markup,
                             )
+                            thinking_msg = None
+                            thinking_msg_can_be_edited = False
                         except Exception:
-                            await thinking_msg.delete()
+                            _schedule_ai_processing_message_cleanup(
+                                thinking_msg,
+                                user_id=user_id,
+                                context="process_user_prompt.edit_fallback",
+                            )
+                            thinking_msg = None
+                            thinking_msg_can_be_edited = False
                             chunks = split_html_text(html_response, 4000)
                             for index, chunk in enumerate(chunks):
                                 chunk_markup = response_text_markup if index == len(chunks) - 1 else None
@@ -11614,6 +11933,8 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                         await _resolve_user_system_text(user_id, "ui.ai.choose_action", locale, fallback="Выберите действие:"),
                         reply_markup=response_text_markup,
                     )
+                    thinking_msg = None
+                    thinking_msg_can_be_edited = False
                 else:
                     await bot.send_message(
                         chat_id=user_id,
@@ -11621,7 +11942,13 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                         reply_markup=response_text_markup,
                     )
             elif thinking_msg_can_be_edited:
-                await thinking_msg.delete()
+                _schedule_ai_processing_message_cleanup(
+                    thinking_msg,
+                    user_id=user_id,
+                    context="process_user_prompt.empty_text",
+                )
+                thinking_msg = None
+                thinking_msg_can_be_edited = False
 
         async with async_session_maker() as session:
             media_scope = await load_media_scope(session, topic_id, include_media_ids=False)
@@ -11889,6 +12216,15 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                 fallback="Произошла непредвиденная ошибка. Пожалуйста, попробуйте позже.",
             )
         )
+    finally:
+        if thinking_msg is not None and thinking_msg_can_be_edited:
+            _schedule_ai_processing_message_cleanup(
+                thinking_msg,
+                user_id=user_id,
+                context="process_user_prompt.finally",
+            )
+            thinking_msg = None
+            thinking_msg_can_be_edited = False
 
 
 @router.callback_query(F.data == "disclaimer_accepted", UserStates.awaiting_disclaimer_acceptance)
@@ -12014,9 +12350,13 @@ async def disclaimer_accepted_handler(callback: CallbackQuery, state: FSMContext
                 )
             )
             return
+        tracked_task = _enter_active_telegram_ai_task()
         try:
+            if tracked_task is None:
+                return
             await process_user_prompt(callback.message, user_id, prompt_text, bot, state)
         finally:
+            _exit_active_telegram_ai_task(tracked_task)
             single_flight.release(lease)
     else:
         locale = await _get_user_locale(user_id)
@@ -13732,9 +14072,13 @@ async def _resume_after_profile_onboarding(
                 )
             )
             return
+        tracked_task = _enter_active_telegram_ai_task()
         try:
+            if tracked_task is None:
+                return
             await process_user_prompt(message, user_id, prompt_text, bot, state)
         finally:
+            _exit_active_telegram_ai_task(tracked_task)
             single_flight.release(lease)
 
 
@@ -21489,7 +21833,12 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
+    thinking_msg = None
+    transcription_msg = None
+    tracked_task = _enter_active_telegram_ai_task()
     try:
+        if tracked_task is None:
+            return
         async with async_session_maker() as session:
             ai_config = await session.get(AIConfig, 1)
             if not ai_config:
@@ -21539,6 +21888,7 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
 
             if prompt_text.startswith("❌ Ошибка:"):
                 await thinking_msg.edit_text(prompt_text)
+                thinking_msg = None
                 return
 
             try:
@@ -21551,6 +21901,8 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                     first_chunk_to_send = f"<i>{chunks[0][:4000]}</i>"
 
                 await thinking_msg.edit_text(first_chunk_to_send)
+                transcription_msg = thinking_msg
+                thinking_msg = None
 
                 if len(italicized_chunks) > 1:
                     for chunk in italicized_chunks[1:]:
@@ -21561,7 +21913,13 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                         await asyncio.sleep(0.3)
 
             except TelegramBadRequest as e:
-                await thinking_msg.delete()
+                if thinking_msg is not None:
+                    _schedule_ai_processing_message_cleanup(
+                        thinking_msg,
+                        user_id=user_id,
+                        context="handle_voice_message.transcription_edit_fallback",
+                    )
+                    thinking_msg = None
                 logging.warning(f"Failed to edit transcription text: {e}. Sending as new messages.")
                 escaped_prompt = html.escape(prompt_text)
                 chunks = split_message(escaped_prompt, 4000)
@@ -21588,13 +21946,16 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                 exception=e,
                 include_traceback=False,
             )
-            await thinking_msg.edit_text(
-                translate(
-                    "ui.voice.balance_error",
-                    locale,
-                    fallback="К сожалению, сервис транскрибации временно недоступен из-за технической проблемы. Мы уже работаем над ее решением.",
-                )
+            balance_error_text = translate(
+                "ui.voice.balance_error",
+                locale,
+                fallback="К сожалению, сервис транскрибации временно недоступен из-за технической проблемы. Мы уже работаем над ее решением.",
             )
+            if thinking_msg is not None:
+                await thinking_msg.edit_text(balance_error_text)
+                thinking_msg = None
+            else:
+                await message.answer(balance_error_text)
             return
         except AIServiceError as e:
             provider, model = _resolve_ai_provider_model(ai_config, "transcription")
@@ -21610,14 +21971,17 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                 exception=e,
                 include_traceback=False,
             )
-            await thinking_msg.edit_text(
-                await _resolve_user_system_text(
-                    user_id,
-                    "ui.ai.service_unavailable",
-                    locale,
-                    fallback="К сожалению, сервис временно недоступен из-за технической проблемы.",
-                )
+            unavailable_text = await _resolve_user_system_text(
+                user_id,
+                "ui.ai.service_unavailable",
+                locale,
+                fallback="К сожалению, сервис временно недоступен из-за технической проблемы.",
             )
+            if thinking_msg is not None:
+                await thinking_msg.edit_text(unavailable_text)
+                thinking_msg = None
+            else:
+                await message.answer(unavailable_text)
             return
         except Exception as e:
             provider, model = _resolve_ai_provider_model(ai_config, "transcription")
@@ -21633,13 +21997,16 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
                 exception=e,
                 include_traceback=False,
             )
-            await thinking_msg.edit_text(
-                translate(
-                    "ui.voice.unexpected_error",
-                    locale,
-                    fallback="Произошла непредвиденная ошибка при обработке аудио. Попробуйте ещё раз через несколько минут.",
-                )
+            unexpected_text = translate(
+                "ui.voice.unexpected_error",
+                locale,
+                fallback="Произошла непредвиденная ошибка при обработке аудио. Попробуйте ещё раз через несколько минут.",
             )
+            if thinking_msg is not None:
+                await thinking_msg.edit_text(unexpected_text)
+                thinking_msg = None
+            else:
+                await message.answer(unexpected_text)
             return
 
         async with async_session_maker() as session:
@@ -21664,7 +22031,13 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
             is_user_admin = await is_admin(user_id)
             if not is_user_admin and subscriptions_active:
                 if not user.subscription or user.subscription.end_date < datetime.utcnow():
-                    await thinking_msg.delete()
+                    if transcription_msg is not None:
+                        _schedule_ai_processing_message_cleanup(
+                            transcription_msg,
+                            user_id=user_id,
+                            context="handle_voice_message.subscription_required",
+                        )
+                        transcription_msg = None
                     await message.answer(
                         await resolve_system_text(
                             session,
@@ -21707,6 +22080,14 @@ async def handle_voice_message(message: Message, state: FSMContext, bot: Bot):
 
             await process_user_prompt(message, user_id, prompt_text, bot, state)
     finally:
+        if thinking_msg is not None:
+            _schedule_ai_processing_message_cleanup(
+                thinking_msg,
+                user_id=user_id,
+                context="handle_voice_message.finally",
+            )
+            thinking_msg = None
+        _exit_active_telegram_ai_task(tracked_task)
         single_flight.release(lease)
 
 
@@ -22675,9 +23056,13 @@ async def process_test_gender(callback: CallbackQuery, state: FSMContext, bot: B
                     await _resolve_user_system_text(user_id, "ui.ai.busy", locale, fallback=AI_BUSY_MESSAGE)
                 )
                 return
+            tracked_task = _enter_active_telegram_ai_task()
             try:
+                if tracked_task is None:
+                    return
                 await process_user_prompt(callback.message, user_id, prompt_text, bot, state)
             finally:
+                _exit_active_telegram_ai_task(tracked_task)
                 single_flight.release(lease)
         return
 
@@ -26437,7 +26822,10 @@ async def handle_action_button_click(callback: CallbackQuery, state: FSMContext,
             )
             return
 
+        tracked_task = _enter_active_telegram_ai_task()
         try:
+            if tracked_task is None:
+                return
             await callback.answer()
             await callback.message.edit_reply_markup(reply_markup=None)
             await _clear_card_spread_state(user_id)
@@ -26464,6 +26852,7 @@ async def handle_action_button_click(callback: CallbackQuery, state: FSMContext,
 
             await process_user_prompt(mock_message, user_id, payload_text, bot, state)
         finally:
+            _exit_active_telegram_ai_task(tracked_task)
             single_flight.release(lease)
     else:
         await callback.answer(
@@ -27159,9 +27548,12 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
         return
 
     locale = "ru"
+    processing_msg = None
+    typing_task = None
+    tracked_task = _enter_active_telegram_ai_task()
     try:
-        processing_msg = None
-        typing_task = None
+        if tracked_task is None:
+            return
 
         async def keep_typing():
             try:
@@ -27287,10 +27679,14 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                     user_id, current_dialogue_id, user.current_dialogue_id, current_topic_id, user.current_topic_id
                 )
                 if processing_msg:
-                    try:
-                        await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-                    except Exception:
-                        pass
+                    _schedule_ai_processing_message_cleanup(
+                        processing_msg,
+                        bot=bot,
+                        chat_id=message.chat.id,
+                        user_id=user_id,
+                        context="handle_photo_message.scope_changed",
+                    )
+                    processing_msg = None
                 if typing_task:
                     typing_task.cancel()
                 return
@@ -27463,7 +27859,12 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
         )
         if media_delivery is not None:
             if processing_msg:
-                await _delete_ai_processing_message(processing_msg)
+                _schedule_ai_processing_message_cleanup(
+                    processing_msg,
+                    user_id=user_id,
+                    context="handle_photo_message.media_delivery",
+                )
+                processing_msg = None
             if (
                 not media_delivery.assistant_history_persisted
                 and media_delivery.content is not None
@@ -27502,10 +27903,14 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
         formatted_html = markdown_to_html(clean_text)
 
         if processing_msg:
-            try:
-                await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-            except Exception:
-                pass
+            _schedule_ai_processing_message_cleanup(
+                processing_msg,
+                bot=bot,
+                chat_id=message.chat.id,
+                user_id=user_id,
+                context="handle_photo_message.before_reply",
+            )
+            processing_msg = None
 
         # Step A: Immediate fresh scope check after provider and before first visible response
         async with async_session_maker() as session:
@@ -27560,10 +27965,14 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                 edited_data = await ai_integration.edit_image(edit_prompt, image_bytes)
             finally:
                 if m_gen_status:
-                    try:
-                        await bot.delete_message(chat_id=message.chat.id, message_id=m_gen_status.message_id)
-                    except Exception:
-                        pass
+                    _schedule_ai_processing_message_cleanup(
+                        m_gen_status,
+                        bot=bot,
+                        chat_id=message.chat.id,
+                        user_id=user_id,
+                        context="handle_photo_message.edit_status",
+                    )
+                    m_gen_status = None
 
             # Fresh scope check after long edit_image network call
             async with async_session_maker() as session:
@@ -27619,10 +28028,14 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                 new_img = await ai_integration.generate_image(gen_prompt)
             finally:
                 if m_gen_status:
-                    try:
-                        await bot.delete_message(chat_id=message.chat.id, message_id=m_gen_status.message_id)
-                    except Exception:
-                        pass
+                    _schedule_ai_processing_message_cleanup(
+                        m_gen_status,
+                        bot=bot,
+                        chat_id=message.chat.id,
+                        user_id=user_id,
+                        context="handle_photo_message.gen_status",
+                    )
+                    m_gen_status = None
 
             # Fresh scope check after long generate_image network call
             async with async_session_maker() as session:
@@ -27679,7 +28092,12 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
         if typing_task:
             typing_task.cancel()
         if processing_msg:
-            await _delete_ai_processing_message(processing_msg)
+            _schedule_ai_processing_message_cleanup(
+                processing_msg,
+                user_id=user_id,
+                context="handle_photo_message.geometry_error",
+            )
+            processing_msg = None
         if await media_edit_context_is_current(async_session_maker, user_id, current_dialogue_id, current_topic_id):
             await message.answer(str(exc))
     except AIServiceError as e:
@@ -27687,10 +28105,14 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             typing_task.cancel()
         vision_provider, vision_model = _resolve_ai_provider_model(ai_config if 'ai_config' in locals() else None, "vision")
         if processing_msg:
-            try:
-                await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-            except Exception:
-                pass
+            _schedule_ai_processing_message_cleanup(
+                processing_msg,
+                bot=bot,
+                chat_id=message.chat.id,
+                user_id=user_id,
+                context="handle_photo_message.ai_service_error",
+            )
+            processing_msg = None
         await message.answer(
             await _resolve_user_system_text(
                 user_id,
@@ -27715,10 +28137,14 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             typing_task.cancel()
         provider, model = _resolve_ai_provider_model(ai_config if 'ai_config' in locals() else None, "vision")
         if processing_msg:
-            try:
-                await bot.delete_message(chat_id=message.chat.id, message_id=processing_msg.message_id)
-            except Exception:
-                pass
+            _schedule_ai_processing_message_cleanup(
+                processing_msg,
+                bot=bot,
+                chat_id=message.chat.id,
+                user_id=user_id,
+                context="handle_photo_message.unexpected_error",
+            )
+            processing_msg = None
         await _report_ai_failure(
             bot,
             title="Непредвиденная ошибка обработки фото",
@@ -27738,6 +28164,18 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             )
         )
     finally:
+        if typing_task is not None and not typing_task.done():
+            typing_task.cancel()
+        if processing_msg is not None:
+            _schedule_ai_processing_message_cleanup(
+                processing_msg,
+                bot=bot,
+                chat_id=message.chat.id,
+                user_id=user_id,
+                context="handle_photo_message.finally",
+            )
+            processing_msg = None
+        _exit_active_telegram_ai_task(tracked_task)
         single_flight.release(lease)
 
 
@@ -28093,6 +28531,8 @@ async def handle_ai_chat(message: Message, state: FSMContext, bot: Bot):
 
     busy = False
     async with _get_user_scheduling_lock(user_id):
+        if _telegram_runtime_is_closing():
+            return
         lease = single_flight.try_claim("telegram", user_id)
         if lease is None:
             busy = True
