@@ -281,7 +281,12 @@ def parse_message(update: dict[str, Any]) -> IncomingMessage | None:
 
     return IncomingMessage(
         raw=raw,
-        message_id=raw.get("mid") or raw.get("message_id") or raw.get("id"),
+        message_id=(
+            raw.get("mid")
+            or (body.get("mid") if isinstance(body, dict) else None)
+            or raw.get("message_id")
+            or raw.get("id")
+        ),
         chat_id=int(chat_id),
         sender=sender,
         text=text,

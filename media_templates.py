@@ -134,6 +134,9 @@ class RenderedMediaTemplate:
     config_identity: str
     actual_issue_date: str | None = None
     values: dict[str, str] | None = None
+    file_name: str | None = None
+    field_labels: dict[str, str] | None = None
+    source_sha256: str | None = None
 
 
 async def render_media_template(directive, *, session_factory, user_id, dialogue_id, topic_id, telegram_bot=None, max_client=None, now=None):
@@ -146,6 +149,12 @@ async def render_media_template(directive, *, session_factory, user_id, dialogue
         config_identity = template_config_identity(media)
         config = media.render_template_config
         media_id = media.id
+        file_name = media.file_name
+        field_labels = {
+            key: str((field or {}).get('label') or key)
+            for key, field in (config.get('fields') or {}).items()
+        }
+        source_sha256 = config.get('source_sha256')
         content = await load_media_image_bytes(media, telegram_bot=telegram_bot, max_client=max_client)
     if not await media_edit_context_is_current(session_factory, user_id, dialogue_id, topic_id):
         return None
@@ -155,7 +164,17 @@ async def render_media_template(directive, *, session_factory, user_id, dialogue
         actual_issue_date = current_issue_date(now=now)
         values['issue_date'] = actual_issue_date
     result = await asyncio.to_thread(render_template, content, config, values)
-    rendered = RenderedMediaTemplate(media_id, result.image_bytes, source_identity, config_identity, actual_issue_date=actual_issue_date, values=values)
+    rendered = RenderedMediaTemplate(
+        media_id,
+        result.image_bytes,
+        source_identity,
+        config_identity,
+        actual_issue_date=actual_issue_date,
+        values=values,
+        file_name=file_name,
+        field_labels=field_labels,
+        source_sha256=source_sha256 or result.source_sha256,
+    )
     if not await media_edit_context_is_current(session_factory, user_id, dialogue_id, topic_id):
         return None
     await validate_rendered_template(session_factory, rendered, topic_id)
@@ -204,4 +223,6 @@ def format_template_sources(media_files, *, now=None):
             + date_context +
             'Если данных нет — спроси пользователя. RENDER_IMG_MEDIA — бесплатное детерминированное заполнение полей; '
             'EDIT_IMG_MEDIA — художественное generative редактирование. Для заполнения полей предпочитай RENDER_IMG_MEDIA. '
-            'Нельзя совмещать RENDER_IMG_MEDIA с другими исполняемыми командами в одном ответе.')
+            'Нельзя совмещать RENDER_IMG_MEDIA с другими исполняемыми командами в одном ответе. '
+            'После системного сообщения о том, что документ уже выдан, не вызывай RENDER_IMG_MEDIA повторно '
+            'для тех же данных — продолжи диалог согласно промпту темы.')

@@ -330,6 +330,56 @@ class MaxBotApplication:
                 single_flight.release(lease)
             raise
 
+    async def process_pending_certificate_continuations(
+        self,
+        *,
+        grace_seconds: float | None = None,
+        limit: int = 20,
+    ) -> int:
+        from certificate_followup_service import (
+            DEFAULT_RECOVERY_GRACE_SECONDS,
+            find_due_pending_receipts,
+            reconcile_stuck_receipts,
+        )
+
+        eff_grace = DEFAULT_RECOVERY_GRACE_SECONDS if grace_seconds is None else grace_seconds
+        try:
+            await reconcile_stuck_receipts(async_session_maker, platform="max")
+        except Exception:
+            max_log.exception("MAX receipt reconciliation failed")
+
+        try:
+            items = await find_due_pending_receipts(
+                async_session_maker,
+                platform="max",
+                grace_seconds=eff_grace,
+                limit=limit,
+            )
+        except Exception:
+            max_log.exception("Failed to query due MAX template receipts")
+            return 0
+
+        scheduled = 0
+        for item in items:
+            lease = single_flight.try_claim("max", item.user_id)
+            if lease is None:
+                continue
+            try:
+                self.spawn_ai_user_task(
+                    item.user_id,
+                    common.recover_max_certificate_receipt(self.client, item, self.states),
+                    lease,
+                )
+                scheduled += 1
+            except Exception:
+                single_flight.release(lease)
+                max_log.exception(
+                    "Failed to schedule MAX receipt recovery receipt_id=%s user_id=%s",
+                    item.receipt_id,
+                    item.user_id,
+                )
+        return scheduled
+
     async def handle_update(self, update: dict[str, Any]) -> None:
         update_type = update.get("update_type") or update.get("type") or ""
         update_id = update.get("update_id") or update.get("id") or update.get("event_id")
@@ -1160,7 +1210,15 @@ class MaxBotApplication:
                 ),
             )
             return
-        self.spawn_ai_user_task(message.sender.user_id, common.run_ai_dialogue(self.client, message.chat_id, message.sender.user_id, text, self.states), lease)
+        mid_token = common.current_source_message_id.set(getattr(message, "message_id", None))
+        try:
+            self.spawn_ai_user_task(
+                message.sender.user_id,
+                common.run_ai_dialogue(self.client, message.chat_id, message.sender.user_id, text, self.states),
+                lease,
+            )
+        finally:
+            common.current_source_message_id.reset(mid_token)
 
     async def _read_text_attachment(self, message: IncomingMessage) -> str | None:
         try:
@@ -1201,7 +1259,11 @@ class MaxBotApplication:
             return
         if not await common.ensure_access_before_chat(self.client, message.chat_id, user):
             return
-        await common.run_ai_dialogue_with_voice(self.client, message.chat_id, message.sender.user_id, audio_bytes)
+        mid_token = common.current_source_message_id.set(getattr(message, "message_id", None))
+        try:
+            await common.run_ai_dialogue_with_voice(self.client, message.chat_id, message.sender.user_id, audio_bytes)
+        finally:
+            common.current_source_message_id.reset(mid_token)
 
     async def _handle_image(self, message: IncomingMessage, caption: str) -> None:
         """Download and analyze an image message."""
@@ -1221,7 +1283,17 @@ class MaxBotApplication:
             return
         if not await common.ensure_access_before_chat(self.client, message.chat_id, user):
             return
-        await common.run_ai_dialogue_with_image(self.client, message.chat_id, message.sender.user_id, image_bytes, caption)
+        mid_token = common.current_source_message_id.set(getattr(message, "message_id", None))
+        try:
+            await common.run_ai_dialogue_with_image(
+                self.client,
+                message.chat_id,
+                message.sender.user_id,
+                image_bytes,
+                caption,
+            )
+        finally:
+            common.current_source_message_id.reset(mid_token)
 
 
     async def handle_callback(self, callback: IncomingCallback) -> None:
@@ -1771,11 +1843,16 @@ class MaxBotApplication:
                         text=await common.localized_system_text(user_id, "ui.ai.busy", AI_BUSY_MESSAGE),
                     )
                     return
-                self.spawn_ai_user_task(
-                    user_id,
-                    common.run_ai_dialogue(self.client, chat_id, user_id, prompt, self.states),
-                    lease,
-                )
+                cb_id = getattr(callback, "callback_id", None)
+                mid_token = common.current_source_message_id.set(f"cb:{cb_id}" if cb_id else None)
+                try:
+                    self.spawn_ai_user_task(
+                        user_id,
+                        common.run_ai_dialogue(self.client, chat_id, user_id, prompt, self.states),
+                        lease,
+                    )
+                finally:
+                    common.current_source_message_id.reset(mid_token)
             return
         if data == "cancel_test":
             await self.states.clear(user_id)
@@ -4140,7 +4217,18 @@ async def create_web_app() -> web.Application:
     app["background_tasks"] = background_tasks
     app.router.add_post(settings.webhook_path, webhook_handler)
 
+    async def _cert_recovery_loop() -> None:
+        while True:
+            try:
+                await bot_app.process_pending_certificate_continuations()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                max_log.exception("MAX certificate continuation recovery loop iteration failed")
+            await asyncio.sleep(30)
+
     async def on_startup(app: web.Application) -> None:
+        app["cert_recovery_task"] = asyncio.create_task(_cert_recovery_loop())
         if settings.use_polling:
             app["polling_task"] = asyncio.create_task(polling_loop(bot_app, client, background_tasks))
             max_log.info("MAX polling started")
@@ -4149,10 +4237,13 @@ async def create_web_app() -> web.Application:
 
     async def on_shutdown(app: web.Application) -> None:
         polling_task = app.get("polling_task")
+        cert_recovery_task = app.get("cert_recovery_task")
         background_tasks: set[asyncio.Task[None]] = app.get("background_tasks", set())
         tasks_to_cancel: list[asyncio.Task[Any]] = []
         if polling_task:
             tasks_to_cancel.append(polling_task)
+        if cert_recovery_task:
+            tasks_to_cancel.append(cert_recovery_task)
         if background_tasks:
             tasks_to_cancel.extend(list(background_tasks))
         for pending_task in tasks_to_cancel:

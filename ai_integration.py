@@ -984,6 +984,7 @@ async def generate_response(
     minutes_since_last_visit: int | None = None,
     minutes_since_last_message: int | None = None,
     preferred_response_locale: str | None = None,
+    defer_side_effects: bool = False,
 ) -> str:
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
@@ -1008,6 +1009,7 @@ async def generate_response(
         minutes_since_last_visit=minutes_since_last_visit,
         minutes_since_last_message=minutes_since_last_message,
         preferred_response_locale=preferred_response_locale,
+        defer_side_effects=defer_side_effects,
     )
 
 
@@ -2180,6 +2182,7 @@ async def get_ai_response(
     minutes_since_last_visit: int | None = None,
     minutes_since_last_message: int | None = None,
     preferred_response_locale: str | None = None,
+    defer_side_effects: bool = False,
 ) -> str:
     async with async_session_maker() as session:
         user_result = await session.execute(
@@ -3452,12 +3455,15 @@ async def get_ai_response(
                 raise service_err from fb_err
 
         automation_result = None
-        has_media_template = bool(re.search(r'\bRENDER_IMG_MEDIA\b', response_text, re.I))
-        if has_media_template and response_capture is not None:
+        has_media_template = bool(re.search(r'\bRENDER_IMG_MEDIA\b', visible_text, re.I))
+        defer_all = bool(defer_side_effects and response_capture is not None)
+        if (has_media_template or defer_all) and response_capture is not None:
             response_capture["deferred_service_blocks"] = service_blocks
+            if defer_all:
+                response_capture["deferred_service_scope"] = (active_dialogue_id, active_topic_id)
 
-        # If response_capture is None, or there is no media template, preserve legacy behavior and persist immediately
-        should_persist_immediately = service_blocks and persist_service_data and (
+        # If response_capture is None, or there is no media template/deferral, persist immediately
+        should_persist_immediately = service_blocks and persist_service_data and not defer_all and (
             not has_media_template or response_capture is None
         )
         if should_persist_immediately:
@@ -3483,19 +3489,22 @@ async def get_ai_response(
                 logging.exception("Immediate automation event processing failed for user %s", user.id)
 
         if bot is not None and getattr(user, "ai_debug_enabled", False):
-            try:
-                log_ref = f"#{successful_log_id}" if successful_log_id else ""
-                debug_msg = (
-                    f"🐛 <b>[AI DEBUG LOG]</b> {log_ref}\n"
-                    f"🤖 <b>Провайдер:</b> {html.escape(actual_provider)} | <b>Модель:</b> {html.escape(actual_model)}\n"
-                    f"⏱ <b>Время ответа:</b> {latency_ms / 1000:.2f} сек\n"
-                    f"👤 <b>Пользователь:</b> ID {user_id}\n\n"
-                    f"📥 <b>Сырой ответ модели:</b>\n"
-                    f"<code>{html.escape(response_text[:3500])}</code>"
-                )
-                await bot.send_message(chat_id=user_id, text=debug_msg, parse_mode="HTML")
-            except Exception as exc:
-                logging.warning("Could not send live AI debug message to user %s: %s", user_id, exc)
+            log_ref = f"#{successful_log_id}" if successful_log_id else ""
+            debug_msg = (
+                f"🐛 <b>[AI DEBUG LOG]</b> {log_ref}\n"
+                f"🤖 <b>Провайдер:</b> {html.escape(actual_provider)} | <b>Модель:</b> {html.escape(actual_model)}\n"
+                f"⏱ <b>Время ответа:</b> {latency_ms / 1000:.2f} сек\n"
+                f"👤 <b>Пользователь:</b> ID {user_id}\n\n"
+                f"📥 <b>Сырой ответ модели:</b>\n"
+                f"<code>{html.escape(response_text[:3500])}</code>"
+            )
+            if defer_all:
+                response_capture["deferred_ai_debug_message"] = debug_msg
+            else:
+                try:
+                    await bot.send_message(chat_id=user_id, text=debug_msg, parse_mode="HTML")
+                except Exception as exc:
+                    logging.warning("Could not send live AI debug message to user %s: %s", user_id, exc)
 
         return visible_text
 

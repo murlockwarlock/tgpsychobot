@@ -1,1156 +1,1951 @@
+"""Durable receipt, snapshot, fencing, and recovery service for rendered media templates.
+
+Separates three phases on ``CertificateIssuanceReceipt``:
+1. Document delivery (``status``): at-most-once on ambiguous transport errors (fail-closed
+   ``uncertain``) because Telegram/MAX do not provide client idempotency keys.
+2. Event & deferred ``<DATA>`` recording (``event_status``): atomic per-user transaction
+   built strictly from the immutable ``issued_snapshot_json`` captured before sending.
+3. Automatic AI continuation (``continuation_status``): launched via the existing canonical
+   hidden scoped kickoff, guarded by ``claim_token`` / ``lease_until`` / ``send_started_at``
+   fencing without multiplying PR #107 primary/fallback retries.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 import hashlib
-import html
 import json
 import logging
-import re
-from datetime import datetime, timedelta
+import os
 from typing import Any
+import uuid
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import (
-    AutomationConversationState,
-    AutomationStepTransition,
-    CertificateFollowupConfig,
-    CertificateIssuanceReceipt,
-    MediaLibrary,
-    User,
-)
-from event_content_validator import TelegramHtmlValidator, utf16_code_units_len
+from database import CertificateFollowupConfig, CertificateIssuanceReceipt, Message, User
+from max_messenger_bot.models import MAX_ID_OFFSET
+from system_events import build_media_template_issued_system_message, record_system_event
 
 log = logging.getLogger(__name__)
 
+ISSUANCE_KEY_V2_PREFIX = "v2:"
 
-class CaptionRenderError(ValueError):
-    """Raised when certificate caption cannot be safely rendered preserving required instructions."""
-    pass
+# Delivery phase statuses (CertificateIssuanceReceipt.status)
+STATUS_STARTED = "started"
+STATUS_SENDING = "sending_cert"
+STATUS_FAILED_BEFORE_SEND = "failed_before_send"  # New proven non-delivery; safe to retry
+STATUS_LEGACY_FAILED = "failed"  # Legacy: historically set after send errors; fail-closed
+STATUS_UNCERTAIN = "uncertain"  # Document delivery uncertain; never blind-retry
+STATUS_CERT_SENT = "cert_sent"  # External API confirmed document delivery
+STATUS_LEGACY_RESUMING = "resuming_invite"  # Legacy in-flight invite; reconciled to uncertain
+STATUS_COMPLETED = "completed"  # Terminal state after delivery confirmation + phase 2/3 resolution
 
-DEFAULT_CAPTION_TEMPLATE = (
-    "Поздравляем с успешным завершением! Ваш сертификат готов 🎓\n\n"
-    "Вы можете сохранить его или распечатать на память."
+CLAIMABLE_SEND_STATUSES = (STATUS_STARTED, STATUS_FAILED_BEFORE_SEND)
+
+# Event & deferred <DATA> phase statuses (CertificateIssuanceReceipt.event_status)
+EVENT_PENDING = "pending"
+EVENT_RECORDED = "recorded"
+
+# Continuation phase statuses (CertificateIssuanceReceipt.continuation_status)
+CONT_PENDING = "pending"
+CONT_RUNNING = "running"
+CONT_COMPLETED = "completed"
+CONT_FAILED = "failed"
+CONT_UNCERTAIN = "uncertain"
+CONT_SKIPPED = "skipped"
+
+TERMINAL_CONTINUATION_STATUSES = (CONT_COMPLETED, CONT_FAILED, CONT_UNCERTAIN, CONT_SKIPPED)
+
+DEFAULT_LEASE_SECONDS = 60.0
+DEFAULT_RECOVERY_GRACE_SECONDS = 20.0
+LEGACY_RECONCILE_FALLBACK_SECONDS = 120
+# 1 initial execution + at most 1 automatic recovery when a worker dies before send_started_at.
+# Terminal AIServiceError (after PR #107 primary + fallback + single auto-retry) triggers 0 retries.
+MAX_CRASH_RECOVERY_ATTEMPTS = 2
+
+LEGACY_CERT_BUTTON_MESSAGE = "Эта кнопка устарела. Напишите ваш ответ в чат, чтобы продолжить диалог."
+LEGACY_CERT_TEST_BUTTON_MESSAGE = "Тестовый сценарий после выдачи удалён."
+CONTINUATION_FAILED_USER_MESSAGE = (
+    "Документ доставлен, но не удалось автоматически продолжить диалог. "
+    "Напишите любое сообщение — продолжим с этого места."
+)
+DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE = (
+    "Документ с этими же данными уже был отправлен ранее в этом диалоге. "
+    "Если нужен вариант с другими данными (например, другим именем или датой), напишите их — "
+    "или напишите, чем ещё я могу помочь."
+)
+DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE = (
+    "Статус предыдущей отправки этого документа не подтверждён — возможно, он уже был доставлен. "
+    "Чтобы избежать дубликата, повторная отправка заблокирована. "
+    "Проверьте сообщения выше или напишите, если нужна помощь."
 )
 
-DEFAULT_INVITATION_TEXT = (
-    "Предлагаем встретиться лично или онлайн, чтобы обсудить дальнейшие шаги "
-    "и ответить на все ваши вопросы. Выберите удобный вариант:"
-)
-
-DEFAULT_BUTTONS_CONFIG = [
-    {
-        "id": "accept",
-        "text": "🤝 Хочу встретиться",
-        "target_step": "MEETING_BOOKING",
-        "response_text": "Отлично! Запланируем встречу в удобное для вас время.",
-    },
-    {
-        "id": "details",
-        "text": "ℹ️ Узнать подробнее",
-        "target_step": "MEETING_INFO",
-        "response_text": "Формат встречи: 30 минут онлайн или очно. Мы ответим на все вопросы и поможем определить цели.",
-    },
-    {
-        "id": "later",
-        "text": "⏳ Позже",
-        "target_step": "MEETING_POSTPONED",
-        "response_text": "Хорошо! Вы сможете вернуться к этому предложению в любой момент.",
-    },
-]
-
-DEFAULT_TARGET_STAGE = "OFFER_MEETING"
-
-ALLOWED_CAPTION_VARS = {"name", "fio", "recipient", "date"}
-ALLOWED_INVITE_VARS = {"name"}
+# Pre-v2 receipts hashed only (media_id, user_id, recipient, date).
+_LEGACY_KEY_FIELD_NAMES = frozenset({"recipient", "issue_date"})
 
 
-def render_caption_safe(
-    template: str,
-    context: dict[str, Any],
-    max_limit: int = 1024,
-) -> tuple[str, list[str]]:
+@dataclass(frozen=True)
+class ReceiptSnapshot:
+    id: int
+    user_id: int
+    topic_id: int
+    dialogue_id: int
+    issuance_key: str
+    status: str
+    event_status: str | None
+    event_message_id: int | None
+    continuation_status: str | None
+    continuation_attempts: int
+    certificate_message_id: str | None
+    deferred_data_json: str | None
+    issued_snapshot_json: str | None
+    chat_id: int | None
+    lease_active: bool = False
+
+
+@dataclass(frozen=True)
+class EventRecordResult:
+    recorded: bool
+    event_message_id: int | None
+    event_text: str | None
+    scope_current: bool
+    event_names: tuple[str, ...]
+    history_persisted: bool
+    user_message_persisted: bool = False
+
+
+@dataclass(frozen=True)
+class RollbackReport:
+    safe_for_14e6a4f: bool
+    applied: bool
+    blockers: tuple[str, ...]
+    shadows_created: int
+    shadows_existing: int
+    cert_sent_finalized: int
+
+
+_DISABLED_FLAG_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def is_post_issuance_continuation_enabled() -> bool:
+    """Operational env kill-switch for Phase 3 automatic AI continuation.
+
+    When disabled (``POST_ISSUANCE_CONTINUATION_ENABLED=false``), document delivery,
+    ``v2:`` receipt deduplication, immutable snapshots, ``system_event`` recording,
+    and deferred ``<DATA>`` persistence all remain intact; only the automatic AI
+    continuation turn is skipped (``continuation_status='skipped'``).
     """
-    Renders certificate caption safely:
-    - Escapes all user inputs (name, fio, recipient, date) so raw characters do not break HTML.
-    - If user dynamic fields cause overflow, adaptively bounds user name budget to preserve full admin template instructions.
-    - Validates resulting HTML structure with TelegramHtmlValidator.
-    - Strictly checks UTF-16 code units length against max_limit (no silent truncation of instructions!).
-    - If template cannot preserve required instructions or HTML is invalid, raises CaptionRenderError.
-    """
-    raw_template = (template or DEFAULT_CAPTION_TEMPLATE).strip()
-    raw_name = str(context.get("name") or "").strip()
-    raw_fio = str(context.get("fio") or context.get("recipient") or raw_name).strip()
-    raw_date = str(context.get("date") or "").strip()
-
-    def _render_with(name_val: str, fio_val: str, date_val: str) -> str:
-        esc = {
-            "name": html.escape(name_val, quote=False),
-            "fio": html.escape(fio_val, quote=False),
-            "recipient": html.escape(fio_val, quote=False),
-            "date": html.escape(date_val, quote=False),
-        }
-        res = raw_template
-        for k, v in esc.items():
-            res = res.replace(f"{{{k}}}", v)
-        return res
-
-    result = _render_with(raw_name or raw_fio, raw_fio or raw_name, raw_date)
-    actual_length = utf16_code_units_len(result)
-
-    if actual_length > max_limit:
-        # Check if the template structure itself fits without user values
-        base_result = _render_with("", "", raw_date)
-        base_len = utf16_code_units_len(base_result)
-        if base_len >= max_limit:
-            raise CaptionRenderError(
-                f"Шаблон подписи к сертификату ({base_len} UTF-16) превышает лимит {max_limit} и не позволяет сохранить инструкцию."
-            )
-        # Adaptively allocate available budget to dynamic user values to preserve full template instructions
-        budget = max(0, max_limit - base_len - 1)
-        safe_name = (raw_name or raw_fio)[:budget]
-        safe_fio = (raw_fio or raw_name)[:budget]
-        result = _render_with(safe_name, safe_fio, raw_date)
-        actual_length = utf16_code_units_len(result)
-        if actual_length > max_limit:
-            raise CaptionRenderError(
-                f"Подпись к сертификату ({actual_length} UTF-16) превышает лимит {max_limit} и не позволяет сохранить обязательную инструкцию."
-            )
-
-    try:
-        TelegramHtmlValidator.validate(result)
-    except Exception as exc:
-        raise CaptionRenderError(f"Ошибка валидации HTML в подписи: {exc}") from exc
-
-    return result, []
+    raw = os.getenv("POST_ISSUANCE_CONTINUATION_ENABLED")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _DISABLED_FLAG_VALUES
 
 
-def validate_caption_template(template: str, max_limit: int = 1024) -> None:
-    clean = (template or "").strip()
-    if not clean:
-        raise ValueError("Подпись к сертификату не может быть пустой.")
-    for var in re.findall(r"\{([^{}]+)\}", clean):
-        var_name = var.strip()
-        if var_name not in ALLOWED_CAPTION_VARS:
-            allowed_str = ", ".join(f"{{{v}}}" for v in sorted(ALLOWED_CAPTION_VARS))
-            raise ValueError(f"Неизвестная переменная {{{var_name}}}. Доступны: {allowed_str}")
-    TelegramHtmlValidator.validate(clean)
-
-    # Check length using standard sample values to verify bounds
-    sample_context = {
-        "name": "Иван Иванович Иванов",
-        "fio": "Иванов Иван Иванович",
-        "recipient": "Иванов Иван Иванович",
-        "date": "09.11.2026",
-    }
-    try:
-        render_caption_safe(clean, sample_context, max_limit=max_limit)
-    except CaptionRenderError as exc:
-        raise ValueError(str(exc)) from exc
+@dataclass(frozen=True)
+class ContinuationClaim:
+    receipt_id: int
+    user_id: int
+    chat_id: int | None
+    dialogue_id: int
+    topic_id: int | None  # None for main dialogue
+    claim_token: str
+    event_message_id: int
+    event_text: str
+    attempts: int
 
 
-def validate_invitation_text(text: str, max_limit: int = 4096) -> None:
-    clean = (text or "").strip()
-    if not clean:
-        raise ValueError("Текст приглашения не может быть пустым.")
-    for var in re.findall(r"\{([^{}]+)\}", clean):
-        var_name = var.strip()
-        if var_name not in ALLOWED_INVITE_VARS:
-            raise ValueError(f"Неизвестная переменная {{{var_name}}}. Доступна только {{name}}")
-    TelegramHtmlValidator.validate(clean)
-    if utf16_code_units_len(clean) > max_limit:
-        raise ValueError(f"Длина текста приглашения превышает лимит {max_limit} символов.")
+@dataclass(frozen=True)
+class PendingReceiptWork:
+    receipt_id: int
+    user_id: int
+    chat_id: int | None
+    dialogue_id: int
+    topic_id: int | None
+    needs_event: bool
+    needs_continuation: bool
 
 
-def validate_stage_identifier(stage: str) -> str:
-    clean = (stage or "").strip()
-    if not clean:
-        raise ValueError("Название этапа не может быть пустым.")
-    if len(clean) > 64:
-        raise ValueError("Название этапа не должно превышать 64 символа.")
-    if not re.match(r"^[A-Za-z0-9_-]+$", clean):
-        raise ValueError("Название этапа должно содержать только латинские буквы, цифры, дефис или подчёркивание.")
-    return clean
+def _to_receipt_snapshot(
+    receipt: CertificateIssuanceReceipt,
+    *,
+    now: datetime | None = None,
+) -> ReceiptSnapshot:
+    ref_now = now if now is not None else datetime.utcnow()
+    lease_active = bool(receipt.lease_until is not None and receipt.lease_until > ref_now)
+    return ReceiptSnapshot(
+        id=int(receipt.id),
+        user_id=int(receipt.user_id),
+        topic_id=int(receipt.topic_id or 0),
+        dialogue_id=int(receipt.dialogue_id),
+        issuance_key=str(receipt.issuance_key),
+        status=str(receipt.status),
+        event_status=receipt.event_status,
+        event_message_id=receipt.event_message_id,
+        continuation_status=receipt.continuation_status,
+        continuation_attempts=int(receipt.continuation_attempts or 0),
+        certificate_message_id=receipt.certificate_message_id,
+        deferred_data_json=receipt.deferred_data_json,
+        issued_snapshot_json=receipt.issued_snapshot_json,
+        chat_id=receipt.chat_id,
+        lease_active=lease_active,
+    )
 
 
-def parse_buttons_config(raw: Any) -> list[dict[str, str]]:
-    if not raw:
-        return [dict(b) for b in DEFAULT_BUTTONS_CONFIG]
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            return [dict(b) for b in DEFAULT_BUTTONS_CONFIG]
-    elif isinstance(raw, list):
-        parsed = raw
-    else:
-        return [dict(b) for b in DEFAULT_BUTTONS_CONFIG]
-
-    valid = []
-    for item in parsed:
-        if isinstance(item, dict) and "id" in item and "text" in item and "target_step" in item:
-            valid.append({
-                "id": str(item["id"]).strip(),
-                "text": str(item["text"]).strip(),
-                "target_step": str(item["target_step"]).strip(),
-                "response_text": str(item.get("response_text", "")).strip(),
-            })
-    return valid if valid else [dict(b) for b in DEFAULT_BUTTONS_CONFIG]
+def scope_topic_id(topic_id: int | None) -> int:
+    """Convert optional topic_id (None for main dialogue) to receipt column int (0 for main)."""
+    return int(topic_id) if topic_id else 0
 
 
-def render_caption(template: str, context: dict[str, Any], max_limit: int = 1024) -> str:
-    rendered, _ = render_caption_safe(template, context, max_limit=max_limit)
-    return rendered
+def message_topic_id(topic_id: int | None) -> int | None:
+    """Convert receipt topic_id (0 for main dialogue) to Message/AI topic_id (None for main)."""
+    return int(topic_id) if topic_id else None
 
 
-def render_invitation(text: str, context: dict[str, Any]) -> str:
-    if not text:
-        text = DEFAULT_INVITATION_TEXT
-    name = str(context.get("name") or "").strip()
-    safe_name = html.escape(name, quote=False)
-    return text.replace("{name}", safe_name)
-
-
-def make_issuance_key(media_id: int, user_id: int, recipient: str, date: str | None = None) -> str:
-    raw = f"{media_id}:{user_id}:{recipient.strip().lower()}:{date or ''}"
+def make_legacy_issuance_key(media_id: int, user_id: int, recipient: str, date: str | None = None) -> str:
+    """Legacy pre-v2 issuance key kept strictly for read-only lookup of pre-deploy receipts."""
+    raw = f"{media_id}:{user_id}:{(recipient or '').strip().lower()}:{date or ''}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-async def get_followup_config(session: AsyncSession, media_id: int) -> CertificateFollowupConfig | None:
-    return await session.scalar(
-        select(CertificateFollowupConfig).where(CertificateFollowupConfig.media_id == media_id)
-    )
-
-
-async def get_or_create_followup_config(
-    session: AsyncSession,
+def make_issuance_key(
     media_id: int,
-    topic_id: int | None = None,
-) -> CertificateFollowupConfig:
-    config = await get_followup_config(session, media_id)
-    if config is not None:
-        return config
-
-    # Requirement 1: Scenario must be created INACTIVE.
-    # Opening «После выдачи» does not activate scenario; publication requires explicit admin action.
-    config = CertificateFollowupConfig(
-        media_id=media_id,
-        topic_id=topic_id,
-        is_active=False,
-        caption_template=DEFAULT_CAPTION_TEMPLATE,
-        invitation_text=DEFAULT_INVITATION_TEXT,
-        buttons_config_json=json.dumps(DEFAULT_BUTTONS_CONFIG, ensure_ascii=False),
-        target_stage=DEFAULT_TARGET_STAGE,
-    )
-    session.add(config)
-    await session.flush()
-    return config
+    user_id: int,
+    values: Mapping[str, Any] | None = None,
+    date: str | None = None,
+) -> str:
+    """Build a collision-free v2 issuance key from all rendered template fields."""
+    normalized = {
+        str(key): str(value).strip().lower()
+        for key, value in (values or {}).items()
+        if value is not None
+    }
+    canonical = json.dumps(normalized, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    raw = f"v2:{media_id}:{user_id}:{canonical}:{date or ''}"
+    return f"{ISSUANCE_KEY_V2_PREFIX}{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]}"
 
 
-async def toggle_followup_config(session: AsyncSession, media_id: int) -> bool:
-    config = await get_or_create_followup_config(session, media_id)
-    config.is_active = not config.is_active
-    config.updated_at = datetime.utcnow()
-    await session.commit()
-    return config.is_active
-
-
-async def save_followup_caption(session: AsyncSession, media_id: int, caption: str) -> CertificateFollowupConfig:
-    validate_caption_template(caption)
-    config = await get_or_create_followup_config(session, media_id)
-    config.caption_template = caption.strip()
-    config.updated_at = datetime.utcnow()
-    await session.commit()
-    return config
-
-
-async def save_followup_invitation(session: AsyncSession, media_id: int, invitation: str) -> CertificateFollowupConfig:
-    validate_invitation_text(invitation)
-    config = await get_or_create_followup_config(session, media_id)
-    config.invitation_text = invitation.strip()
-    config.updated_at = datetime.utcnow()
-    await session.commit()
-    return config
-
-
-async def save_followup_stage(session: AsyncSession, media_id: int, target_stage: str) -> CertificateFollowupConfig:
-    validated_stage = validate_stage_identifier(target_stage)
-    config = await get_or_create_followup_config(session, media_id)
-    config.target_stage = validated_stage
-    config.updated_at = datetime.utcnow()
-    await session.commit()
-    return config
-
-
-async def update_followup_button(
-    session: AsyncSession,
+def legacy_lookup_key_if_applicable(
     media_id: int,
-    button_index: int,
-    text: str,
-    target_step: str,
-    response_text: str = "",
-) -> CertificateFollowupConfig:
-    text_clean = text.strip()
-    if not text_clean:
-        raise ValueError("Текст кнопки не может быть пустым.")
-    stage_clean = validate_stage_identifier(target_step)
-
-    config = await get_or_create_followup_config(session, media_id)
-    buttons = parse_buttons_config(config.buttons_config_json)
-    if not 0 <= button_index < len(buttons):
-        raise ValueError("Кнопка с таким индексом не найдена.")
-
-    buttons[button_index]["text"] = text_clean
-    buttons[button_index]["target_step"] = stage_clean
-    if response_text.strip():
-        buttons[button_index]["response_text"] = response_text.strip()
-
-    config.buttons_config_json = json.dumps(buttons, ensure_ascii=False)
-    config.updated_at = datetime.utcnow()
-    await session.commit()
-    return config
-
-
-def build_followup_telegram_keyboard(
-    config: CertificateFollowupConfig,
-    receipt_id: int | None = None,
-    *,
-    is_test: bool = False,
-) -> InlineKeyboardMarkup:
-    buttons = parse_buttons_config(config.buttons_config_json)
-    rows = []
-    for btn in buttons:
-        if is_test:
-            callback_data = f"cert_meet:test:{config.id}:{btn['id']}"
-        elif receipt_id is not None:
-            callback_data = f"cert_meet:{btn['id']}:{config.id}:{receipt_id}"
-        else:
-            callback_data = f"cert_meet:{btn['id']}:{config.id}:0"
-        rows.append([InlineKeyboardButton(text=btn["text"], callback_data=callback_data)])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-def build_followup_max_keyboard(
-    config: CertificateFollowupConfig,
-    receipt_id: int | None = None,
-    *,
-    is_test: bool = False,
-) -> list[dict[str, Any]]:
-    from max_messenger_bot.keyboards import callback_button, inline_keyboard
-
-    buttons = parse_buttons_config(config.buttons_config_json)
-    rows = []
-    for btn in buttons:
-        if is_test:
-            callback_data = f"cert_meet:test:{config.id}:{btn['id']}"
-        elif receipt_id is not None:
-            callback_data = f"cert_meet:{btn['id']}:{config.id}:{receipt_id}"
-        else:
-            callback_data = f"cert_meet:{btn['id']}:{config.id}:0"
-        rows.append([callback_button(btn["text"], callback_data)])
-    return inline_keyboard(rows)
-
-
-async def get_or_create_receipt(
-    session: AsyncSession,
     user_id: int,
-    topic_id: int,
-    dialogue_id: int,
-    issuance_key: str,
-    config_id: int | None = None,
-    deferred_data_json: str | None = None,
-) -> tuple[CertificateIssuanceReceipt, bool]:
-    from event_service import get_user_tx_lock
+    values: Mapping[str, Any] | None,
+    date: str | None = None,
+) -> str | None:
+    """Return legacy key only when rendered fields fit the exact pre-v2 hash schema.
 
-    async with get_user_tx_lock(user_id):
-        existing = await session.scalar(
-            select(CertificateIssuanceReceipt).where(
-                CertificateIssuanceReceipt.user_id == user_id,
-                CertificateIssuanceReceipt.topic_id == topic_id,
-                CertificateIssuanceReceipt.dialogue_id == dialogue_id,
-                CertificateIssuanceReceipt.issuance_key == issuance_key,
-            )
-        )
-        if existing is not None:
-            if config_id and not existing.config_id:
-                existing.config_id = config_id
-            if deferred_data_json and not existing.deferred_data_json:
-                existing.deferred_data_json = deferred_data_json
-            # Requirement 3: If previous process crashed while in 'sending_cert',
-            # we cannot assume non-delivery without API proof; mark uncertain to prevent duplicate send.
-            if existing.status == "sending_cert":
-                existing.status = "uncertain"
-                existing.error_details = "Previous process interrupted during sending_cert; automatic repeat prevented."
-                await session.commit()
-            return existing, False
-
-        receipt = CertificateIssuanceReceipt(
-            user_id=user_id,
-            topic_id=topic_id,
-            dialogue_id=dialogue_id,
-            issuance_key=issuance_key,
-            status="started",
-            config_id=config_id,
-            deferred_data_json=deferred_data_json,
-        )
-        try:
-            session.add(receipt)
-            await session.commit()
-            return receipt, True
-        except IntegrityError:
-            await session.rollback()
-            existing = await session.scalar(
-                select(CertificateIssuanceReceipt).where(
-                    CertificateIssuanceReceipt.user_id == user_id,
-                    CertificateIssuanceReceipt.topic_id == topic_id,
-                    CertificateIssuanceReceipt.dialogue_id == dialogue_id,
-                    CertificateIssuanceReceipt.issuance_key == issuance_key,
-                )
-            )
-            if existing is not None:
-                return existing, False
-            raise
-
-
-async def mark_receipt_sending_cert(
-    session: AsyncSession,
-    receipt_id: int,
-    user_id: int | None = None,
-) -> bool:
+    Used strictly for read-only migration lookup against pre-deploy rows
+    (``issuance_key NOT LIKE 'v2:%'``), never for document classification.
     """
-    Requirement 3 & Defect 2: Atomic compare-and-swap claiming the receipt to deliver the certificate.
-    Atomically updates status 'started' -> 'sending_cert'.
-    Returns True if successfully claimed, False if another concurrent handler claimed it.
-    """
-    if not isinstance(receipt_id, int):
-        return False
-
-    async def _cas():
-        try:
-            stmt = (
-                update(CertificateIssuanceReceipt)
-                .where(
-                    CertificateIssuanceReceipt.id == receipt_id,
-                    CertificateIssuanceReceipt.status == "started",
-                )
-                .values(status="sending_cert")
-            )
-            res = await session.execute(stmt)
-            await session.commit()
-            rowcount = getattr(res, "rowcount", None)
-            if isinstance(rowcount, int):
-                return rowcount > 0
-            return False
-        except Exception as exc:
-            log.warning("mark_receipt_sending_cert error: %s", exc)
-            return False
-
-    if user_id is not None:
-        from event_service import get_user_tx_lock
-        async with get_user_tx_lock(user_id):
-            return await _cas()
-    return await _cas()
-
-
-async def mark_receipt_cert_sent(
-    session: AsyncSession,
-    receipt_id: int,
-    message_id: str | None = None,
-    config_id: int | None = None,
-    deferred_data_json: str | None = None,
-) -> None:
-    receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
-    if receipt:
-        receipt.status = "cert_sent"
-        if message_id:
-            receipt.certificate_message_id = str(message_id)[:64]
-        if config_id:
-            receipt.config_id = config_id
-        if deferred_data_json:
-            receipt.deferred_data_json = deferred_data_json
-        await session.commit()
-
-
-async def mark_receipt_completed(
-    session: AsyncSession, receipt_id: int, invitation_message_id: str | None = None
-) -> None:
-    receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
-    if receipt:
-        receipt.status = "completed"
-        receipt.completed_at = datetime.utcnow()
-        if invitation_message_id:
-            receipt.invitation_message_id = str(invitation_message_id)[:64]
-        await session.commit()
-
-
-async def mark_receipt_failed(session: AsyncSession, receipt_id: int, error: str) -> None:
-    receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
-    if receipt:
-        receipt.status = "failed"
-        receipt.error_details = str(error)[:1000]
-        await session.commit()
-
-
-async def mark_receipt_uncertain(session: AsyncSession, receipt_id: int, error: str) -> None:
-    receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
-    if receipt:
-        receipt.status = "uncertain"
-        receipt.error_details = str(error)[:1000]
-        await session.commit()
-
-
-async def _safe_scalar(session: Any, stmt: Any) -> Any:
-    try:
-        if hasattr(session, "scalar"):
-            res = await session.scalar(stmt)
-            return res
-        if hasattr(session, "execute"):
-            res = await session.execute(stmt)
-            if hasattr(res, "scalar_one_or_none"):
-                return res.scalar_one_or_none()
-            if hasattr(res, "scalar"):
-                return res.scalar()
-    except Exception:
+    if not values:
         return None
-    return None
+    keys = {str(k) for k, v in values.items() if v is not None}
+    if not keys or not keys.issubset(_LEGACY_KEY_FIELD_NAMES):
+        return None
+    recipient = str(values.get("recipient") or "")
+    return make_legacy_issuance_key(media_id, user_id, recipient, date)
 
 
-async def claim_receipt_for_invitation(
-    session: AsyncSession,
-    receipt_id: int,
-    user_id: int | None = None,
-) -> bool:
-    """
-    Atomic compare-and-swap claiming the receipt to deliver the invitation.
-    Guarantees that concurrent handlers cannot deliver duplicate invitations.
-    """
-    if not isinstance(receipt_id, int):
-        return False
-
-    async def _cas():
-        try:
-            stmt = (
-                update(CertificateIssuanceReceipt)
-                .where(
-                    CertificateIssuanceReceipt.id == receipt_id,
-                    CertificateIssuanceReceipt.status == "cert_sent",
-                )
-                .values(status="resuming_invite")
-            )
-            res = await session.execute(stmt)
-            await session.commit()
-            rowcount = getattr(res, "rowcount", None)
-            if isinstance(rowcount, int):
-                return rowcount > 0
-            return False
-        except Exception:
-            return False
-
-    if user_id is not None:
-        from event_service import get_user_tx_lock
-        async with get_user_tx_lock(user_id):
-            return await _cas()
-    return await _cas()
+def ordered_snapshot_fields(
+    values: Mapping[str, Any] | None,
+    field_labels: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return rendered fields in deterministic template-config order."""
+    if not values:
+        return []
+    labels = field_labels or {}
+    seen: set[str] = set()
+    ordered: list[dict[str, str]] = []
+    for key in labels:
+        if key in values and values[key] is not None:
+            ordered.append({
+                "key": str(key),
+                "label": str(labels.get(key) or key),
+                "value": str(values[key]),
+            })
+            seen.add(key)
+    for key in sorted(str(k) for k in values if k not in seen):
+        val = values.get(key)
+        if val is not None:
+            ordered.append({
+                "key": key,
+                "label": str(labels.get(key) or key),
+                "value": str(val),
+            })
+    return ordered
 
 
-async def find_pending_followup_receipt(
-    session: AsyncSession,
+def build_issued_snapshot(
+    *,
+    media_id: int,
+    template_name: str | None,
+    config_identity: str | None,
+    source_sha256: str | None,
     user_id: int,
-    topic_id: int,
+    platform: str,
+    chat_id: int | None,
     dialogue_id: int,
-) -> CertificateIssuanceReceipt | None:
-    try:
-        # Requirement 2: Reconcile any stuck resuming_invite from an interrupted process
-        stuck_stmt = (
-            select(CertificateIssuanceReceipt).where(
-                CertificateIssuanceReceipt.user_id == user_id,
-                CertificateIssuanceReceipt.topic_id == topic_id,
-                CertificateIssuanceReceipt.dialogue_id == dialogue_id,
-                CertificateIssuanceReceipt.status == "resuming_invite",
-            )
-        )
-        stuck = await _safe_scalar(session, stuck_stmt)
-        if isinstance(stuck, CertificateIssuanceReceipt):
-            stuck.status = "uncertain"
-            stuck.error_details = "Process crashed or timed out during resuming_invite; marked uncertain."
-            await session.commit()
+    topic_id: int | None,
+    issue_date: str | None,
+    values: Mapping[str, Any] | None,
+    field_labels: Mapping[str, str] | None = None,
+    assistant_history_text: str | None = None,
+    pending_user_text: str | None = None,
+    pending_user_ai_context: str | None = None,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
+) -> dict[str, Any]:
+    """Capture immutable factual issuance metadata before any external delivery call."""
+    snapshot: dict[str, Any] = {
+        "version": 1,
+        "media_id": int(media_id),
+        "template_name": str(template_name) if template_name else f"#{media_id}",
+        "config_identity": config_identity,
+        "source_sha256": source_sha256,
+        "user_id": int(user_id),
+        "platform": str(platform),
+        "chat_id": int(chat_id) if chat_id is not None else None,
+        "dialogue_id": int(dialogue_id),
+        "topic_id": message_topic_id(topic_id),
+        "issue_date": issue_date,
+        "fields": ordered_snapshot_fields(values, field_labels),
+        "assistant_history_text": assistant_history_text,
+        "pending_user_text": pending_user_text,
+        "pending_user_ai_context": pending_user_ai_context,
+    }
+    clean_eids = [str(eid) for eid in (source_event_ids or ()) if eid]
+    if clean_eids:
+        snapshot["source_event_ids"] = list(dict.fromkeys(clean_eids))
+    if source_db_message_id is not None:
+        snapshot["source_db_message_id"] = int(source_db_message_id)
+    return snapshot
 
-        stmt = (
-            select(CertificateIssuanceReceipt).where(
-                CertificateIssuanceReceipt.user_id == user_id,
-                CertificateIssuanceReceipt.topic_id == topic_id,
-                CertificateIssuanceReceipt.dialogue_id == dialogue_id,
-                CertificateIssuanceReceipt.status == "cert_sent",
-            ).order_by(CertificateIssuanceReceipt.id.desc())
-        )
-        res = await _safe_scalar(session, stmt)
-        if isinstance(res, CertificateIssuanceReceipt):
-            return res
-        return None
-    except Exception:
-        return None
+
+def is_same_source_event(
+    snapshot_json: str | None,
+    *,
+    event_ids: Sequence[str] | None = None,
+    db_message_id: int | None = None,
+) -> bool:
+    """Return True if the current incoming turn replays the exact source event stored on a receipt."""
+    snapshot = deserialize_issued_snapshot(snapshot_json)
+    if not snapshot:
+        return False
+    cur_eids = [str(eid) for eid in (event_ids or ()) if eid]
+    rec_eids = snapshot.get("source_event_ids")
+    if cur_eids and isinstance(rec_eids, list) and rec_eids:
+        rec_set = {str(eid) for eid in rec_eids if eid}
+        if rec_set and all(eid in rec_set for eid in cur_eids):
+            return True
+    rec_db_id = snapshot.get("source_db_message_id")
+    if db_message_id is not None and rec_db_id is not None:
+        try:
+            if int(db_message_id) == int(rec_db_id):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
 
 
-async def reconcile_stuck_followup_receipts(
-    session: AsyncSession,
-    older_than_seconds: int = 120,
-) -> int:
+def classify_existing_receipt_reply(
+    receipt: ReceiptSnapshot,
+    *,
+    is_hidden_turn: bool,
+    same_source_event: bool,
+    event_record_failed: bool = False,
+    scope_ok: bool = True,
+) -> str | None:
+    """Decide whether a suppressed repeat RENDER_IMG_MEDIA requires a user-facing reply.
+
+    Returns ``None`` for hidden kickoffs, exact replays of the triggering event, stale
+    scopes, or actively leased concurrent deliveries; otherwise returns one of
+    ``'already_sent'``, ``'pending_continuation'``, or ``'uncertain'``.
     """
-    Reconciles receipts stuck in 'resuming_invite' or 'sending_cert' due to process crashes.
-    Marks them 'uncertain' so duplicate deliveries never occur.
-    """
+    if is_hidden_turn or same_source_event or not scope_ok:
+        return None
+    if receipt.status == STATUS_COMPLETED:
+        return "already_sent"
+    if receipt.status == STATUS_CERT_SENT:
+        if event_record_failed:
+            return "pending_continuation"
+        if receipt.continuation_status == CONT_RUNNING and receipt.lease_active:
+            return None
+        return "already_sent"
+    if receipt.status == STATUS_SENDING and receipt.lease_active:
+        return None
+    return "uncertain"
+
+
+def serialize_issued_snapshot(snapshot: Mapping[str, Any] | None) -> str | None:
+    if not snapshot:
+        return None
+    return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+
+
+def deserialize_issued_snapshot(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
     try:
-        cutoff = datetime.utcnow() - timedelta(seconds=older_than_seconds)
-        stmt = (
-            update(CertificateIssuanceReceipt)
-            .where(
-                CertificateIssuanceReceipt.status.in_(("resuming_invite", "sending_cert")),
-                CertificateIssuanceReceipt.created_at <= cutoff,
-            )
-            .values(
-                status="uncertain",
-                error_details="Reconciled from stuck in-flight state after process crash or timeout.",
-            )
-        )
-        res = await session.execute(stmt)
-        await session.commit()
-        rowcount = getattr(res, "rowcount", None)
-        return rowcount if isinstance(rowcount, int) else 0
+        parsed = json.loads(raw)
     except Exception as exc:
-        log.warning("reconcile_stuck_followup_receipts error: %s", exc)
-        return 0
-
-
-async def complete_followup_delivery(
-    session_maker: Any,
-    receipt_id: int,
-    invitation_message_id: str | None,
-    scen_cfg: CertificateFollowupConfig,
-    user_id: int,
-    topic_id: int,
-    dialogue_id: int,
-    deferred_blocks: list[Any] | None = None,
-) -> None:
-    """
-    Requirement 5 & Defect 1: Safely and atomically completes followup delivery in a single transaction:
-    1. Persists deferred service blocks (with admin target_stage priority).
-    2. Transitions user stage to admin target_stage.
-    3. Atomically marks receipt completed, clears deferred_data_json, and saves invitation_message_id.
-    All operations are committed in a single transaction under the per-user transaction lock,
-    guaranteeing that either both DATA and receipt completion commit, or neither commits.
-    """
-    from event_service import run_user_transaction
-    from automation_engine import apply_service_data_blocks
-
-    async def _op(session: AsyncSession, user: User) -> None:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        raw_blocks_to_apply = list(deferred_blocks) if deferred_blocks else None
-        if not raw_blocks_to_apply and r and r.deferred_data_json:
-            raw_blocks_to_apply = deserialize_service_blocks(r.deferred_data_json)
-
-        if raw_blocks_to_apply:
-            if scen_cfg.target_stage:
-                raw_blocks_to_apply = override_service_blocks_target_stage(raw_blocks_to_apply, scen_cfg.target_stage)
-            await apply_service_data_blocks(
-                session,
-                user=user,
-                dialogue_id=dialogue_id,
-                topic_id=topic_id,
-                blocks=raw_blocks_to_apply,
-            )
-
-        if scen_cfg.target_stage:
-            await transition_user_to_stage(session, user_id, topic_id, dialogue_id, scen_cfg.target_stage)
-
-        if r:
-            r.status = "completed"
-            r.completed_at = datetime.utcnow()
-            r.deferred_data_json = None  # Cleared upon atomic persistence
-            if invitation_message_id:
-                r.invitation_message_id = str(invitation_message_id)[:64]
-
-    await run_user_transaction(session_maker, user_id, _op)
-
-
-async def apply_pending_deferred_data_if_any(
-    session_maker: Any,
-    receipt_id: int,
-    scen_cfg: CertificateFollowupConfig,
-    user_id: int,
-    topic_id: int,
-    dialogue_id: int,
-) -> None:
-    """
-    Requirement 5 & Defect 1: Idempotently and atomically persists leftover deferred data from an interrupted
-    completed receipt in a single transaction without repeating messages or transitions.
-    """
-    from event_service import run_user_transaction
-    from automation_engine import apply_service_data_blocks
-
-    async def _op(session: AsyncSession, user: User) -> None:
-        r = await session.get(CertificateIssuanceReceipt, receipt_id)
-        if not r or not r.deferred_data_json:
-            return
-        blocks = deserialize_service_blocks(r.deferred_data_json)
-        if blocks:
-            if scen_cfg.target_stage:
-                blocks = override_service_blocks_target_stage(blocks, scen_cfg.target_stage)
-            await apply_service_data_blocks(
-                session,
-                user=user,
-                dialogue_id=dialogue_id,
-                topic_id=topic_id,
-                blocks=blocks,
-            )
-            if scen_cfg.target_stage:
-                await transition_user_to_stage(session, user_id, topic_id, dialogue_id, scen_cfg.target_stage)
-        r.deferred_data_json = None
-
-    await run_user_transaction(session_maker, user_id, _op)
-
-
-def override_service_blocks_target_stage(
-    blocks: list[Any], target_stage: str
-) -> list[Any]:
-    """
-    Enforces admin priority: ensures that admin's target_stage strictly overrides
-    any conflicting current_step emitted by AI inside <DATA> blocks.
-    """
-    if not target_stage or not blocks:
-        return blocks
-    from user_metadata import ServiceDataBlock
-    overridden = []
-    for b in blocks:
-        new_state = dict(getattr(b, "current_state", None) or {})
-        new_state["current_step"] = target_stage
-        overridden.append(
-            ServiceDataBlock(
-                current_state=new_state,
-                events=list(getattr(b, "events", []) or []),
-                metadata=dict(getattr(b, "metadata", None) or {}),
-                save_mode=getattr(b, "save_mode", "merge"),
-                raw_json=getattr(b, "raw_json", "{}"),
-                legacy=getattr(b, "legacy", False),
-            )
-        )
-    return overridden
+        log.warning("Failed to deserialize issued_snapshot_json: %s", exc)
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def serialize_service_blocks(blocks: list[Any] | None) -> str | None:
     if not blocks:
         return None
-    data = []
-    for b in blocks:
-        data.append({
+    data = [
+        {
             "current_state": getattr(b, "current_state", {}),
             "events": getattr(b, "events", []),
             "metadata": getattr(b, "metadata", {}),
             "save_mode": getattr(b, "save_mode", "merge"),
             "raw_json": getattr(b, "raw_json", "{}"),
             "legacy": getattr(b, "legacy", False),
-        })
-    return json.dumps(data, ensure_ascii=False)
+        }
+        for b in blocks
+    ]
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 def deserialize_service_blocks(raw: str | None) -> list[Any]:
     if not raw:
         return []
     from user_metadata import ServiceDataBlock
+
     try:
         items = json.loads(raw)
-        blocks = []
-        for item in items:
-            blocks.append(
-                ServiceDataBlock(
-                    current_state=dict(item.get("current_state") or {}),
-                    events=list(item.get("events") or []),
-                    metadata=dict(item.get("metadata") or {}),
-                    save_mode=str(item.get("save_mode") or "merge"),
-                    raw_json=str(item.get("raw_json") or "{}"),
-                    legacy=bool(item.get("legacy", False)),
-                )
+        if not isinstance(items, list):
+            return []
+        return [
+            ServiceDataBlock(
+                current_state=dict(item.get("current_state") or {}),
+                events=list(item.get("events") or []),
+                metadata=dict(item.get("metadata") or {}),
+                save_mode=str(item.get("save_mode") or "merge"),
+                raw_json=str(item.get("raw_json") or "{}"),
+                legacy=bool(item.get("legacy", False)),
             )
-        return blocks
+            for item in items
+            if isinstance(item, dict)
+        ]
     except Exception as exc:
         log.warning("Failed to deserialize service blocks: %s", exc)
         return []
 
 
-async def transition_user_to_stage(
+def _platform_filter(platform: str | None):
+    if platform == "max":
+        return CertificateIssuanceReceipt.user_id >= MAX_ID_OFFSET
+    if platform == "telegram":
+        return CertificateIssuanceReceipt.user_id < MAX_ID_OFFSET
+    return None
+
+
+def _build_event_text_for_receipt(receipt_id: int, snapshot: Mapping[str, Any] | None) -> str:
+    if snapshot:
+        return build_media_template_issued_system_message(
+            snapshot.get("template_name"),
+            snapshot.get("fields"),
+        )
+    return f"[СИСТЕМНОЕ СООБЩЕНИЕ: Выдан документ по шаблону (историческая запись #{receipt_id})]"
+
+
+def _extract_source_event_identity(
+    snapshot_json: str | None,
+    *,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
+) -> tuple[tuple[str, ...], int | None]:
+    """Resolve canonical source event identifiers from explicit args or snapshot JSON."""
+    eids = tuple(str(eid) for eid in (source_event_ids or ()) if eid)
+    db_id: Any = source_db_message_id
+    if (not eids or db_id is None) and snapshot_json:
+        snap = deserialize_issued_snapshot(snapshot_json)
+        if snap:
+            if not eids and isinstance(snap.get("source_event_ids"), list):
+                eids = tuple(str(eid) for eid in snap["source_event_ids"] if eid)
+            if db_id is None and snap.get("source_db_message_id") is not None:
+                db_id = snap.get("source_db_message_id")
+    norm_db_id: int | None = None
+    if db_id is not None:
+        try:
+            norm_db_id = int(db_id)
+        except (TypeError, ValueError):
+            norm_db_id = None
+    return eids, norm_db_id
+
+
+async def _find_source_event_receipt_ids(
     session: AsyncSession,
+    *,
     user_id: int,
-    topic_id: int,
-    dialogue_id: int,
-    target_step: str,
-) -> None:
-    if not target_step:
-        return
-
-    conv_state = await session.scalar(
-        select(AutomationConversationState).where(
-            AutomationConversationState.user_id == user_id,
-            AutomationConversationState.topic_id == topic_id,
-            AutomationConversationState.dialogue_id == dialogue_id,
+    event_ids: Sequence[str],
+    db_message_id: int | None,
+    only_non_claimable: bool = False,
+) -> tuple[int | None, int | None]:
+    """Return ``(non_claimable_id, claimable_id)`` for the newest receipts matching a source event."""
+    if not event_ids and db_message_id is None:
+        return None, None
+    conds = [
+        CertificateIssuanceReceipt.user_id == user_id,
+        CertificateIssuanceReceipt.issued_snapshot_json.is_not(None),
+    ]
+    if only_non_claimable:
+        conds.append(CertificateIssuanceReceipt.status.notin_(CLAIMABLE_SEND_STATUSES))
+    rows = (
+        await session.execute(
+            select(
+                CertificateIssuanceReceipt.id,
+                CertificateIssuanceReceipt.status,
+                CertificateIssuanceReceipt.issued_snapshot_json,
+            )
+            .where(*conds)
+            .order_by(CertificateIssuanceReceipt.id.desc())
         )
-    )
-    previous_step = conv_state.current_step if conv_state else None
+    ).all()
+    claimable_id: int | None = None
+    for rid, status, snap_json in rows:
+        if not is_same_source_event(snap_json, event_ids=event_ids, db_message_id=db_message_id):
+            continue
+        if status not in CLAIMABLE_SEND_STATUSES:
+            return int(rid), claimable_id
+        if claimable_id is None:
+            claimable_id = int(rid)
+    return None, claimable_id
 
-    if conv_state is None:
-        conv_state = AutomationConversationState(
+
+async def find_non_claimable_receipt_by_source_event(
+    session_maker: Any,
+    *,
+    user_id: int,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
+) -> ReceiptSnapshot | None:
+    """Return the newest non-claimable receipt triggered by the exact same source event, if any."""
+    eids, db_id = _extract_source_event_identity(
+        None,
+        source_event_ids=source_event_ids,
+        source_db_message_id=source_db_message_id,
+    )
+    if not eids and db_id is None:
+        return None
+    async with session_maker() as session:
+        non_claimable_id, _ = await _find_source_event_receipt_ids(
+            session,
             user_id=user_id,
-            topic_id=topic_id,
-            dialogue_id=dialogue_id,
-            current_step=target_step,
-            current_state_json=json.dumps({"current_step": target_step}, ensure_ascii=False),
+            event_ids=eids,
+            db_message_id=db_id,
+            only_non_claimable=True,
         )
-        session.add(conv_state)
-    else:
-        conv_state.current_step = target_step
-        try:
-            state_data = json.loads(conv_state.current_state_json or "{}")
-        except Exception:
-            state_data = {}
-        state_data["current_step"] = target_step
-        conv_state.current_state_json = json.dumps(state_data, ensure_ascii=False)
-        conv_state.updated_at = datetime.utcnow()
-
-    user = await session.get(User, user_id)
-    if user and hasattr(user, "current_step"):
-        user.current_step = target_step
-
-    if previous_step != target_step:
-        session.add(
-            AutomationStepTransition(
-                user_id=user_id,
-                dialogue_id=dialogue_id,
-                topic_id=topic_id,
-                previous_step=previous_step,
-                current_step=target_step,
-                state_json=conv_state.current_state_json,
-            )
-        )
+        if non_claimable_id is None:
+            return None
+        row = await session.get(CertificateIssuanceReceipt, non_claimable_id)
+        if row is None:
+            return None
+        return _to_receipt_snapshot(row, now=datetime.utcnow())
 
 
-async def resume_pending_certificate_followup(
-    bot_or_client: Any,
-    user_id: int,
-    topic_id: int,
-    dialogue_id: int,
+async def get_or_create_receipt(
     session_maker: Any,
     *,
-    platform: str = "telegram",
+    user_id: int,
+    topic_id: int | None,
+    dialogue_id: int,
+    issuance_key: str,
+    legacy_issuance_key: str | None = None,
     chat_id: int | None = None,
-) -> bool:
+    deferred_data_json: str | None = None,
+    issued_snapshot_json: str | None = None,
+    source_event_ids: Sequence[str] | None = None,
+    source_db_message_id: int | None = None,
+) -> tuple[ReceiptSnapshot, bool]:
+    """Find or create a durable receipt without prematurely altering in-flight statuses.
+
+    Lookup priority (all serialized inside ``run_user_transaction``):
+    1. Existing non-claimable receipt for the exact same source event (regardless of
+       date rollover, altered AI parameters, template, or topic/dialogue change).
+    2. Existing receipt matching ``(user_id, topic_id, dialogue_id, issuance_key)``
+       or read-only ``legacy_issuance_key``.
+    3. Existing claimable receipt (``started`` / ``failed_before_send``) for the exact
+       same source event, so concurrent attempts serialize and retries reuse one row.
     """
-    Resumes delivery of Message 2 (invitation) if Message 1 (certificate) was already delivered
-    (status == 'cert_sent').
-    - Does NOT re-send certificate (zero duplication).
-    - Does NOT require AI to issue RENDER_IMG_MEDIA again.
-    - Protected against concurrent execution via atomic status claim ('resuming_invite').
-    - Applies deferred data blocks with admin target_stage priority without window.
-    - Sends to actual recipient (chat_id if provided, else user_id).
-    """
-    receipt_id = None
-    config_id = None
-    deferred_raw = None
+    from event_service import run_user_transaction
 
-    async with session_maker() as session:
-        receipt = await find_pending_followup_receipt(session, user_id, topic_id, dialogue_id)
-        if receipt is None:
-            return False
-        receipt_id = receipt.id
-        config_id = receipt.config_id
-        deferred_raw = receipt.deferred_data_json
-
-    async with session_maker() as session:
-        claimed = await claim_receipt_for_invitation(session, receipt_id)
-        if not claimed:
-            # Another concurrent handler already claimed resumption
-            return False
-
-    async with session_maker() as session:
-        scen_cfg = await session.get(CertificateFollowupConfig, config_id) if config_id else None
-        if scen_cfg is None or not scen_cfg.is_active:
-            # Config missing or disabled; close receipt without duplicate action
-            await mark_receipt_completed(session, receipt_id)
-            return False
-
-        user = await session.get(User, user_id)
-        user_context = {
-            "name": (user.name if user else "") or "",
-            "fio": (user.name if user else "") or "",
-            "date": "",
-        }
-
-    invite_text = render_invitation(scen_cfg.invitation_text, user_context)
-
-    effective_chat_id = chat_id if chat_id is not None else user_id
-    sent_msg_id = None
-    try:
-        if platform == "telegram":
-            keyboard = build_followup_telegram_keyboard(scen_cfg, receipt_id=receipt_id)
-            sent = await bot_or_client.send_message(
-                chat_id=effective_chat_id,
-                text=invite_text,
-                parse_mode="HTML",
-                reply_markup=keyboard,
-            )
-            sent_msg_id = getattr(sent, "message_id", None)
-        else:
-            keyboard = build_followup_max_keyboard(scen_cfg, receipt_id=receipt_id)
-            sent = await bot_or_client.send_message(
-                chat_id=effective_chat_id,
-                text=invite_text,
-                attachments=keyboard,
-            )
-            from max_messenger_bot.models import extract_sent_message_id
-            sent_msg_id = extract_sent_message_id(sent) or (
-                str(sent) if sent and not isinstance(sent, (dict, list)) else None
-            )
-    except Exception as exc:
-        log.error("Failed to deliver resumed invitation user_id=%s chat_id=%s: %s", user_id, effective_chat_id, exc)
-        # Requirement 2: Do NOT blind-reset to cert_sent! Mark uncertain so no duplicate invite is sent
-        async with session_maker() as session:
-            await mark_receipt_uncertain(session, receipt_id, f"Resumption delivery failed/uncertain: {exc}")
-        return False
-
-    # Safely complete delivery and persist DATA without window (Requirement 5)
-    deferred_blocks = deserialize_service_blocks(deferred_raw) if deferred_raw else None
-    await complete_followup_delivery(
-        session_maker,
-        receipt_id=receipt_id,
-        invitation_message_id=str(sent_msg_id) if sent_msg_id else None,
-        scen_cfg=scen_cfg,
-        user_id=user_id,
-        topic_id=topic_id,
-        dialogue_id=dialogue_id,
-        deferred_blocks=deferred_blocks,
+    norm_topic = scope_topic_id(topic_id)
+    cur_eids, cur_db_id = _extract_source_event_identity(
+        issued_snapshot_json,
+        source_event_ids=source_event_ids,
+        source_db_message_id=source_db_message_id,
     )
-    return True
 
+    async def _find_existing(session: AsyncSession) -> tuple[CertificateIssuanceReceipt | None, bool]:
+        non_claimable_id, claimable_id = await _find_source_event_receipt_ids(
+            session,
+            user_id=user_id,
+            event_ids=cur_eids,
+            db_message_id=cur_db_id,
+        )
+        if non_claimable_id is not None:
+            matched = await session.get(CertificateIssuanceReceipt, non_claimable_id)
+            if matched is not None:
+                return matched, True
 
-class CertCallbackResult:
-    def __init__(
-        self,
-        success: bool,
-        response_text: str = "",
-        alert_text: str = "",
-        target_step: str | None = None,
-        is_repeat: bool = False,
-        is_test: bool = False,
-    ):
-        self.success = success
-        self.response_text = response_text
-        self.alert_text = alert_text
-        self.target_step = target_step
-        self.is_repeat = is_repeat
-        self.is_test = is_test
-
-
-async def handle_cert_meet_click(
-    session_maker: Any,
-    user_id: int,
-    topic_id: int,
-    dialogue_id: int,
-    callback_data: str,
-    *,
-    is_admin_user: bool = False,
-) -> CertCallbackResult:
-    """
-    Handles cert_meet callback query with strict validations:
-    - Rejects unknown config_id / action_id (never defaults to accept).
-    - Requires active scenario config.
-    - Requires confirmed issuance receipt for matching user, topic, dialogue.
-    - Detects repeat clicks (idempotency): does not alter stage or re-send messages.
-    - Handles test send clicks without modifying admin's real dialogue stage.
-    """
-    parts = (callback_data or "").split(":")
-    if len(parts) < 3 or parts[0] != "cert_meet":
-        return CertCallbackResult(False, alert_text="Некорректный формат данных кнопки.")
-
-    # 1. Test click path: cert_meet:test:<config_id>:<action_id>
-    if parts[1] == "test":
-        if not is_admin_user:
-            return CertCallbackResult(False, alert_text="⛔️ Тестовые кнопки доступны только администраторам.")
-        if len(parts) < 4:
-            return CertCallbackResult(False, alert_text="Некорректный формат тестовой кнопки.")
-        try:
-            config_id = int(parts[2])
-        except ValueError:
-            return CertCallbackResult(False, alert_text="Некорректный ID конфигурации.")
-        action_id = parts[3]
-
-        async with session_maker() as session:
-            config = await session.get(CertificateFollowupConfig, config_id)
-            if not config:
-                return CertCallbackResult(False, alert_text="Сценарий не найден.")
-            buttons = parse_buttons_config(config.buttons_config_json)
-            btn = next((b for b in buttons if b["id"] == action_id), None)
-            if not btn:
-                return CertCallbackResult(False, alert_text="Кнопка не найдена в сценарии.")
-
-            # Test mode: do NOT update user.current_step, do NOT record transition
-            return CertCallbackResult(
-                True,
-                response_text=f"🧪 [Тест] Ответ бота:\n{btn.get('response_text', '')}\n\n(Ваш реальный этап диалога не изменён)",
-                alert_text=f"🧪 Тестовый выбор: «{btn['text']}». Реальный этап не изменён.",
-                target_step=btn["target_step"],
-                is_test=True,
+        existing = await session.scalar(
+            select(CertificateIssuanceReceipt).where(
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.topic_id == norm_topic,
+                CertificateIssuanceReceipt.dialogue_id == dialogue_id,
+                CertificateIssuanceReceipt.issuance_key == issuance_key,
             )
+        )
+        if existing is not None:
+            return existing, False
+        if legacy_issuance_key and legacy_issuance_key != issuance_key:
+            legacy = await session.scalar(
+                select(CertificateIssuanceReceipt).where(
+                    CertificateIssuanceReceipt.user_id == user_id,
+                    CertificateIssuanceReceipt.topic_id == norm_topic,
+                    CertificateIssuanceReceipt.dialogue_id == dialogue_id,
+                    CertificateIssuanceReceipt.issuance_key == legacy_issuance_key,
+                    ~CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX),
+                )
+            )
+            if legacy is not None:
+                return legacy, False
 
-    # 2. Production click path: cert_meet:<action_id>:<config_id>[:<receipt_id>]
-    action_id = parts[1]
+        if claimable_id is not None:
+            claimable = await session.get(CertificateIssuanceReceipt, claimable_id)
+            if claimable is not None:
+                return claimable, True
+        return None, False
+
+    async def _op(session: AsyncSession, _user: User) -> tuple[ReceiptSnapshot, bool]:
+        now = datetime.utcnow()
+        existing, matched_by_source_event = await _find_existing(session)
+        if existing is not None:
+            if existing.status in CLAIMABLE_SEND_STATUSES:
+                if chat_id is not None:
+                    existing.chat_id = chat_id
+                key_changed = (
+                    int(existing.topic_id),
+                    int(existing.dialogue_id),
+                    str(existing.issuance_key),
+                ) != (norm_topic, dialogue_id, issuance_key)
+                if not (matched_by_source_event and key_changed):
+                    existing.deferred_data_json = deferred_data_json
+                    if issued_snapshot_json is not None:
+                        existing.issued_snapshot_json = issued_snapshot_json
+                existing.updated_at = now
+                await session.flush()
+            elif existing.chat_id is None and chat_id is not None:
+                existing.chat_id = chat_id
+                await session.flush()
+            return _to_receipt_snapshot(existing, now=now), False
+
+        receipt = CertificateIssuanceReceipt(
+            user_id=user_id,
+            topic_id=norm_topic,
+            dialogue_id=dialogue_id,
+            issuance_key=issuance_key,
+            status=STATUS_STARTED,
+            chat_id=chat_id,
+            deferred_data_json=deferred_data_json,
+            issued_snapshot_json=issued_snapshot_json,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(receipt)
+        await session.flush()
+        return _to_receipt_snapshot(receipt, now=now), True
+
     try:
-        config_id = int(parts[2])
-    except ValueError:
-        return CertCallbackResult(False, alert_text="Некорректный ID сценария.")
-
-    receipt_id = None
-    if len(parts) >= 4 and parts[3].isdigit():
-        receipt_id = int(parts[3])
-
-    from event_service import get_user_tx_lock
-
-    async with get_user_tx_lock(user_id):
+        return await run_user_transaction(session_maker, user_id, _op)
+    except IntegrityError:
         async with session_maker() as session:
-            try:
-                # Check active config
-                config = await session.get(CertificateFollowupConfig, config_id)
-                if config is None:
-                    return CertCallbackResult(False, alert_text="❌ Сценарий не найден или был удалён.")
-                if not config.is_active:
-                    return CertCallbackResult(False, alert_text="⚠️ Этот сценарий сейчас отключен администратором.")
+            existing, _ = await _find_existing(session)
+            if existing is not None:
+                return _to_receipt_snapshot(existing, now=datetime.utcnow()), False
+            raise
 
-                # Match button
-                buttons = parse_buttons_config(config.buttons_config_json)
-                btn = next((b for b in buttons if b["id"] == action_id), None)
-                if not btn:
-                    return CertCallbackResult(False, alert_text="❌ Неизвестное действие кнопки.")
 
-                # Find confirmed receipt
-                receipt = None
-                if receipt_id and receipt_id > 0:
-                    receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
-                if receipt is None:
-                    receipt = await session.scalar(
-                        select(CertificateIssuanceReceipt).where(
-                            CertificateIssuanceReceipt.user_id == user_id,
-                            CertificateIssuanceReceipt.topic_id == topic_id,
-                            CertificateIssuanceReceipt.dialogue_id == dialogue_id,
-                            CertificateIssuanceReceipt.config_id == config_id,
-                        ).order_by(CertificateIssuanceReceipt.id.desc())
-                    )
+_UNSET = object()
 
-                if receipt is None:
-                    return CertCallbackResult(False, alert_text="❌ Подтверждение выдачи сертификата не найдено.")
 
-                # Requirement 4: Verify receipt belongs to user, topic and dialogue
-                if receipt.user_id != user_id or receipt.topic_id != topic_id or receipt.dialogue_id != dialogue_id:
-                    return CertCallbackResult(False, alert_text="⛔️ Приглашение не принадлежит вашему текущему диалогу.")
+async def claim_receipt_for_sending(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+    chat_id: int | None = None,
+    deferred_data_json: str | None | object = _UNSET,
+    issued_snapshot_json: str | None | object = _UNSET,
+    issuance_key: str | None = None,
+    legacy_issuance_key: str | None = None,
+    topic_id: int | None | object = _UNSET,
+    dialogue_id: int | None | object = _UNSET,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
+) -> str | None:
+    """Atomically claim ``started`` or ``failed_before_send`` receipt with a fenced lease.
 
-                # Requirement 4: Verify receipt config_id matches callback config_id
-                if receipt.config_id is not None and receipt.config_id != config_id:
-                    return CertCallbackResult(False, alert_text="⛔️ Конфигурация сценария не совпадает с выданным сертификатом.")
+    Never claims legacy ``failed``, ``sending_cert``, ``uncertain``, ``cert_sent``, or ``completed``.
+    When optional ``issuance_key`` / ``topic_id`` / ``dialogue_id`` are supplied (e.g. retrying a
+    ``failed_before_send`` source event after a date rollover or altered AI fields), updates them
+    atomically alongside ``issued_snapshot_json`` after verifying no conflicting receipt exists.
+    """
+    from event_service import run_user_transaction
 
-                # Requirement 4: Do not accept buttons before invitation itself is confirmed sent (completed)
-                if receipt.status != "completed":
-                    return CertCallbackResult(
-                        False,
-                        alert_text="⚠️ Приглашение ещё не было отправлено или ожидает подтверждения.",
-                    )
+    token = uuid.uuid4().hex
+    base_values: dict[str, Any] = {
+        "status": STATUS_SENDING,
+        "claim_token": token,
+        "error_details": None,
+    }
+    if chat_id is not None:
+        base_values["chat_id"] = chat_id
+    if deferred_data_json is not _UNSET:
+        base_values["deferred_data_json"] = deferred_data_json
+    if issued_snapshot_json is not _UNSET:
+        base_values["issued_snapshot_json"] = issued_snapshot_json
 
-                # Idempotency / Repeat click check
-                if receipt.selected_button_id is not None:
-                    prev_btn = next((b for b in buttons if b["id"] == receipt.selected_button_id), None)
-                    prev_label = prev_btn["text"] if prev_btn else receipt.selected_button_id
-                    return CertCallbackResult(
-                        False,
-                        alert_text=f"ℹ️ Вы уже выбрали: «{prev_label}». Повторный выбор не требуется.",
-                        is_repeat=True,
-                    )
-
-                # Requirement 4 & Defect 1: Atomic CAS for button selection and state transition in ONE transaction
-                target_receipt_id = receipt.id
-                now = datetime.utcnow()
-                stmt = (
-                    update(CertificateIssuanceReceipt)
-                    .where(
-                        CertificateIssuanceReceipt.id == target_receipt_id,
-                        CertificateIssuanceReceipt.selected_button_id.is_(None),
-                    )
-                    .values(
-                        selected_button_id=action_id,
-                        selected_at=now,
+    async def _op(session: AsyncSession, _user: User) -> str | None:
+        now = datetime.utcnow()
+        op_values = {
+            **base_values,
+            "lease_until": now + timedelta(seconds=lease_seconds),
+            "send_started_at": now,
+            "updated_at": now,
+        }
+        if issuance_key is not None or topic_id is not _UNSET or dialogue_id is not _UNSET:
+            current = await session.get(CertificateIssuanceReceipt, receipt_id)
+            if current is None or int(current.user_id) != int(user_id) or current.status not in CLAIMABLE_SEND_STATUSES:
+                return None
+            target_topic = scope_topic_id(topic_id) if topic_id is not _UNSET else int(current.topic_id)
+            target_dialogue = int(dialogue_id) if dialogue_id is not _UNSET else int(current.dialogue_id)
+            target_key = str(issuance_key) if issuance_key is not None else str(current.issuance_key)
+            if (target_topic, target_dialogue, target_key) != (
+                int(current.topic_id),
+                int(current.dialogue_id),
+                str(current.issuance_key),
+            ):
+                conflict = await session.scalar(
+                    select(CertificateIssuanceReceipt.id).where(
+                        CertificateIssuanceReceipt.user_id == user_id,
+                        CertificateIssuanceReceipt.topic_id == target_topic,
+                        CertificateIssuanceReceipt.dialogue_id == target_dialogue,
+                        CertificateIssuanceReceipt.issuance_key == target_key,
+                        CertificateIssuanceReceipt.id != receipt_id,
                     )
                 )
-                res = await session.execute(stmt)
-                rowcount = getattr(res, "rowcount", None)
-                if not (isinstance(rowcount, int) and rowcount > 0):
-                    # CAS lost: another concurrent request already selected a button
-                    await session.rollback()
-                    async with session_maker() as fresh_sess:
-                        fresh_receipt = await fresh_sess.get(CertificateIssuanceReceipt, target_receipt_id)
-                        prev_id = (fresh_receipt.selected_button_id if fresh_receipt else None) or action_id
-                        prev_btn = next((b for b in buttons if b["id"] == prev_id), None)
-                        prev_label = prev_btn["text"] if prev_btn else prev_id
-                    return CertCallbackResult(
-                        False,
-                        alert_text=f"ℹ️ Вы уже выбрали: «{prev_label}». Повторный выбор не требуется.",
-                        is_repeat=True,
+                if conflict is not None:
+                    return None
+                if legacy_issuance_key and legacy_issuance_key != target_key:
+                    legacy_conflict = await session.scalar(
+                        select(CertificateIssuanceReceipt.id).where(
+                            CertificateIssuanceReceipt.user_id == user_id,
+                            CertificateIssuanceReceipt.topic_id == target_topic,
+                            CertificateIssuanceReceipt.dialogue_id == target_dialogue,
+                            CertificateIssuanceReceipt.issuance_key == legacy_issuance_key,
+                            ~CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX),
+                            CertificateIssuanceReceipt.id != receipt_id,
+                        )
                     )
-
-                # CAS won: execute state transition and AutomationStepTransition in the SAME atomic transaction
-                # Strictly NO intermediate commit here!
-                target_step = btn["target_step"]
-                response_text = btn.get("response_text") or "Спасибо за ответ!"
-                receipt.selected_button_id = action_id
-                receipt.selected_at = now
-
-                await transition_user_to_stage(
+                    if legacy_conflict is not None:
+                        return None
+                op_values["topic_id"] = target_topic
+                op_values["dialogue_id"] = target_dialogue
+                op_values["issuance_key"] = target_key
+        if issued_snapshot_json is not _UNSET and isinstance(issued_snapshot_json, str):
+            claim_eids, claim_db_id = _extract_source_event_identity(issued_snapshot_json)
+            if claim_eids or claim_db_id is not None:
+                other_nc_id, _ = await _find_source_event_receipt_ids(
                     session,
                     user_id=user_id,
-                    topic_id=topic_id,
-                    dialogue_id=dialogue_id,
-                    target_step=target_step,
+                    event_ids=claim_eids,
+                    db_message_id=claim_db_id,
+                    only_non_claimable=True,
                 )
+                if other_nc_id is not None and other_nc_id != int(receipt_id):
+                    return None
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.status.in_(CLAIMABLE_SEND_STATUSES),
+            )
+            .values(**op_values)
+        )
+        return token if (getattr(res, "rowcount", 0) or 0) > 0 else None
 
-                # Single atomic commit for CAS update, step transition, and AutomationStepTransition
-                await session.commit()
+    return await run_user_transaction(session_maker, user_id, _op)
 
-                return CertCallbackResult(
-                    True,
-                    response_text=response_text,
-                    alert_text="✅ Выбор сохранён.",
-                    target_step=target_step,
+
+async def mark_receipt_failed_before_send(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+    claim_token: str | None,
+    error: str,
+) -> bool:
+    """Record proven non-delivery before external send or rejected deterministically by API."""
+    from event_service import run_user_transaction
+
+    now = datetime.utcnow()
+
+    async def _op(session: AsyncSession, _user: User) -> bool:
+        if claim_token is not None:
+            cond = (
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.status == STATUS_SENDING,
+                CertificateIssuanceReceipt.claim_token == claim_token,
+            )
+        else:
+            cond = (
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.status == STATUS_STARTED,
+            )
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(*cond)
+            .values(
+                status=STATUS_FAILED_BEFORE_SEND,
+                claim_token=None,
+                lease_until=None,
+                send_started_at=None,
+                error_details=str(error)[:1000],
+                updated_at=now,
+            )
+        )
+        return (getattr(res, "rowcount", 0) or 0) > 0
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def mark_receipt_delivery_uncertain(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+    claim_token: str,
+    error: str,
+) -> bool:
+    """Mark document delivery itself as uncertain (fenced by claim_token)."""
+    from event_service import run_user_transaction
+
+    now = datetime.utcnow()
+
+    async def _op(session: AsyncSession, _user: User) -> bool:
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.status == STATUS_SENDING,
+                CertificateIssuanceReceipt.claim_token == claim_token,
+            )
+            .values(
+                status=STATUS_UNCERTAIN,
+                claim_token=None,
+                lease_until=None,
+                error_details=str(error)[:1000],
+                updated_at=now,
+            )
+        )
+        return (getattr(res, "rowcount", 0) or 0) > 0
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def mark_receipt_cert_sent(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+    claim_token: str,
+    message_id: str | None = None,
+    chat_id: int | None = None,
+) -> bool:
+    """Persist external API confirmation of document delivery (Phase 1 -> cert_sent).
+
+    Fenced by ``claim_token`` on ``sending_cert``. Also upgrades an ``uncertain`` row
+    with no ``certificate_message_id`` when the external API returns a confirmed message_id
+    after a lease expired mid-request (since ``uncertain`` is never re-sent).
+    """
+    from event_service import run_user_transaction
+
+    now = datetime.utcnow()
+    clean_msg_id = str(message_id)[:64] if message_id is not None and str(message_id).strip() else None
+
+    values: dict[str, Any] = {
+        "status": STATUS_CERT_SENT,
+        "event_status": EVENT_PENDING,
+        "continuation_status": CONT_PENDING,
+        "certificate_message_id": clean_msg_id,
+        "claim_token": None,
+        "lease_until": None,
+        "send_started_at": None,
+        "error_details": None,
+        "updated_at": now,
+    }
+    if chat_id is not None:
+        values["chat_id"] = chat_id
+
+    async def _op(session: AsyncSession, _user: User) -> bool:
+        if clean_msg_id is not None:
+            ownership = or_(
+                (CertificateIssuanceReceipt.status == STATUS_SENDING)
+                & (CertificateIssuanceReceipt.claim_token == claim_token),
+                (CertificateIssuanceReceipt.status == STATUS_UNCERTAIN)
+                & (CertificateIssuanceReceipt.certificate_message_id.is_(None)),
+            )
+        else:
+            ownership = (CertificateIssuanceReceipt.status == STATUS_SENDING) & (
+                CertificateIssuanceReceipt.claim_token == claim_token
+            )
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                ownership,
+            )
+            .values(**values)
+        )
+        return (getattr(res, "rowcount", 0) or 0) > 0
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def record_issuance_event_and_data(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+) -> EventRecordResult:
+    """Atomically record ordered history messages, neutral system_event, and deferred <DATA>.
+
+    Reads strictly from ``issued_snapshot_json`` and ``deferred_data_json`` persisted on the
+    receipt, so recovery does not depend on re-rendering or current template configuration.
+    Does not inject synthetic ``User.metadata_json`` entries or synthetic ``AutomationEvent``s,
+    and never overrides ``current_step``.
+    """
+    from automation_engine import apply_service_data_blocks
+    from event_service import run_user_transaction
+
+    now = datetime.utcnow()
+
+    async def _op(session: AsyncSession, user: User) -> EventRecordResult:
+        receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
+        if receipt is None or receipt.user_id != user_id:
+            return EventRecordResult(False, None, None, False, (), False)
+
+        msg_topic = message_topic_id(receipt.topic_id)
+        current_scope = (
+            user.current_dialogue_id == receipt.dialogue_id and user.current_topic_id == msg_topic
+        )
+        snapshot = deserialize_issued_snapshot(receipt.issued_snapshot_json)
+
+        if receipt.event_status == EVENT_RECORDED and receipt.event_message_id is not None:
+            event_msg = await session.get(Message, receipt.event_message_id)
+            event_text = (
+                event_msg.content if event_msg and event_msg.content else _build_event_text_for_receipt(receipt.id, snapshot)
+            )
+            return EventRecordResult(True, receipt.event_message_id, event_text, current_scope, (), True)
+
+        if receipt.status not in (STATUS_CERT_SENT, STATUS_COMPLETED):
+            return EventRecordResult(False, None, None, current_scope, (), False)
+
+        event_text = _build_event_text_for_receipt(receipt.id, snapshot)
+        history_persisted = False
+        user_message_persisted = False
+
+        if receipt.event_message_id is None:
+            if snapshot:
+                pending_user_text = snapshot.get("pending_user_text")
+                if pending_user_text is not None:
+                    session.add(
+                        Message(
+                            user_id=user_id,
+                            dialogue_id=receipt.dialogue_id,
+                            topic_id=msg_topic,
+                            role="user",
+                            content=str(pending_user_text),
+                            ai_context_content=snapshot.get("pending_user_ai_context"),
+                            timestamp=now,
+                        )
+                    )
+                    await session.flush()
+                    history_persisted = True
+                    user_message_persisted = True
+
+                assistant_text = snapshot.get("assistant_history_text")
+                if assistant_text is not None:
+                    session.add(
+                        Message(
+                            user_id=user_id,
+                            dialogue_id=receipt.dialogue_id,
+                            topic_id=msg_topic,
+                            role="assistant",
+                            content=str(assistant_text),
+                            timestamp=now,
+                        )
+                    )
+                    await session.flush()
+                    history_persisted = True
+
+            event_msg = await record_system_event(
+                session,
+                user_id=user_id,
+                dialogue_id=receipt.dialogue_id,
+                topic_id=msg_topic,
+                text=event_text,
+            )
+            event_msg_id = int(event_msg.id)
+        else:
+            event_msg_id = int(receipt.event_message_id)
+
+        event_names: tuple[str, ...] = ()
+        blocks = deserialize_service_blocks(receipt.deferred_data_json)
+        if blocks:
+            apply_res = await apply_service_data_blocks(
+                session,
+                user=user,
+                dialogue_id=receipt.dialogue_id,
+                topic_id=msg_topic,
+                blocks=blocks,
+            )
+            event_names = tuple(apply_res.event_names)
+        receipt.deferred_data_json = None
+
+        receipt.event_status = EVENT_RECORDED
+        receipt.event_message_id = event_msg_id
+        receipt.event_recorded_at = now
+        receipt.updated_at = now
+        if receipt.continuation_status is None:
+            receipt.continuation_status = CONT_PENDING
+
+        if receipt.continuation_status == CONT_PENDING and receipt.status == STATUS_CERT_SENT:
+            if not current_scope:
+                receipt.continuation_status = CONT_SKIPPED
+                receipt.continuation_error = "skipped_scope_changed"
+                receipt.status = STATUS_COMPLETED
+                receipt.completed_at = now
+            elif not is_post_issuance_continuation_enabled():
+                receipt.continuation_status = CONT_SKIPPED
+                receipt.continuation_error = "disabled_by_config"
+                receipt.status = STATUS_COMPLETED
+                receipt.completed_at = now
+
+        await session.flush()
+        return EventRecordResult(
+            True,
+            event_msg_id,
+            event_text,
+            current_scope,
+            event_names,
+            history_persisted,
+            user_message_persisted=user_message_persisted,
+        )
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def flush_legacy_deferred_data_if_any(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+) -> tuple[str, ...]:
+    """Idempotently persist leftover deferred <DATA> on an already-completed receipt."""
+    from automation_engine import apply_service_data_blocks
+    from event_service import run_user_transaction
+
+    async def _op(session: AsyncSession, user: User) -> tuple[str, ...]:
+        receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
+        if receipt is None or receipt.user_id != user_id or not receipt.deferred_data_json:
+            return ()
+        if receipt.status not in (STATUS_CERT_SENT, STATUS_COMPLETED):
+            return ()
+        blocks = deserialize_service_blocks(receipt.deferred_data_json)
+        event_names: tuple[str, ...] = ()
+        if blocks:
+            res = await apply_service_data_blocks(
+                session,
+                user=user,
+                dialogue_id=receipt.dialogue_id,
+                topic_id=message_topic_id(receipt.topic_id),
+                blocks=blocks,
+            )
+            event_names = tuple(res.event_names)
+        receipt.deferred_data_json = None
+        receipt.updated_at = datetime.utcnow()
+        await session.flush()
+        return event_names
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def _has_newer_dialogue_message(
+    session: AsyncSession,
+    *,
+    user_id: int,
+    dialogue_id: int,
+    topic_id: int | None,
+    after_message_id: int,
+) -> bool:
+    topic_cond = Message.topic_id == topic_id if topic_id is not None else Message.topic_id.is_(None)
+    existing_id = await session.scalar(
+        select(Message.id)
+        .where(
+            Message.user_id == user_id,
+            Message.dialogue_id == dialogue_id,
+            topic_cond,
+            Message.role.in_(("user", "assistant")),
+            Message.id > after_message_id,
+        )
+        .limit(1)
+    )
+    return existing_id is not None
+
+
+async def claim_receipt_for_continuation(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
+    max_attempts: int = MAX_CRASH_RECOVERY_ATTEMPTS,
+) -> ContinuationClaim | None:
+    """Atomically claim Phase 3 continuation with a fenced lease."""
+    from event_service import run_user_transaction
+
+    now = datetime.utcnow()
+    token = uuid.uuid4().hex
+    lease_until = now + timedelta(seconds=lease_seconds)
+
+    async def _op(session: AsyncSession, user: User) -> ContinuationClaim | None:
+        receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
+        if receipt is None or receipt.user_id != user_id:
+            return None
+        if (
+            receipt.status != STATUS_CERT_SENT
+            or receipt.event_status != EVENT_RECORDED
+            or receipt.continuation_status != CONT_PENDING
+            or receipt.event_message_id is None
+        ):
+            return None
+
+        if not is_post_issuance_continuation_enabled():
+            receipt.continuation_status = CONT_SKIPPED
+            receipt.continuation_error = "disabled_by_config"
+            receipt.status = STATUS_COMPLETED
+            receipt.completed_at = now
+            receipt.updated_at = now
+            await session.flush()
+            return None
+
+        msg_topic = message_topic_id(receipt.topic_id)
+        if user.current_dialogue_id != receipt.dialogue_id or user.current_topic_id != msg_topic:
+            receipt.continuation_status = CONT_SKIPPED
+            receipt.continuation_error = "skipped_scope_changed"
+            receipt.status = STATUS_COMPLETED
+            receipt.completed_at = now
+            receipt.updated_at = now
+            await session.flush()
+            return None
+
+        if await _has_newer_dialogue_message(
+            session,
+            user_id=user_id,
+            dialogue_id=receipt.dialogue_id,
+            topic_id=msg_topic,
+            after_message_id=int(receipt.event_message_id),
+        ):
+            receipt.continuation_status = CONT_SKIPPED
+            receipt.continuation_error = "superseded_by_newer_message"
+            receipt.status = STATUS_COMPLETED
+            receipt.completed_at = now
+            receipt.updated_at = now
+            await session.flush()
+            return None
+
+        attempts_before = int(receipt.continuation_attempts or 0)
+        if attempts_before >= max_attempts:
+            receipt.continuation_status = CONT_UNCERTAIN
+            receipt.continuation_error = "continuation_attempt_limit_reached"
+            receipt.status = STATUS_COMPLETED
+            receipt.completed_at = now
+            receipt.updated_at = now
+            await session.flush()
+            return None
+
+        event_msg = await session.get(Message, int(receipt.event_message_id))
+        if event_msg and event_msg.content:
+            event_text = str(event_msg.content)
+        else:
+            event_text = _build_event_text_for_receipt(
+                receipt.id, deserialize_issued_snapshot(receipt.issued_snapshot_json)
+            )
+
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                CertificateIssuanceReceipt.event_status == EVENT_RECORDED,
+                CertificateIssuanceReceipt.continuation_status == CONT_PENDING,
+                CertificateIssuanceReceipt.continuation_attempts < max_attempts,
+            )
+            .values(
+                continuation_status=CONT_RUNNING,
+                claim_token=token,
+                lease_until=lease_until,
+                send_started_at=None,
+                continuation_attempts=attempts_before + 1,
+                updated_at=now,
+            )
+        )
+        if (getattr(res, "rowcount", 0) or 0) <= 0:
+            return None
+
+        return ContinuationClaim(
+            receipt_id=int(receipt.id),
+            user_id=user_id,
+            chat_id=receipt.chat_id,
+            dialogue_id=int(receipt.dialogue_id),
+            topic_id=msg_topic,
+            claim_token=token,
+            event_message_id=int(receipt.event_message_id),
+            event_text=event_text,
+            attempts=attempts_before + 1,
+        )
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def renew_receipt_lease(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    claim_token: str,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
+) -> bool:
+    """Extend an active lease only if the caller still owns the unexpired claim_token."""
+    now = datetime.utcnow()
+    new_lease = now + timedelta(seconds=lease_seconds)
+    async with session_maker() as session:
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.claim_token == claim_token,
+                CertificateIssuanceReceipt.lease_until > now,
+            )
+            .values(lease_until=new_lease, updated_at=now)
+        )
+        await session.commit()
+        return (getattr(res, "rowcount", 0) or 0) > 0
+
+
+@asynccontextmanager
+async def receipt_lease_heartbeat(
+    session_maker: Any,
+    receipt_id: int,
+    claim_token: str,
+    *,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
+):
+    """Keep a claimed receipt lease alive while the owning coroutine is actively running."""
+    lease_lost = asyncio.Event()
+    interval = max(0.05, float(lease_seconds) / 3.0)
+
+    async def _beat() -> None:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                ok = await renew_receipt_lease(
+                    session_maker,
+                    receipt_id,
+                    claim_token=claim_token,
+                    lease_seconds=lease_seconds,
                 )
-            except Exception:
-                await session.rollback()
+                if not ok:
+                    lease_lost.set()
+                    return
+            except asyncio.CancelledError:
                 raise
+            except Exception as exc:
+                log.warning("Receipt lease heartbeat error receipt_id=%s: %s", receipt_id, exc)
+
+    task = asyncio.create_task(_beat())
+    try:
+        yield lease_lost
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+async def mark_continuation_send_started(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+    claim_token: str,
+    deferred_service_blocks: Any = None,
+    service_scope: tuple[int | None, int | None] | None = None,
+    check_current_scope: bool = False,
+    event_names_out: list[str] | None = None,
+    reason_out: list[str] | None = None,
+) -> bool:
+    """Fenced gate called immediately before any irreversible continuation side effect.
+
+    Atomically sets ``send_started_at`` (at most once per receipt while ``claim_token``
+    and ``lease_until`` remain valid), optionally verifies the user's current scope,
+    and applies any deferred ``<DATA>`` blocks inside the same ``run_user_transaction``.
+    """
+    from automation_engine import apply_service_data_blocks
+    from event_service import run_user_transaction
+
+    async def _op(session: AsyncSession, user: User) -> bool:
+        # Capture UTC clock *inside* the locked transaction (after waiting on row/user locks)
+        # so a lease that expired while waiting cannot pass the gate.
+        now = datetime.utcnow()
+        receipt = await session.get(CertificateIssuanceReceipt, receipt_id)
+        if (
+            receipt is None
+            or receipt.user_id != user_id
+            or receipt.status != STATUS_CERT_SENT
+            or receipt.continuation_status != CONT_RUNNING
+            or receipt.claim_token != claim_token
+            or receipt.send_started_at is not None
+            or (receipt.lease_until is not None and receipt.lease_until <= now)
+        ):
+            if reason_out is not None:
+                reason_out.append("lease_lost")
+            return False
+
+        msg_topic = message_topic_id(receipt.topic_id)
+        if check_current_scope and (
+            user.current_dialogue_id != receipt.dialogue_id or user.current_topic_id != msg_topic
+        ):
+            if reason_out is not None:
+                reason_out.append("scope_changed")
+            return False
+
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
+                CertificateIssuanceReceipt.claim_token == claim_token,
+                CertificateIssuanceReceipt.send_started_at.is_(None),
+                or_(
+                    CertificateIssuanceReceipt.lease_until.is_(None),
+                    CertificateIssuanceReceipt.lease_until > now,
+                ),
+            )
+            .values(send_started_at=now, updated_at=now)
+        )
+        if (getattr(res, "rowcount", 0) or 0) <= 0:
+            if reason_out is not None:
+                reason_out.append("lease_lost")
+            return False
+
+        if deferred_service_blocks:
+            eff_dialogue_id = (
+                service_scope[0]
+                if service_scope is not None and service_scope[0] is not None
+                else receipt.dialogue_id
+            )
+            eff_topic_id = service_scope[1] if service_scope is not None else msg_topic
+            apply_res = await apply_service_data_blocks(
+                session,
+                user=user,
+                dialogue_id=eff_dialogue_id,
+                topic_id=eff_topic_id,
+                blocks=list(deferred_service_blocks),
+            )
+            if event_names_out is not None:
+                event_names_out.extend(apply_res.event_names)
+        return True
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def commit_scoped_service_data_blocks(
+    session_maker: Any,
+    *,
+    user_id: int,
+    dialogue_id: int | None,
+    topic_id: int | None,
+    deferred_service_blocks: Any = None,
+    service_scope: tuple[int | None, int | None] | None = None,
+    event_names_out: list[str] | None = None,
+    reason_out: list[str] | None = None,
+) -> bool:
+    """Atomically verify current user scope and apply deferred ``<DATA>`` blocks for a reply turn."""
+    from automation_engine import apply_service_data_blocks
+    from event_service import run_user_transaction
+
+    async def _op(session: AsyncSession, user: User) -> bool:
+        if user.current_dialogue_id != dialogue_id or user.current_topic_id != topic_id:
+            if reason_out is not None:
+                reason_out.append("scope_changed")
+            return False
+        if deferred_service_blocks:
+            eff_dialogue_id = (
+                service_scope[0]
+                if service_scope is not None and service_scope[0] is not None
+                else dialogue_id
+            )
+            eff_topic_id = service_scope[1] if service_scope is not None else topic_id
+            apply_res = await apply_service_data_blocks(
+                session,
+                user=user,
+                dialogue_id=eff_dialogue_id,
+                topic_id=eff_topic_id,
+                blocks=list(deferred_service_blocks),
+            )
+            if event_names_out is not None:
+                event_names_out.extend(apply_res.event_names)
+        return True
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def finalize_receipt_continuation(
+    session_maker: Any,
+    receipt_id: int,
+    *,
+    user_id: int,
+    claim_token: str,
+    continuation_status: str,
+    message_id: str | None = None,
+    error: str | None = None,
+) -> bool:
+    """Fenced transition of a running continuation into a terminal Phase 3 outcome.
+
+    Sets ``status='completed'`` because Phase 1 document delivery is already confirmed;
+    ``continuation_status`` preserves the exact continuation outcome separately from
+    document delivery uncertainty.
+    """
+    if continuation_status not in TERMINAL_CONTINUATION_STATUSES:
+        raise ValueError(f"Unsupported terminal continuation_status: {continuation_status}")
+
+    from event_service import run_user_transaction
+
+    now = datetime.utcnow()
+    clean_msg_id = str(message_id)[:64] if message_id is not None and str(message_id).strip() else None
+    clean_err = str(error)[:1000] if error else None
+
+    async def _op(session: AsyncSession, _user: User) -> bool:
+        res = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                CertificateIssuanceReceipt.id == receipt_id,
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.claim_token == claim_token,
+                CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
+            )
+            .values(
+                continuation_status=continuation_status,
+                continuation_message_id=clean_msg_id,
+                continuation_error=clean_err,
+                status=STATUS_COMPLETED,
+                completed_at=now,
+                claim_token=None,
+                lease_until=None,
+                updated_at=now,
+            )
+        )
+        return (getattr(res, "rowcount", 0) or 0) > 0
+
+    return await run_user_transaction(session_maker, user_id, _op)
+
+
+async def settle_pending_receipts_on_user_message(
+    session_maker: Any,
+    *,
+    user_id: int,
+    dialogue_id: int,
+    topic_id: int | None,
+) -> tuple[str, ...]:
+    """Ensure pending events/DATA are recorded and supersede unstarted continuations.
+
+    Called before a real incoming user message runs AI, so the user's own turn sees the
+    confirmed issuance event without triggering a duplicate back-to-back AI reply.
+    """
+    from event_service import run_user_transaction
+
+    norm_topic = scope_topic_id(topic_id)
+    async with session_maker() as session:
+        stmt = (
+            select(CertificateIssuanceReceipt.id)
+            .where(
+                CertificateIssuanceReceipt.user_id == user_id,
+                CertificateIssuanceReceipt.dialogue_id == dialogue_id,
+                CertificateIssuanceReceipt.topic_id == norm_topic,
+                CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                or_(
+                    CertificateIssuanceReceipt.event_status.is_(None),
+                    CertificateIssuanceReceipt.event_status == EVENT_PENDING,
+                    CertificateIssuanceReceipt.continuation_status.is_(None),
+                    CertificateIssuanceReceipt.continuation_status == CONT_PENDING,
+                ),
+            )
+            .order_by(CertificateIssuanceReceipt.id.asc())
+        )
+        try:
+            receipt_ids = list((await session.scalars(stmt)).all())
+        except Exception:
+            return ()
+
+    all_events: list[str] = []
+    for rid in receipt_ids:
+        ev_res = await record_issuance_event_and_data(session_maker, int(rid), user_id=user_id)
+        all_events.extend(ev_res.event_names)
+        now = datetime.utcnow()
+
+        async def _supersede(session: AsyncSession, _user: User, target_id: int = int(rid)) -> None:
+            await session.execute(
+                update(CertificateIssuanceReceipt)
+                .where(
+                    CertificateIssuanceReceipt.id == target_id,
+                    CertificateIssuanceReceipt.user_id == user_id,
+                    CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                    or_(
+                        CertificateIssuanceReceipt.continuation_status.is_(None),
+                        CertificateIssuanceReceipt.continuation_status == CONT_PENDING,
+                    ),
+                )
+                .values(
+                    continuation_status=CONT_SKIPPED,
+                    continuation_error="superseded_by_user_message",
+                    status=STATUS_COMPLETED,
+                    completed_at=now,
+                    updated_at=now,
+                )
+            )
+
+        await run_user_transaction(session_maker, user_id, _supersede)
+
+    return tuple(all_events)
+
+
+async def reconcile_stuck_receipts(
+    session_maker: Any,
+    *,
+    platform: str | None = None,
+    now: datetime | None = None,
+    legacy_stale_seconds: int = LEGACY_RECONCILE_FALLBACK_SECONDS,
+    max_attempts: int = MAX_CRASH_RECOVERY_ATTEMPTS,
+) -> int:
+    """Reconcile expired leases (never active leased rows) and legacy stuck states."""
+    ref_now = now or datetime.utcnow()
+    legacy_cutoff = ref_now - timedelta(seconds=legacy_stale_seconds)
+    plat_cond = _platform_filter(platform)
+    expired_cond = or_(
+        CertificateIssuanceReceipt.lease_until <= ref_now,
+        CertificateIssuanceReceipt.lease_until.is_(None)
+        & (
+            func.coalesce(
+                CertificateIssuanceReceipt.updated_at, CertificateIssuanceReceipt.created_at
+            )
+            <= legacy_cutoff
+        ),
+    )
+
+    def _where(*conds):
+        return (*conds, plat_cond) if plat_cond is not None else conds
+
+    total = 0
+    async with session_maker() as session:
+        # 1. Expired document send -> document delivery uncertain (never re-send)
+        r1 = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(*_where(CertificateIssuanceReceipt.status == STATUS_SENDING, expired_cond))
+            .values(
+                status=STATUS_UNCERTAIN,
+                claim_token=None,
+                lease_until=None,
+                error_details="Sending lease expired; document delivery uncertain.",
+                updated_at=ref_now,
+            )
+        )
+        total += getattr(r1, "rowcount", 0) or 0
+
+        # 2. Expired legacy resuming_invite -> uncertain
+        r2 = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(*_where(CertificateIssuanceReceipt.status == STATUS_LEGACY_RESUMING, expired_cond))
+            .values(
+                status=STATUS_UNCERTAIN,
+                claim_token=None,
+                lease_until=None,
+                error_details="Legacy resuming_invite expired; reconciled to uncertain.",
+                updated_at=ref_now,
+            )
+        )
+        total += getattr(r2, "rowcount", 0) or 0
+
+        # 3. Expired continuation after send_started_at -> continuation uncertain (no duplicate message)
+        r3 = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                *_where(
+                    CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                    CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
+                    CertificateIssuanceReceipt.send_started_at.is_not(None),
+                    expired_cond,
+                )
+            )
+            .values(
+                continuation_status=CONT_UNCERTAIN,
+                continuation_error="Continuation lease expired after send started; delivery uncertain.",
+                status=STATUS_COMPLETED,
+                completed_at=ref_now,
+                claim_token=None,
+                lease_until=None,
+                updated_at=ref_now,
+            )
+        )
+        total += getattr(r3, "rowcount", 0) or 0
+
+        # 4. Expired continuation BEFORE send_started_at with recovery budget -> return to pending once
+        r4 = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                *_where(
+                    CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                    CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
+                    CertificateIssuanceReceipt.send_started_at.is_(None),
+                    CertificateIssuanceReceipt.continuation_attempts < max_attempts,
+                    expired_cond,
+                )
+            )
+            .values(
+                continuation_status=CONT_PENDING,
+                continuation_error="Recovered after pre-send interruption; scheduled for single continuation recovery.",
+                claim_token=None,
+                lease_until=None,
+                updated_at=ref_now,
+            )
+        )
+        total += getattr(r4, "rowcount", 0) or 0
+
+        # 5. Expired continuation BEFORE send_started_at at limit -> continuation uncertain
+        r5 = await session.execute(
+            update(CertificateIssuanceReceipt)
+            .where(
+                *_where(
+                    CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                    CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
+                    CertificateIssuanceReceipt.send_started_at.is_(None),
+                    CertificateIssuanceReceipt.continuation_attempts >= max_attempts,
+                    expired_cond,
+                )
+            )
+            .values(
+                continuation_status=CONT_UNCERTAIN,
+                continuation_error="Continuation crash-recovery limit reached; marked uncertain.",
+                status=STATUS_COMPLETED,
+                completed_at=ref_now,
+                claim_token=None,
+                lease_until=None,
+                updated_at=ref_now,
+            )
+        )
+        total += getattr(r5, "rowcount", 0) or 0
+
+        await session.commit()
+    return total
+
+
+async def find_due_pending_receipts(
+    session_maker: Any,
+    *,
+    platform: str,
+    grace_seconds: float = DEFAULT_RECOVERY_GRACE_SECONDS,
+    limit: int = 20,
+    now: datetime | None = None,
+) -> list[PendingReceiptWork]:
+    """Return confirmed ``cert_sent`` receipts awaiting Phase 2 or Phase 3 after grace period."""
+    ref_now = now or datetime.utcnow()
+    cutoff = ref_now - timedelta(seconds=grace_seconds)
+    plat_cond = _platform_filter(platform)
+    if plat_cond is None:
+        raise ValueError(f"Unsupported platform: {platform}")
+
+    async with session_maker() as session:
+        stmt = (
+            select(CertificateIssuanceReceipt)
+            .where(
+                plat_cond,
+                CertificateIssuanceReceipt.status == STATUS_CERT_SENT,
+                func.coalesce(
+                    CertificateIssuanceReceipt.updated_at, CertificateIssuanceReceipt.created_at
+                )
+                <= cutoff,
+                or_(
+                    CertificateIssuanceReceipt.event_status.is_(None),
+                    CertificateIssuanceReceipt.event_status == EVENT_PENDING,
+                    CertificateIssuanceReceipt.continuation_status.is_(None),
+                    CertificateIssuanceReceipt.continuation_status == CONT_PENDING,
+                ),
+            )
+            .order_by(CertificateIssuanceReceipt.id.asc())
+            .limit(limit)
+        )
+        rows = (await session.scalars(stmt)).all()
+        return [
+            PendingReceiptWork(
+                receipt_id=int(r.id),
+                user_id=int(r.user_id),
+                chat_id=r.chat_id,
+                dialogue_id=int(r.dialogue_id),
+                topic_id=message_topic_id(r.topic_id),
+                needs_event=r.event_status in (None, EVENT_PENDING),
+                needs_continuation=r.continuation_status in (None, CONT_PENDING),
+            )
+            for r in rows
+        ]
+
+
+def legacy_cert_callback_message(callback_data: str | None) -> str:
+    """Return read-only retirement notice for legacy ``cert_meet:*`` buttons."""
+    parts = (callback_data or "").split(":")
+    if len(parts) >= 2 and parts[1] == "test":
+        return LEGACY_CERT_TEST_BUTTON_MESSAGE
+    return LEGACY_CERT_BUTTON_MESSAGE
 
 
 async def handle_cert_callback_max(client: Any, callback: Any) -> None:
-    data = str(callback.payload or "")
-    from database import async_session_maker
-    user_id = callback.sender.user_id
-    chat_id = callback.chat_id
+    """Read-only retirement handler for previously sent MAX ``cert_meet:*`` buttons."""
+    notice = legacy_cert_callback_message(str(getattr(callback, "payload", "") or ""))
+    await client.answer_callback(callback.callback_id, notification=notice)
 
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        topic_id = user.current_topic_id if user and user.current_topic_id else 0
-        dialogue_id = user.current_dialogue_id if user and user.current_dialogue_id else 1
-        is_admin = bool(user and getattr(user, "is_admin", False))
 
-    res = await handle_cert_meet_click(
-        async_session_maker,
-        user_id=user_id,
-        topic_id=topic_id,
-        dialogue_id=dialogue_id,
-        callback_data=data,
-        is_admin_user=is_admin,
+async def prepare_rollback_to_legacy_runtime(
+    session_maker: Any,
+    *,
+    apply: bool = False,
+    now: datetime | None = None,
+) -> RollbackReport:
+    """Auxiliary fail-closed SQL preflight and legacy-shadow backfill for ``14e6a4f``.
+
+    The primary and only universally safe emergency rollback mechanism is setting
+    ``POST_ISSUANCE_CONTINUATION_ENABLED=false`` while keeping the new runtime.
+    Direct rollback to ``14e6a4f`` is NOT universally safe, and SQL shadow backfill
+    alone does not prove that ``14e6a4f`` runtime behavior works on post-release data.
+
+    Why a blind rollback to ``14e6a4f`` is unsafe:
+    - ``14e6a4f`` bypasses ``certificate_issuance_receipts`` completely whenever
+      ``CertificateFollowupConfig`` is missing or ``is_active=FALSE``.
+    - ``14e6a4f`` queries receipts only by the pre-v2 32-hex key (media_id, user_id,
+      recipient, date), so it ignores ``v2:`` rows and treats ``failed`` as retryable.
+
+    This helper preserves every ``v2:`` receipt and ``issued_snapshot_json`` intact,
+    keeps ``certificate_followup_configs.is_active`` enabled, refuses rollback when any
+    in-flight/unrecorded row, missing active config, non-legacy extra field, or key
+    collision would lose deduplication under ``14e6a4f``, and (when ``apply=True``)
+    idempotently inserts legacy 32-hex shadow rows (``completed`` or ``uncertain``) so
+    ``14e6a4f`` will not match them as unissued or re-send invitations.
+    """
+    ref_now = now or datetime.utcnow()
+    blockers: list[str] = []
+
+    async with session_maker() as session:
+        active_configs = {
+            int(cfg.media_id): int(cfg.id)
+            for cfg in (
+                await session.scalars(
+                    select(CertificateFollowupConfig).where(CertificateFollowupConfig.is_active.is_(True))
+                )
+            ).all()
+        }
+        v2_rows = (
+            await session.scalars(
+                select(CertificateIssuanceReceipt)
+                .where(CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX))
+                .order_by(CertificateIssuanceReceipt.id.asc())
+            )
+        ).all()
+
+        # Check non-v2 in-flight rows too (sending_cert or unrecorded cert_sent)
+        legacy_inflight = (
+            await session.scalars(
+                select(CertificateIssuanceReceipt).where(
+                    ~CertificateIssuanceReceipt.issuance_key.startswith(ISSUANCE_KEY_V2_PREFIX),
+                    or_(
+                        CertificateIssuanceReceipt.status.in_((STATUS_SENDING, STATUS_LEGACY_RESUMING)),
+                        CertificateIssuanceReceipt.continuation_status == CONT_RUNNING,
+                        (CertificateIssuanceReceipt.status == STATUS_CERT_SENT)
+                        & or_(
+                            CertificateIssuanceReceipt.event_status == EVENT_PENDING,
+                            CertificateIssuanceReceipt.deferred_data_json.is_not(None),
+                        ),
+                    ),
+                )
+            )
+        ).all()
+        for row in legacy_inflight:
+            blockers.append(
+                f"in-flight legacy receipt id={row.id} status={row.status} event_status={row.event_status}"
+            )
+
+        planned: list[tuple[CertificateIssuanceReceipt, str, str, int]] = []
+        seen_legacy_targets: dict[tuple[int, int, int, str], int] = {}
+
+        for row in v2_rows:
+            if row.status in (STATUS_STARTED, STATUS_FAILED_BEFORE_SEND):
+                continue
+            if row.status == STATUS_SENDING:
+                blockers.append(f"receipt id={row.id} is still sending_cert; drain before rollback")
+                continue
+            if row.status == STATUS_CERT_SENT and row.continuation_status == CONT_RUNNING:
+                blockers.append(f"receipt id={row.id} has an active continuation (running); wait or reconcile before rollback")
+                continue
+            if row.status == STATUS_CERT_SENT and (
+                row.event_status in (None, EVENT_PENDING) or row.deferred_data_json is not None
+            ):
+                blockers.append(
+                    f"receipt id={row.id} is cert_sent with unrecorded event/deferred DATA; finish Phase 2 first"
+                )
+                continue
+
+            snapshot = deserialize_issued_snapshot(row.issued_snapshot_json)
+            if not snapshot or snapshot.get("media_id") is None:
+                blockers.append(f"receipt id={row.id} ({row.issuance_key}) lacks valid issued_snapshot_json")
+                continue
+
+            media_id = int(snapshot["media_id"])
+            cfg_id = active_configs.get(media_id)
+            if cfg_id is None:
+                blockers.append(
+                    f"receipt id={row.id} media_id={media_id} has no active CertificateFollowupConfig; "
+                    "14e6a4f falls back to receipt-less delivery without an active config"
+                )
+                continue
+
+            fields_list = snapshot.get("fields") or []
+            values_map = {
+                str(item["key"]): item.get("value")
+                for item in fields_list
+                if isinstance(item, Mapping) and item.get("key") is not None
+            }
+            issue_date = snapshot.get("issue_date")
+            if values_map and not set(values_map).issubset(_LEGACY_KEY_FIELD_NAMES):
+                extra = sorted(set(values_map) - _LEGACY_KEY_FIELD_NAMES)
+                blockers.append(
+                    f"receipt id={row.id} media_id={media_id} uses non-legacy fields {extra}; "
+                    "14e6a4f cannot deduplicate them (use POST_ISSUANCE_CONTINUATION_ENABLED=false instead)"
+                )
+                continue
+
+            recipient = str(values_map.get("recipient") or "")
+            legacy_key = make_legacy_issuance_key(media_id, int(row.user_id), recipient, issue_date)
+            target = (int(row.user_id), int(row.topic_id), int(row.dialogue_id), legacy_key)
+            if target in seen_legacy_targets:
+                blockers.append(
+                    f"receipt id={row.id} collides on legacy key {legacy_key} with receipt id={seen_legacy_targets[target]}"
+                )
+                continue
+            seen_legacy_targets[target] = int(row.id)
+
+            shadow_status = (
+                STATUS_COMPLETED
+                if row.status in (STATUS_COMPLETED, STATUS_CERT_SENT)
+                else STATUS_UNCERTAIN
+            )
+            planned.append((row, legacy_key, shadow_status, cfg_id))
+
+        if blockers:
+            return RollbackReport(
+                safe_for_14e6a4f=False,
+                applied=False,
+                blockers=tuple(blockers),
+                shadows_created=0,
+                shadows_existing=0,
+                cert_sent_finalized=0,
+            )
+
+        shadows_created = 0
+        shadows_existing = 0
+        cert_sent_finalized = 0
+
+        for row, legacy_key, shadow_status, cfg_id in planned:
+            existing = await session.scalar(
+                select(CertificateIssuanceReceipt).where(
+                    CertificateIssuanceReceipt.user_id == row.user_id,
+                    CertificateIssuanceReceipt.topic_id == row.topic_id,
+                    CertificateIssuanceReceipt.dialogue_id == row.dialogue_id,
+                    CertificateIssuanceReceipt.issuance_key == legacy_key,
+                )
+            )
+            if existing is not None:
+                shadows_existing += 1
+                if apply and existing.status in (STATUS_STARTED, STATUS_FAILED_BEFORE_SEND, STATUS_LEGACY_FAILED):
+                    existing.status = shadow_status
+                    existing.config_id = existing.config_id or cfg_id
+                    existing.updated_at = ref_now
+                    if shadow_status == STATUS_COMPLETED and existing.completed_at is None:
+                        existing.completed_at = row.completed_at or ref_now
+            else:
+                shadows_created += 1
+                if apply:
+                    session.add(
+                        CertificateIssuanceReceipt(
+                            user_id=row.user_id,
+                            topic_id=row.topic_id,
+                            dialogue_id=row.dialogue_id,
+                            issuance_key=legacy_key,
+                            status=shadow_status,
+                            config_id=cfg_id,
+                            chat_id=row.chat_id,
+                            certificate_message_id=row.certificate_message_id,
+                            deferred_data_json=None,
+                            error_details=f"rollback_shadow_from:{row.issuance_key}",
+                            created_at=row.created_at or ref_now,
+                            updated_at=ref_now,
+                            completed_at=(row.completed_at or ref_now) if shadow_status == STATUS_COMPLETED else None,
+                        )
+                    )
+            if row.status == STATUS_CERT_SENT:
+                cert_sent_finalized += 1
+                if apply:
+                    row.status = STATUS_COMPLETED
+                    if row.continuation_status in (None, CONT_PENDING, CONT_RUNNING):
+                        row.continuation_status = CONT_SKIPPED
+                        row.continuation_error = "skipped_rollback"
+                    row.claim_token = None
+                    row.lease_until = None
+                    row.completed_at = row.completed_at or ref_now
+                    row.updated_at = ref_now
+
+        if apply:
+            await session.commit()
+
+    return RollbackReport(
+        safe_for_14e6a4f=True,
+        applied=apply,
+        blockers=(),
+        shadows_created=shadows_created,
+        shadows_existing=shadows_existing,
+        cert_sent_finalized=cert_sent_finalized,
     )
-
-    await client.answer_callback(callback.callback_id)
-    if not res.success and res.alert_text:
-        await client.send_message(chat_id=chat_id, text=res.alert_text)
-    elif res.success and res.response_text:
-        await client.send_message(chat_id=chat_id, text=res.response_text)

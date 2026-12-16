@@ -284,28 +284,49 @@ from provider_models import (
 from user_metadata import append_metadata_records, extract_data_blocks, extract_service_data, load_metadata_records
 from automation_engine import apply_service_data_blocks, build_runtime_automation_context, get_automation_summary, persist_service_data_blocks
 from certificate_followup_service import (
-    CaptionRenderError,
-    apply_pending_deferred_data_if_any,
-    build_followup_telegram_keyboard,
-    claim_receipt_for_invitation,
-    complete_followup_delivery,
-    get_followup_config,
+    CLAIMABLE_SEND_STATUSES,
+    CONT_COMPLETED,
+    CONT_FAILED,
+    CONT_PENDING,
+    CONT_SKIPPED,
+    CONT_UNCERTAIN,
+    CONTINUATION_FAILED_USER_MESSAGE,
+    DEFAULT_LEASE_SECONDS,
+    DEFAULT_RECOVERY_GRACE_SECONDS,
+    DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE,
+    DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE,
+    EVENT_RECORDED,
+    STATUS_CERT_SENT,
+    STATUS_COMPLETED,
+    build_issued_snapshot,
+    claim_receipt_for_continuation,
+    claim_receipt_for_sending,
+    classify_existing_receipt_reply,
+    commit_scoped_service_data_blocks,
+    finalize_receipt_continuation,
+    find_due_pending_receipts,
+    find_non_claimable_receipt_by_source_event,
+    flush_legacy_deferred_data_if_any,
     get_or_create_receipt,
-    handle_cert_meet_click,
+    is_post_issuance_continuation_enabled,
+    is_same_source_event,
+    legacy_cert_callback_message,
+    legacy_lookup_key_if_applicable,
     make_issuance_key,
+    mark_continuation_send_started,
     mark_receipt_cert_sent,
-    mark_receipt_completed,
-    mark_receipt_failed,
-    mark_receipt_sending_cert,
-    mark_receipt_uncertain,
-    override_service_blocks_target_stage,
-    render_caption,
-    render_caption_safe,
-    render_invitation,
-    resume_pending_certificate_followup,
+    mark_receipt_delivery_uncertain,
+    mark_receipt_failed_before_send,
+    ordered_snapshot_fields,
+    receipt_lease_heartbeat,
+    reconcile_stuck_receipts,
+    record_issuance_event_and_data,
+    scope_topic_id,
+    serialize_issued_snapshot,
     serialize_service_blocks,
-    transition_user_to_stage,
+    settle_pending_receipts_on_user_message,
 )
+from event_content_validator import utf16_code_units_len
 from metadata_export import metadata_export_entry
 from profile_onboarding import missing_profile_fields
 from response_buttons import (
@@ -481,6 +502,7 @@ log = logging.getLogger(__name__)
 plog = logging.getLogger("payment_events")
 user_locks = {}
 user_message_buffers = {}
+user_message_buffer_event_ids: dict[int, list[str]] = {}
 user_message_buffer_leases: dict[int, SingleFlightLease] = {}
 user_processing_tasks = {}
 user_isolated_turn_queues = {}
@@ -1807,6 +1829,7 @@ async def _invalidate_telegram_dialogue_runtime_state(user_id: int) -> None:
     async with _get_user_scheduling_lock(user_id):
         task = user_processing_tasks.pop(user_id, None)
         user_message_buffers.pop(user_id, None)
+        user_message_buffer_event_ids.pop(user_id, None)
         user_isolated_turn_queues.pop(user_id, None)
         lease = user_message_buffer_leases.pop(user_id, None)
     if lease is not None:
@@ -2230,268 +2253,355 @@ async def execute_media_commands(message: Message, response_text: str, user_id: 
 @dataclass(frozen=True)
 class MediaEditDelivery:
     content: str | None
+    user_history_persisted: bool = False
+    assistant_history_persisted: bool = False
+    continuation_receipt_id: int | None = None
+    duplicate_reply_kind: str | None = None
+    duplicate_template_name: str | None = None
+    duplicate_fields: tuple[dict[str, str], ...] = ()
 
 
-async def _deliver_media_template(bot, user_id, response, dialogue_id, topic_id, deferred_service_blocks=None):
+def _truncate_html_utf16(html_text: str, max_utf16: int = 1024) -> str:
+    if not html_text:
+        return ""
+    budget = min(len(html_text), max_utf16)
+    result = truncate_html_preview(html_text, budget)
+    while budget > 0 and utf16_code_units_len(result) > max_utf16:
+        overflow = utf16_code_units_len(result) - max_utf16
+        budget = max(0, budget - max(1, overflow))
+        result = truncate_html_preview(html_text, budget)
+    return result
+
+
+async def _process_pending_automation_events_best_effort(bot, user_id: int) -> None:
+    if bot is None:
+        return
+    from automation_events import process_pending_events
+    try:
+        await process_pending_events(bot, user_id=user_id)
+    except Exception:
+        log.exception("Best-effort automation event processing failed for user %s", user_id)
+
+
+async def _deliver_media_template(
+    bot,
+    user_id,
+    response,
+    dialogue_id,
+    topic_id,
+    deferred_service_blocks=None,
+    *,
+    pending_user_text=None,
+    pending_user_ai_context=None,
+    is_hidden_turn: bool = False,
+    source_event_ids: tuple[str, ...] | list[str] = (),
+    source_db_message_id: int | None = None,
+):
     async def current():
         return await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id)
     if not await current():
         return MediaEditDelivery(None)
     directive, clean = extract_template_directive(response)
     try:
-        if directive is None:
-            raise TemplateRenderError('Не удалось распознать запрос на заполнение шаблона.')
-        rendered = await render_media_template(directive, session_factory=async_session_maker, user_id=user_id, dialogue_id=dialogue_id, topic_id=topic_id, telegram_bot=bot)
-        if not rendered or not await current():
-            return MediaEditDelivery(None)
-        await validate_rendered_template(async_session_maker, rendered, topic_id)
+        rendered = None
+        html_caption = ""
+        assistant_history_text = '[Шаблон изображения]'
+        presentation = None
+        legacy_key = None
+        serialized_deferred = None
+        serialized_snapshot = None
+        dup_fields: tuple = ()
 
-        # Check if CertificateFollowupConfig is active for this template
-        async with async_session_maker() as session:
-            scen_cfg = await get_followup_config(session, rendered.media_id)
-
-        if scen_cfg is not None and scen_cfg.is_active:
-            from event_service import get_user_tx_lock
-            async with get_user_tx_lock(user_id):
-                recipient_str = str((rendered.values or {}).get("recipient") or "")
-                issuance_key = make_issuance_key(rendered.media_id, user_id, recipient_str, rendered.actual_issue_date)
-                serialized_deferred = serialize_service_blocks(deferred_service_blocks)
-
-                async with async_session_maker() as session:
-                    receipt, is_new = await get_or_create_receipt(
-                        session,
-                        user_id,
-                        topic_id or 0,
-                        dialogue_id,
-                        issuance_key,
-                        config_id=scen_cfg.id,
-                        deferred_data_json=serialized_deferred,
-                    )
-                    receipt_status = receipt.status
-                    receipt_id = receipt.id
-                    await session.commit()
-
-                if receipt_status == "completed":
-                    log.info("Certificate already delivered and completed for user %s, key %s", user_id, issuance_key)
-                    await apply_pending_deferred_data_if_any(
-                        async_session_maker,
-                        receipt_id,
-                        scen_cfg,
-                        user_id,
-                        topic_id or 0,
-                        dialogue_id,
-                    )
-                    return MediaEditDelivery('[Шаблон изображения]')
-                if receipt_status in ("uncertain", "sending_cert"):
-                    log.warning("Certificate issuance receipt is %s for user_id=%s, skipping blind retry.", receipt_status, user_id)
-                    if receipt_status == "sending_cert":
-                        async with async_session_maker() as session:
-                            await mark_receipt_uncertain(session, receipt_id, "Previous process interrupted during sending_cert; automatic repeat prevented.")
-                    return MediaEditDelivery('[Шаблон изображения]')
-
-                async with async_session_maker() as session:
-                    user = await session.get(User, user_id)
-                user_context = {
-                    'name': (user.name if user else None) or recipient_str or '',
-                    'fio': recipient_str or (user.name if user else '') or '',
-                    'date': rendered.actual_issue_date or '',
-                }
-
-                if receipt_status == "cert_sent":
-                    # Requirement 4: Atomic CAS claim for invitation delivery
-                    async with async_session_maker() as session:
-                        claimed = await claim_receipt_for_invitation(session, receipt_id, user_id=user_id)
-                    if not claimed:
-                        log.info("Invitation delivery already claimed concurrently for receipt %s", receipt_id)
-                        return MediaEditDelivery('[Шаблон изображения]')
-
-                    invite_text = render_invitation(scen_cfg.invitation_text, user_context)
-                    keyboard = build_followup_telegram_keyboard(scen_cfg, receipt_id=receipt_id)
-                    try:
-                        sent_invite = await _safe_send_html(
-                            lambda text, pm: bot.send_message(
-                                chat_id=user_id,
-                                text=text,
-                                parse_mode=pm,
-                                reply_markup=keyboard,
-                            ),
-                            invite_text,
-                        )
-                    except Exception as inv_err:
-                        async with async_session_maker() as session:
-                            await mark_receipt_uncertain(session, receipt_id, str(inv_err))
-                        raise
-
-                    await complete_followup_delivery(
-                        async_session_maker,
-                        receipt_id=receipt_id,
-                        invitation_message_id=getattr(sent_invite, "message_id", None),
-                        scen_cfg=scen_cfg,
-                        user_id=user_id,
-                        topic_id=topic_id or 0,
-                        dialogue_id=dialogue_id,
-                        deferred_blocks=deferred_service_blocks,
-                    )
-                    if bot is not None:
-                        from automation_events import process_pending_events
-                        try:
-                            await process_pending_events(bot, user_id=user_id)
-                        except Exception:
-                            pass
-                    return MediaEditDelivery(invite_text)
-
-                # Phase 1: Deliver Message 1 (Certificate with admin caption)
-                # Requirement 7: Explicit caption validation before sending; reject if instructions cannot be preserved
-                try:
-                    caption_text, _ = render_caption_safe(scen_cfg.caption_template, user_context, max_limit=1024)
-                except CaptionRenderError as c_err:
-                    log.error("Certificate caption invalid or exceeds limit for user %s: %s", user_id, c_err)
-                    async with async_session_maker() as session:
-                        await mark_receipt_failed(session, receipt_id, str(c_err))
-                    raise TemplateRenderError(f"Ошибка подписи сертификата: {c_err}") from c_err
-
-                # Requirement 3 & Defect 2: Set persistent in-flight state 'sending_cert' via atomic CAS BEFORE external API call
-                async with async_session_maker() as session:
-                    claimed = await mark_receipt_sending_cert(session, receipt_id, user_id=user_id)
-                if not claimed:
-                    log.info("Certificate sending already claimed concurrently for receipt %s", receipt_id)
-                    return MediaEditDelivery('[Шаблон изображения]')
-
-                try:
-                    sent_cert = await bot.send_document(
-                        chat_id=user_id,
-                        document=BufferedInputFile(rendered.image_bytes, filename='certificate.png'),
-                        caption=caption_text or None,
-                        parse_mode='HTML',
-                    )
-                except TelegramBadRequest as br_err:
-                    if _is_html_parse_error(br_err):
-                        # Proven non-delivery due to entity parsing error: safe single fallback with plain text
-                        plain_caption = html.escape(_strip_all_html_tags(caption_text), quote=False)
-                        sent_cert = await bot.send_document(
-                            chat_id=user_id,
-                            document=BufferedInputFile(rendered.image_bytes, filename='certificate.png'),
-                            caption=plain_caption or None,
-                            parse_mode=None,
-                        )
-                    else:
-                        async with async_session_maker() as session:
-                            await mark_receipt_failed(session, receipt_id, str(br_err))
-                        raise
-                except (asyncio.TimeoutError, TimeoutError, TelegramNetworkError) as net_err:
-                    # UNCERTAIN: Document may have reached Telegram, response was lost. NEVER repeat SendDocument!
-                    async with async_session_maker() as session:
-                        await mark_receipt_uncertain(session, receipt_id, str(net_err))
-                    raise
-                except Exception as send_err:
-                    async with async_session_maker() as session:
-                        await mark_receipt_uncertain(session, receipt_id, str(send_err))
-                    raise
-
-                if not await current():
-                    return MediaEditDelivery(None)
-
-                async with async_session_maker() as session:
-                    await mark_receipt_cert_sent(
-                        session,
-                        receipt_id,
-                        message_id=getattr(sent_cert, "message_id", None),
-                        config_id=scen_cfg.id,
-                        deferred_data_json=serialized_deferred,
-                    )
-
-                # Phase 2: Deliver Message 2 (Invitation with buttons)
-                # Requirement 4: Atomic CAS claim for Phase 2 invitation
-                async with async_session_maker() as session:
-                    claimed = await claim_receipt_for_invitation(session, receipt_id, user_id=user_id)
-                if not claimed:
-                    log.info("Phase 2 invitation claimed concurrently for receipt %s", receipt_id)
-                    return MediaEditDelivery(caption_text)
-
-                invite_text = render_invitation(scen_cfg.invitation_text, user_context)
-                keyboard = build_followup_telegram_keyboard(scen_cfg, receipt_id=receipt_id)
-                try:
-                    sent_invite = await _safe_send_html(
-                        lambda text, pm: bot.send_message(
-                            chat_id=user_id,
-                            text=text,
-                            parse_mode=pm,
-                            reply_markup=keyboard,
-                        ),
-                        invite_text,
-                    )
-                except Exception as inv_err:
-                    log.error("Certificate delivered, but invitation failed user_id=%s: %s", user_id, inv_err)
-                    async with async_session_maker() as session:
-                        await mark_receipt_uncertain(session, receipt_id, str(inv_err))
-                    return MediaEditDelivery(caption_text)
-
-                # Requirement 5: Complete delivery and persist DATA without window
-                await complete_followup_delivery(
-                    async_session_maker,
-                    receipt_id=receipt_id,
-                    invitation_message_id=getattr(sent_invite, "message_id", None),
-                    scen_cfg=scen_cfg,
-                    user_id=user_id,
-                    topic_id=topic_id or 0,
-                    dialogue_id=dialogue_id,
-                    deferred_blocks=deferred_service_blocks,
-                )
-
-                if bot is not None:
-                    from automation_events import process_pending_events
-                    try:
-                        await process_pending_events(bot, user_id=user_id)
-                    except Exception:
-                        pass
-
-                return MediaEditDelivery(invite_text)
-
-        # Legacy fallback delivery
-        clean = synchronize_template_caption(clean, rendered.actual_issue_date)
-        clean, rows = extract_response_buttons(clean)
-        presentation = await _prepare_telegram_response_buttons(user_id, rows)
-        await validate_rendered_template(async_session_maker, rendered, topic_id)
-        if not await current():
-            return MediaEditDelivery(None)
-        html_caption = markdown_to_html(clean) if clean else ""
-        if html_caption:
-            html_caption = truncate_html_preview(html_caption, 1024)
-            await _safe_send_html(
-                lambda text, pm: bot.send_document(
-                    chat_id=user_id,
-                    document=BufferedInputFile(rendered.image_bytes, filename='certificate.png'),
-                    caption=text or None,
-                    parse_mode=pm,
-                    reply_markup=_telegram_response_text_markup(presentation),
-                ),
-                html_caption,
-            )
+        existing_by_event = await find_non_claimable_receipt_by_source_event(
+            async_session_maker,
+            user_id=user_id,
+            source_event_ids=source_event_ids,
+            source_db_message_id=source_db_message_id,
+        )
+        if existing_by_event is not None:
+            receipt = existing_by_event
+            issuance_key = receipt.issuance_key
+            same_event = True
         else:
-            await bot.send_document(
-                chat_id=user_id,
-                document=BufferedInputFile(rendered.image_bytes, filename='certificate.png'),
-                caption=None,
-                reply_markup=_telegram_response_text_markup(presentation),
-            )
-
-        if deferred_service_blocks:
-            await persist_service_data_blocks(
-                async_session_maker,
+            if directive is None:
+                raise TemplateRenderError('Не удалось распознать запрос на заполнение шаблона.')
+            rendered = await render_media_template(
+                directive,
+                session_factory=async_session_maker,
                 user_id=user_id,
                 dialogue_id=dialogue_id,
                 topic_id=topic_id,
-                blocks=deferred_service_blocks,
-                apply_fn=apply_service_data_blocks,
+                telegram_bot=bot,
             )
-            if bot is not None:
-                from automation_events import process_pending_events
-                try:
-                    await process_pending_events(bot, user_id=user_id)
-                except Exception:
-                    pass
+            if not rendered or not await current():
+                return MediaEditDelivery(None)
 
-        return MediaEditDelivery(clean or '[Шаблон изображения]')
+            clean = synchronize_template_caption(clean, rendered.actual_issue_date)
+            clean, rows = extract_response_buttons(clean)
+            presentation = await _prepare_telegram_response_buttons(user_id, rows)
+            await validate_rendered_template(async_session_maker, rendered, topic_id)
+            if not await current():
+                return MediaEditDelivery(None)
+
+            html_caption = _truncate_html_utf16(markdown_to_html(clean), 1024) if clean else ""
+            assistant_history_text = clean or '[Шаблон изображения]'
+
+            issuance_key = make_issuance_key(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+            legacy_key = legacy_lookup_key_if_applicable(rendered.media_id, user_id, rendered.values, rendered.actual_issue_date)
+            serialized_deferred = serialize_service_blocks(deferred_service_blocks)
+            serialized_snapshot = serialize_issued_snapshot(
+                build_issued_snapshot(
+                    media_id=rendered.media_id,
+                    template_name=rendered.file_name,
+                    config_identity=rendered.config_identity,
+                    source_sha256=rendered.source_sha256,
+                    user_id=user_id,
+                    platform="telegram",
+                    chat_id=user_id,
+                    dialogue_id=dialogue_id,
+                    topic_id=topic_id,
+                    issue_date=rendered.actual_issue_date,
+                    values=rendered.values,
+                    field_labels=rendered.field_labels,
+                    assistant_history_text=assistant_history_text,
+                    pending_user_text=pending_user_text,
+                    pending_user_ai_context=pending_user_ai_context,
+                    source_event_ids=source_event_ids,
+                    source_db_message_id=source_db_message_id,
+                )
+            )
+
+            receipt, created = await get_or_create_receipt(
+                async_session_maker,
+                user_id=user_id,
+                topic_id=topic_id,
+                dialogue_id=dialogue_id,
+                issuance_key=issuance_key,
+                legacy_issuance_key=legacy_key,
+                chat_id=user_id,
+                deferred_data_json=serialized_deferred,
+                issued_snapshot_json=serialized_snapshot,
+                source_event_ids=source_event_ids,
+                source_db_message_id=source_db_message_id,
+            )
+
+            same_event = (not created) and is_same_source_event(
+                receipt.issued_snapshot_json,
+                event_ids=source_event_ids,
+                db_message_id=source_db_message_id,
+            )
+            dup_fields = tuple(ordered_snapshot_fields(rendered.values, rendered.field_labels))
+
+        dup_template_name = rendered.file_name if rendered is not None else None
+
+        if receipt.status == STATUS_COMPLETED:
+            log.info("Template document already delivered and completed for user %s, key %s", user_id, issuance_key)
+            ev_names = await flush_legacy_deferred_data_if_any(async_session_maker, receipt.id, user_id=user_id)
+            if ev_names:
+                await _process_pending_automation_events_best_effort(bot, user_id)
+            reply_kind = classify_existing_receipt_reply(
+                receipt,
+                is_hidden_turn=is_hidden_turn,
+                same_source_event=same_event,
+            )
+            return MediaEditDelivery(
+                '[Шаблон изображения]',
+                user_history_persisted=same_event,
+                assistant_history_persisted=True,
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=dup_template_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
+
+        if receipt.status == STATUS_CERT_SENT:
+            log.info("Template document already delivered (cert_sent) for user %s, receipt=%s", user_id, receipt.id)
+            scope_ok = receipt.topic_id == scope_topic_id(topic_id) and receipt.dialogue_id == dialogue_id
+            event_record_failed = False
+            if receipt.event_status != EVENT_RECORDED:
+                try:
+                    ev_res = await record_issuance_event_and_data(async_session_maker, receipt.id, user_id=user_id)
+                    scope_ok = bool(ev_res.recorded and ev_res.scope_current)
+                    if ev_res.event_names:
+                        await _process_pending_automation_events_best_effort(bot, user_id)
+                except Exception as ev_err:
+                    log.exception(
+                        "Failed to record event/DATA for already-sent receipt=%s user_id=%s; recovery will retry: %s",
+                        receipt.id,
+                        user_id,
+                        ev_err,
+                    )
+                    event_record_failed = True
+            cont_id = (
+                receipt.id
+                if scope_ok
+                and not event_record_failed
+                and receipt.continuation_status in (None, CONT_PENDING)
+                and is_post_issuance_continuation_enabled()
+                else None
+            )
+            reply_kind = None
+            if cont_id is None:
+                reply_kind = classify_existing_receipt_reply(
+                    receipt,
+                    is_hidden_turn=is_hidden_turn,
+                    same_source_event=same_event,
+                    event_record_failed=event_record_failed,
+                    scope_ok=scope_ok,
+                )
+            return MediaEditDelivery(
+                '[Шаблон изображения]' if scope_ok else None,
+                user_history_persisted=same_event,
+                assistant_history_persisted=True,
+                continuation_receipt_id=cont_id,
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=dup_template_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
+
+        if receipt.status not in CLAIMABLE_SEND_STATUSES:
+            log.warning(
+                "Template issuance receipt %s is in non-claimable status=%s for user_id=%s; skipping repeat send.",
+                receipt.id,
+                receipt.status,
+                user_id,
+            )
+            reply_kind = classify_existing_receipt_reply(
+                receipt,
+                is_hidden_turn=is_hidden_turn,
+                same_source_event=same_event,
+            )
+            return MediaEditDelivery(
+                '[Шаблон изображения]',
+                user_history_persisted=same_event,
+                assistant_history_persisted=True,
+                duplicate_reply_kind=reply_kind,
+                duplicate_template_name=dup_template_name if reply_kind else None,
+                duplicate_fields=dup_fields if reply_kind else (),
+            )
+
+        claim_token = await claim_receipt_for_sending(
+            async_session_maker,
+            receipt.id,
+            user_id=user_id,
+            chat_id=user_id,
+            deferred_data_json=serialized_deferred,
+            issued_snapshot_json=serialized_snapshot,
+            issuance_key=issuance_key,
+            legacy_issuance_key=legacy_key,
+            topic_id=topic_id,
+            dialogue_id=dialogue_id,
+        )
+        if not claim_token:
+            log.info("Template sending already claimed concurrently for receipt %s", receipt.id)
+            return MediaEditDelivery('[Шаблон изображения]', user_history_persisted=False, assistant_history_persisted=True)
+
+        markup = _telegram_response_text_markup(presentation)
+        try:
+            async with receipt_lease_heartbeat(async_session_maker, receipt.id, claim_token):
+                sent_cert = None
+                if html_caption:
+                    sent_cert = await _safe_send_html(
+                        lambda text, pm: bot.send_document(
+                            chat_id=user_id,
+                            document=BufferedInputFile(rendered.image_bytes, filename='certificate.png'),
+                            caption=text or None,
+                            parse_mode=pm,
+                            reply_markup=markup,
+                        ),
+                        html_caption,
+                    )
+                if sent_cert is None:
+                    sent_cert = await bot.send_document(
+                        chat_id=user_id,
+                        document=BufferedInputFile(rendered.image_bytes, filename='certificate.png'),
+                        caption=None,
+                        reply_markup=markup,
+                    )
+        except TelegramBadRequest as br_err:
+            await mark_receipt_failed_before_send(
+                async_session_maker,
+                receipt.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                error=str(br_err),
+            )
+            raise
+        except Exception as send_err:
+            await mark_receipt_delivery_uncertain(
+                async_session_maker,
+                receipt.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                error=str(send_err),
+            )
+            raise
+
+        sent_msg_id = getattr(sent_cert, "message_id", None)
+        try:
+            marked_sent = await mark_receipt_cert_sent(
+                async_session_maker,
+                receipt.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                message_id=str(sent_msg_id) if sent_msg_id is not None else None,
+                chat_id=user_id,
+            )
+        except Exception as mark_err:
+            log.exception(
+                "Template document delivered (receipt=%s, user_id=%s, message_id=%s), "
+                "but mark_receipt_cert_sent failed; leaving fail-closed for lease expiry: %s",
+                receipt.id,
+                user_id,
+                sent_msg_id,
+                mark_err,
+            )
+            return MediaEditDelivery(
+                assistant_history_text,
+                user_history_persisted=False,
+                assistant_history_persisted=True,
+                continuation_receipt_id=None,
+            )
+        if not marked_sent:
+            log.warning(
+                "Template document delivered (receipt=%s, user_id=%s, message_id=%s), "
+                "but mark_receipt_cert_sent returned False; skipping Phase 2/3.",
+                receipt.id,
+                user_id,
+                sent_msg_id,
+            )
+            return MediaEditDelivery(
+                assistant_history_text,
+                user_history_persisted=False,
+                assistant_history_persisted=True,
+                continuation_receipt_id=None,
+            )
+
+        try:
+            ev_res = await record_issuance_event_and_data(async_session_maker, receipt.id, user_id=user_id)
+        except Exception as ev_err:
+            log.exception(
+                "Template document delivered (receipt=%s, user_id=%s), but recording event/DATA failed; recovery will retry: %s",
+                receipt.id,
+                user_id,
+                ev_err,
+            )
+            # pending_user_text is safely stored inside issued_snapshot_json for Phase 2 recovery.
+            return MediaEditDelivery(
+                assistant_history_text,
+                user_history_persisted=pending_user_text is not None,
+                assistant_history_persisted=True,
+                continuation_receipt_id=None,
+            )
+
+        if ev_res.event_names:
+            await _process_pending_automation_events_best_effort(bot, user_id)
+
+        return MediaEditDelivery(
+            assistant_history_text if ev_res.scope_current else None,
+            user_history_persisted=bool(ev_res.user_message_persisted),
+            assistant_history_persisted=bool(ev_res.recorded),
+            continuation_receipt_id=receipt.id if ev_res.recorded and ev_res.scope_current else None,
+        )
     except Exception as exc:
         if not await current():
             return MediaEditDelivery(None)
@@ -2500,9 +2610,35 @@ async def _deliver_media_template(bot, user_id, response, dialogue_id, topic_id,
         return MediaEditDelivery(text)
 
 
-async def _deliver_media_edit(bot, user_id, response, dialogue_id, topic_id, ai_config, deferred_service_blocks=None):
+async def _deliver_media_edit(
+    bot,
+    user_id,
+    response,
+    dialogue_id,
+    topic_id,
+    ai_config,
+    deferred_service_blocks=None,
+    *,
+    pending_user_text=None,
+    pending_user_ai_context=None,
+    is_hidden_turn: bool = False,
+    source_event_ids: tuple[str, ...] | list[str] = (),
+    source_db_message_id: int | None = None,
+):
     if re.search(r'\bRENDER_IMG_MEDIA\b', response, re.I):
-        return await _deliver_media_template(bot, user_id, response, dialogue_id, topic_id, deferred_service_blocks=deferred_service_blocks)
+        return await _deliver_media_template(
+            bot,
+            user_id,
+            response,
+            dialogue_id,
+            topic_id,
+            deferred_service_blocks=deferred_service_blocks,
+            pending_user_text=pending_user_text,
+            pending_user_ai_context=pending_user_ai_context,
+            is_hidden_turn=is_hidden_turn,
+            source_event_ids=source_event_ids,
+            source_db_message_id=source_db_message_id,
+        )
     directive, clean_text = extract_media_edit_directive(response)
     if clean_text == response.strip() and directive is None:
         return None
@@ -2743,6 +2879,13 @@ async def _start_test_from_ai_directive(bot: Bot, user_id: int, state: FSMContex
 
 
 @dataclass(frozen=True)
+class KickoffOutcome:
+    status: str  # 'delivered', 'scope_changed', 'suppressed_template', 'lease_lost', 'failed_before_send', 'failed_uncertain'
+    message_id: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class ScopedAIKickoff:
     user_id: int
     expected_dialogue_id: int
@@ -2750,6 +2893,307 @@ class ScopedAIKickoff:
     synthetic_prompt: str
     is_hidden: bool = True
     navigation_message_id: int | None = None
+    allow_media_template_render: bool = True
+    track_user_activity: bool = True
+    suppress_error_message: bool = False
+    before_send_hook: Any = None
+
+
+async def _reply_after_suppressed_duplicate_template(
+    bot: Bot,
+    user_id: int,
+    dialogue_id: int | None,
+    topic_id: int | None,
+    delivery: MediaEditDelivery,
+    *,
+    user_text: str | None = None,
+    exclude_user_message_id: int | None = None,
+    state: FSMContext | None = None,
+) -> None:
+    """Ensure a new user turn never ends silently when a duplicate RENDER_IMG_MEDIA is suppressed."""
+    kind = delivery.duplicate_reply_kind
+    if not kind:
+        return
+    if not await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id):
+        return
+
+    async def _send_fallback(text: str) -> None:
+        if not await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id):
+            return
+        await bot.send_message(chat_id=user_id, text=text)
+        async with async_session_maker() as session:
+            session.add(
+                DBMessage(
+                    user_id=user_id,
+                    role='assistant',
+                    content=text,
+                    dialogue_id=dialogue_id,
+                    topic_id=topic_id,
+                )
+            )
+            await session.commit()
+
+    if kind == "uncertain":
+        await _send_fallback(DUPLICATE_ISSUANCE_UNCERTAIN_MESSAGE)
+        return
+    if kind == "pending_continuation":
+        await _send_fallback(CONTINUATION_FAILED_USER_MESSAGE)
+        return
+
+    if is_post_issuance_continuation_enabled() and dialogue_id is not None:
+        from system_events import build_media_template_suppressed_system_message
+
+        note = build_media_template_suppressed_system_message(
+            delivery.duplicate_template_name,
+            delivery.duplicate_fields,
+        )
+        if user_text and exclude_user_message_id is not None:
+            synthetic_prompt = f"{user_text}\n\n{note}"
+            nav_msg_id: int | None = exclude_user_message_id
+        else:
+            synthetic_prompt = note
+            nav_msg_id = None
+
+        send_gated = False
+
+        async def _gate_duplicate_reply(
+            *,
+            deferred_service_blocks: Any = None,
+            service_scope: tuple[int | None, int | None] | None = None,
+            event_names_out: list[str] | None = None,
+            reason_out: list[str] | None = None,
+        ) -> bool:
+            nonlocal send_gated
+            ok = await commit_scoped_service_data_blocks(
+                async_session_maker,
+                user_id=user_id,
+                dialogue_id=dialogue_id,
+                topic_id=topic_id,
+                deferred_service_blocks=deferred_service_blocks,
+                service_scope=service_scope,
+                event_names_out=event_names_out,
+                reason_out=reason_out,
+            )
+            if ok:
+                send_gated = True
+            return ok
+
+        kickoff = ScopedAIKickoff(
+            user_id=user_id,
+            expected_dialogue_id=dialogue_id,
+            expected_topic_id=topic_id,
+            synthetic_prompt=synthetic_prompt,
+            is_hidden=True,
+            navigation_message_id=nav_msg_id,
+            allow_media_template_render=False,
+            track_user_activity=False,
+            suppress_error_message=True,
+            before_send_hook=_gate_duplicate_reply,
+        )
+        try:
+            outcome = await process_buffered_messages(user_id, bot, state, scoped_kickoff=kickoff)
+        except Exception:
+            log.exception("Telegram duplicate-template reply turn failed user_id=%s", user_id)
+            outcome = KickoffOutcome("failed_uncertain" if send_gated else "failed_before_send")
+        status = outcome.status if isinstance(outcome, KickoffOutcome) else (
+            "failed_uncertain" if send_gated else "failed_before_send"
+        )
+        if status in ("delivered", "scope_changed", "failed_uncertain"):
+            return
+
+    await _send_fallback(DUPLICATE_ISSUANCE_ALREADY_SENT_MESSAGE)
+
+
+async def _run_telegram_certificate_continuation(
+    bot: Bot,
+    user_id: int,
+    receipt_id: int,
+    state: FSMContext | None = None,
+    *,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
+) -> str:
+    """Claim and run a single canonical hidden AI continuation turn for a confirmed issuance."""
+    claim = await claim_receipt_for_continuation(
+        async_session_maker,
+        receipt_id,
+        user_id=user_id,
+        lease_seconds=lease_seconds,
+    )
+    if claim is None:
+        return "skipped"
+
+    send_gated = False
+
+    async def _gate_send(
+        *,
+        deferred_service_blocks: Any = None,
+        service_scope: tuple[int | None, int | None] | None = None,
+        event_names_out: list[str] | None = None,
+        reason_out: list[str] | None = None,
+    ) -> bool:
+        nonlocal send_gated
+        ok = await mark_continuation_send_started(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            deferred_service_blocks=deferred_service_blocks,
+            service_scope=service_scope,
+            check_current_scope=True,
+            event_names_out=event_names_out,
+            reason_out=reason_out,
+        )
+        if ok:
+            send_gated = True
+        return ok
+
+    kickoff = ScopedAIKickoff(
+        user_id=user_id,
+        expected_dialogue_id=claim.dialogue_id,
+        expected_topic_id=claim.topic_id,
+        synthetic_prompt=claim.event_text,
+        is_hidden=True,
+        navigation_message_id=claim.event_message_id,
+        allow_media_template_render=False,
+        track_user_activity=False,
+        suppress_error_message=True,
+        before_send_hook=_gate_send,
+    )
+    try:
+        async with receipt_lease_heartbeat(
+            async_session_maker,
+            claim.receipt_id,
+            claim.claim_token,
+            lease_seconds=lease_seconds,
+        ):
+            outcome = await process_buffered_messages(user_id, bot, state, scoped_kickoff=kickoff)
+    except Exception as exc:
+        log.exception("Telegram continuation execution raised user_id=%s receipt_id=%s", user_id, receipt_id)
+        outcome = KickoffOutcome("failed_uncertain" if send_gated else "failed_before_send", error=str(exc))
+
+    status = (
+        outcome.status
+        if isinstance(outcome, KickoffOutcome)
+        else ("failed_uncertain" if send_gated else "failed_before_send")
+    )
+    msg_id = outcome.message_id if isinstance(outcome, KickoffOutcome) else None
+    err = outcome.error if isinstance(outcome, KickoffOutcome) else "Unexpected kickoff return"
+
+    if status == "delivered":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_COMPLETED,
+            message_id=msg_id,
+        )
+        return "delivered"
+    if status == "scope_changed":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_SKIPPED,
+            error="skipped_scope_changed",
+        )
+        return "skipped"
+    if status == "suppressed_template":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_SKIPPED,
+            error=err or "suppressed_template_directive",
+        )
+        return "skipped"
+    if status == "lease_lost":
+        log.warning("Telegram continuation lost lease before send user_id=%s receipt_id=%s", user_id, receipt_id)
+        return "lease_lost"
+    if status == "failed_uncertain":
+        await finalize_receipt_continuation(
+            async_session_maker,
+            claim.receipt_id,
+            user_id=user_id,
+            claim_token=claim.claim_token,
+            continuation_status=CONT_UNCERTAIN,
+            error=err,
+        )
+        return "uncertain"
+
+    finalized = await finalize_receipt_continuation(
+        async_session_maker,
+        claim.receipt_id,
+        user_id=user_id,
+        claim_token=claim.claim_token,
+        continuation_status=CONT_FAILED,
+        error=err,
+    )
+    if finalized and await _telegram_scoped_kickoff_is_current(user_id, claim.dialogue_id, claim.topic_id):
+        try:
+            await bot.send_message(chat_id=user_id, text=CONTINUATION_FAILED_USER_MESSAGE)
+        except Exception as notify_err:
+            log.warning("Could not send continuation failure notice to user_id=%s: %s", user_id, notify_err)
+    return "failed"
+
+
+async def process_pending_telegram_certificate_continuations(
+    bot: Bot,
+    *,
+    grace_seconds: float = DEFAULT_RECOVERY_GRACE_SECONDS,
+    limit: int = 20,
+) -> int:
+    """Reconcile expired Telegram receipt leases and recover unstarted post-issuance work."""
+    try:
+        await reconcile_stuck_receipts(async_session_maker, platform="telegram")
+    except Exception:
+        log.exception("Telegram receipt reconciliation failed")
+
+    try:
+        items = await find_due_pending_receipts(
+            async_session_maker,
+            platform="telegram",
+            grace_seconds=grace_seconds,
+            limit=limit,
+        )
+    except Exception:
+        log.exception("Failed to query due Telegram template receipts")
+        return 0
+
+    processed = 0
+    for item in items:
+        active_task = user_processing_tasks.get(item.user_id)
+        if active_task is not None and not active_task.done():
+            continue
+        lease = single_flight.try_claim("telegram", item.user_id)
+        if lease is None:
+            continue
+        try:
+            if item.needs_event:
+                ev_res = await record_issuance_event_and_data(
+                    async_session_maker,
+                    item.receipt_id,
+                    user_id=item.user_id,
+                )
+                if ev_res.event_names:
+                    await _process_pending_automation_events_best_effort(bot, item.user_id)
+                if not ev_res.recorded or not ev_res.scope_current:
+                    processed += 1
+                    continue
+            if item.needs_continuation:
+                await _run_telegram_certificate_continuation(bot, item.user_id, item.receipt_id)
+                processed += 1
+        except Exception:
+            log.exception(
+                "Telegram template receipt recovery failed receipt_id=%s user_id=%s",
+                item.receipt_id,
+                item.user_id,
+            )
+        finally:
+            single_flight.release(lease)
+    return processed
 
 
 async def _telegram_scoped_kickoff_is_current(
@@ -2777,6 +3221,7 @@ async def process_buffered_messages(
     isolated_prompt: str | None = None,
     scoped_kickoff: ScopedAIKickoff | None = None,
 ):
+    current_event_ids: tuple[str, ...] = ()
     if scoped_kickoff is not None:
         full_text = scoped_kickoff.synthetic_prompt
         history_user_text = None
@@ -2789,6 +3234,7 @@ async def process_buffered_messages(
         if user_id not in user_message_buffers or not user_message_buffers[user_id]:
             return
         messages = user_message_buffers.pop(user_id)
+        current_event_ids = tuple(user_message_buffer_event_ids.pop(user_id, ()))
         if await _resend_active_spread_choice(bot, user_id):
             return
         full_text = "\n".join(messages)
@@ -2798,7 +3244,7 @@ async def process_buffered_messages(
     # Pre-call validation for scoped hidden kickoff
     if scoped_kickoff is not None:
         if not await _telegram_scoped_kickoff_is_current(user_id, scoped_kickoff.expected_dialogue_id, scoped_kickoff.expected_topic_id):
-            return
+            return KickoffOutcome("scope_changed")
 
     async def keep_typing_loop():
         try:
@@ -2814,9 +3260,59 @@ async def process_buffered_messages(
                 return False
         return True
 
-    typing_task = asyncio.create_task(keep_typing_loop())
+    is_continuation_turn = bool(scoped_kickoff is not None and not scoped_kickoff.allow_media_template_render)
+    # Do not emit even chat-action API calls before before_send_hook fencing on continuation turns.
+    typing_task = None if is_continuation_turn else asyncio.create_task(keep_typing_loop())
     processing_message = None
     ai_config = None
+    send_started = False
+    first_sent_message_id: str | None = None
+    response_capture: dict[str, Any] = {}
+    last_gate_fail_status = "lease_lost"
+
+    def _scope_drop_outcome() -> KickoffOutcome:
+        if first_sent_message_id is not None:
+            return KickoffOutcome("delivered", message_id=first_sent_message_id)
+        return KickoffOutcome("scope_changed")
+
+    async def _enter_send_gate() -> bool:
+        nonlocal send_started, last_gate_fail_status
+        if send_started:
+            return True
+        if scoped_kickoff is not None and scoped_kickoff.before_send_hook is not None:
+            deferred_blocks = response_capture.get("deferred_service_blocks") if is_continuation_turn else None
+            deferred_scope = response_capture.get("deferred_service_scope") if is_continuation_turn else None
+            event_names_out: list[str] = []
+            reason_out: list[str] = []
+            ok = await scoped_kickoff.before_send_hook(
+                deferred_service_blocks=deferred_blocks,
+                service_scope=deferred_scope,
+                event_names_out=event_names_out,
+                reason_out=reason_out,
+            )
+            if not ok:
+                last_gate_fail_status = reason_out[0] if reason_out else "lease_lost"
+                return False
+            send_started = True
+            if event_names_out:
+                await _process_pending_automation_events_best_effort(bot, user_id)
+            debug_msg = response_capture.pop("deferred_ai_debug_message", None)
+            if debug_msg and bot is not None:
+                try:
+                    await bot.send_message(chat_id=user_id, text=debug_msg, parse_mode="HTML")
+                except Exception as dbg_exc:
+                    log.warning("Could not send fenced AI debug message to user %s: %s", user_id, dbg_exc)
+            return True
+        send_started = True
+        return True
+
+    def _record_sent_id(sent_obj: Any) -> None:
+        nonlocal first_sent_message_id
+        if first_sent_message_id is None and sent_obj is not None:
+            mid = getattr(sent_obj, "message_id", None)
+            if mid is not None:
+                first_sent_message_id = str(mid)
+
     try:
         async with async_session_maker() as session:
             request_user = await session.get(User, user_id)
@@ -2826,39 +3322,66 @@ async def process_buffered_messages(
             general_config = await session.get(BotGeneralConfig, 1)
             locale = await resolve_user_effective_locale(session, user_id)
 
-        # Requirement 5: Resume pending invitation delivery if cert was sent but invite was interrupted
-        if request_user is not None:
+        if request_user is not None and not is_continuation_turn and request_dialogue_id is not None:
             try:
-                await resume_pending_certificate_followup(
-                    bot,
+                settled_events = await settle_pending_receipts_on_user_message(
+                    async_session_maker,
                     user_id=user_id,
-                    topic_id=request_topic_id or 0,
-                    dialogue_id=request_dialogue_id or 1,
-                    session_maker=async_session_maker,
-                    platform="telegram",
+                    dialogue_id=request_dialogue_id,
+                    topic_id=request_topic_id,
                 )
-            except Exception as resume_err:
-                log.debug("resume_pending_certificate_followup error ignored: %s", resume_err)
+                if settled_events:
+                    await _process_pending_automation_events_best_effort(bot, user_id)
+            except Exception as settle_err:
+                log.debug("settle_pending_receipts_on_user_message error ignored: %s", settle_err)
 
-        processing_message = await _send_ai_processing_message(
-            bot,
-            user_id,
-            general_config,
-            locale=locale,
-        )
+        # Avoid emitting a persistent processing message before before_send_hook fencing on continuation turns.
+        if not is_continuation_turn:
+            processing_message = await _send_ai_processing_message(
+                bot,
+                user_id,
+                general_config,
+                locale=locale,
+            )
 
         exclude_message_id = scoped_kickoff.navigation_message_id if scoped_kickoff is not None else None
         response_capture = {}
+        gen_kwargs: dict[str, Any] = {
+            "bot": bot,
+            "response_capture": response_capture,
+            "exclude_message_id": exclude_message_id,
+            "track_user_activity": scoped_kickoff.track_user_activity if scoped_kickoff is not None else True,
+        }
+        if is_continuation_turn:
+            gen_kwargs["defer_side_effects"] = True
         response_text = await ai_integration.generate_response(
             user_id,
             full_text,
-            bot=bot,
-            response_capture=response_capture,
-            exclude_message_id=exclude_message_id,
+            **gen_kwargs,
         )
         ai_context_content = response_capture.get("raw_response") or response_text
         if not await _check_scope_guard():
-            return
+            return KickoffOutcome("scope_changed")
+        if is_continuation_turn and not (response_text or "").strip():
+            raise AIServiceError("ИИ вернул пустой ответ")
+        if is_continuation_turn and re.search(r'\bRENDER_IMG_MEDIA\b', response_text, re.I):
+            await _delete_ai_processing_message(processing_message)
+            processing_message = None
+            log.warning(
+                "Suppressed unexpected RENDER_IMG_MEDIA directive during continuation turn "
+                "user_id=%s dialogue_id=%s topic_id=%s",
+                user_id,
+                request_dialogue_id,
+                request_topic_id,
+            )
+            return KickoffOutcome(
+                "suppressed_template",
+                error="Suppressed unexpected RENDER_IMG_MEDIA directive during continuation turn",
+            )
+        if is_continuation_turn and re.search(r'\bEDIT_IMG_MEDIA\b', response_text, re.I):
+            if not await _enter_send_gate():
+                return KickoffOutcome(last_gate_fail_status)
+        is_hidden_turn = bool(scoped_kickoff and scoped_kickoff.is_hidden)
         media_delivery = await _deliver_media_edit(
             bot,
             user_id,
@@ -2866,47 +3389,87 @@ async def process_buffered_messages(
             request_dialogue_id,
             request_topic_id,
             ai_config,
-            deferred_service_blocks=response_capture.get("deferred_service_blocks") if response_capture else None,
+            deferred_service_blocks=None if is_continuation_turn else (response_capture.get("deferred_service_blocks") if response_capture else None),
+            pending_user_text=None if is_hidden_turn else history_user_text,
+            pending_user_ai_context=None if is_hidden_turn else user_ai_context_content,
+            is_hidden_turn=is_hidden_turn,
+            source_event_ids=current_event_ids,
         )
         if media_delivery is not None:
+            await _cancel_task(typing_task)
+            typing_task = None
             await _delete_ai_processing_message(processing_message)
-            if media_delivery.content is not None and await media_edit_context_is_current(async_session_maker, user_id, request_dialogue_id, request_topic_id):
-                async with async_session_maker() as session:
-                    if not (scoped_kickoff and scoped_kickoff.is_hidden):
-                        session.add(DBMessage(user_id=user_id, role='user', content=history_user_text, ai_context_content=user_ai_context_content,
-                                              dialogue_id=request_dialogue_id, topic_id=request_topic_id))
-                    session.add(DBMessage(user_id=user_id, role='assistant', content=media_delivery.content,
-                                          dialogue_id=request_dialogue_id, topic_id=request_topic_id))
-                    await session.commit()
-            return
+            processing_message = None
+            persisted_user_msg_id: int | None = None
+            if (
+                media_delivery.content is not None
+                and await media_edit_context_is_current(async_session_maker, user_id, request_dialogue_id, request_topic_id)
+            ):
+                need_user = not is_hidden_turn and history_user_text is not None and not media_delivery.user_history_persisted
+                need_assistant = not media_delivery.assistant_history_persisted
+                if need_user or need_assistant:
+                    async with async_session_maker() as session:
+                        if need_user:
+                            user_db_msg = DBMessage(user_id=user_id, role='user', content=history_user_text, ai_context_content=user_ai_context_content,
+                                                    dialogue_id=request_dialogue_id, topic_id=request_topic_id)
+                            session.add(user_db_msg)
+                            await session.flush()
+                            persisted_user_msg_id = user_db_msg.id
+                        if need_assistant:
+                            session.add(DBMessage(user_id=user_id, role='assistant', content=media_delivery.content,
+                                                  dialogue_id=request_dialogue_id, topic_id=request_topic_id))
+                        await session.commit()
+            if media_delivery.continuation_receipt_id is not None:
+                await _run_telegram_certificate_continuation(
+                    bot,
+                    user_id,
+                    media_delivery.continuation_receipt_id,
+                    state=state,
+                )
+            elif media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    bot,
+                    user_id,
+                    request_dialogue_id,
+                    request_topic_id,
+                    media_delivery,
+                    user_text=full_text if not is_hidden_turn else None,
+                    exclude_user_message_id=persisted_user_msg_id,
+                    state=state,
+                )
+            return KickoffOutcome("delivered") if media_delivery.content is not None else KickoffOutcome("scope_changed")
 
         # Post-call validation for scoped hidden kickoff
         if not await _check_scope_guard():
-            return
+            return KickoffOutcome("scope_changed")
 
         should_start_test, directive_clean_text = extract_test_start_directive(response_text)
         if should_start_test:
             if not await _check_scope_guard():
-                return
+                return _scope_drop_outcome()
             directive_clean_text, _, _, _, _, _ = await handle_ai_media_content(
                 bot,
                 user_id,
                 directive_clean_text,
             )
             if not await _check_scope_guard():
-                return
+                return _scope_drop_outcome()
+            if not await _enter_send_gate():
+                return KickoffOutcome(last_gate_fail_status)
             if directive_clean_text:
                 html_response = markdown_to_html(directive_clean_text)
                 for chunk in split_html_text(html_response):
                     if not await _check_scope_guard():
-                        return
-                    await _safe_send_html(
-                        lambda text, pm: bot.send_message(chat_id=user_id, text=text, parse_mode=pm),
-                        chunk,
+                        return _scope_drop_outcome()
+                    _record_sent_id(
+                        await _safe_send_html(
+                            lambda text, pm: bot.send_message(chat_id=user_id, text=text, parse_mode=pm),
+                            chunk,
+                        )
                     )
 
             if not await _check_scope_guard():
-                return
+                return _scope_drop_outcome()
             async with async_session_maker() as session:
                 user = await session.get(User, user_id)
                 if user:
@@ -2932,19 +3495,32 @@ async def process_buffered_messages(
                     await session.commit()
 
             if not await _check_scope_guard():
-                return
+                return _scope_drop_outcome()
             await _start_test_from_ai_directive(bot, user_id, state)
-            return
+            return KickoffOutcome("delivered", message_id=first_sent_message_id)
 
         if not await _check_scope_guard():
-            return
+            return _scope_drop_outcome()
         clean_text, audios, random_imgs, choices, choices_hidden, show_imgs = await handle_ai_media_content(bot, user_id, response_text)
         clean_text, response_button_rows = extract_response_buttons(clean_text)
         presentation = await _prepare_telegram_response_buttons(user_id, response_button_rows)
         response_text_markup = _telegram_response_text_markup(presentation)
 
         if not await _check_scope_guard():
-            return
+            return _scope_drop_outcome()
+        if (
+            is_continuation_turn
+            and not (clean_text or "").strip()
+            and not response_text_markup
+            and not audios
+            and not random_imgs
+            and not choices
+            and not choices_hidden
+            and not show_imgs
+        ):
+            raise AIServiceError("ИИ вернул пустой ответ")
+        if not await _enter_send_gate():
+            return KickoffOutcome(last_gate_fail_status)
 
         async with async_session_maker() as session:
             user = await session.get(User, user_id)
@@ -2975,13 +3551,15 @@ async def process_buffered_messages(
                     chunks = split_html_text(html_text)
                     for index, chunk in enumerate(chunks):
                         if not await _check_scope_guard():
-                            return
+                            return _scope_drop_outcome()
                         chunk_markup = response_text_markup if index == len(chunks) - 1 else None
-                        await _safe_send_html(
-                            lambda text, pm, markup=chunk_markup: bot.send_message(
-                                chat_id=user_id, text=text, parse_mode=pm, reply_markup=markup
-                            ),
-                            chunk,
+                        _record_sent_id(
+                            await _safe_send_html(
+                                lambda text, pm, markup=chunk_markup: bot.send_message(
+                                    chat_id=user_id, text=text, parse_mode=pm, reply_markup=markup
+                                ),
+                                chunk,
+                            )
                         )
                     response_buttons_sent = bool(text_part and response_text_markup)
                 if image_prompt:
@@ -3048,26 +3626,30 @@ async def process_buffered_messages(
                     chunks = split_html_text(html_response)
                     for index, chunk in enumerate(chunks):
                         if not await _check_scope_guard():
-                            return
+                            return _scope_drop_outcome()
                         chunk_markup = response_text_markup if index == len(chunks) - 1 else None
-                        await _safe_send_html(
-                            lambda text, pm, markup=chunk_markup: bot.send_message(
-                                chat_id=user_id, text=text, parse_mode=pm, reply_markup=markup
-                            ),
-                            chunk,
+                        _record_sent_id(
+                            await _safe_send_html(
+                                lambda text, pm, markup=chunk_markup: bot.send_message(
+                                    chat_id=user_id, text=text, parse_mode=pm, reply_markup=markup
+                                ),
+                                chunk,
+                            )
                         )
                 elif response_text_markup:
                     if not await _check_scope_guard():
-                        return
-                    await bot.send_message(
-                        chat_id=user_id,
-                        text=await _resolve_user_system_text(
-                            user_id,
-                            "ui.ai.choose_action",
-                            locale,
-                            fallback="Выберите действие:",
-                        ),
-                        reply_markup=response_text_markup,
+                        return _scope_drop_outcome()
+                    _record_sent_id(
+                        await bot.send_message(
+                            chat_id=user_id,
+                            text=await _resolve_user_system_text(
+                                user_id,
+                                "ui.ai.choose_action",
+                                locale,
+                                fallback="Выберите действие:",
+                            ),
+                            reply_markup=response_text_markup,
+                        )
                     )
 
             if after_show_imgs:
@@ -3224,7 +3806,7 @@ async def process_buffered_messages(
                         reply_markup=keyboards.card_selection_keyboard(cat_stripped, [c.id for c in cards]),
                     )
             if not await _check_scope_guard():
-                return
+                return _scope_drop_outcome()
 
             if user:
                 target_dialogue_id = scoped_kickoff.expected_dialogue_id if scoped_kickoff else user.current_dialogue_id
@@ -3295,6 +3877,8 @@ async def process_buffered_messages(
                     exception=e,
                 )
 
+        return KickoffOutcome("delivered", message_id=first_sent_message_id)
+
     except AIServiceError as e:
         provider, model = _resolve_ai_provider_model(ai_config, "chat")
         await _report_ai_failure(
@@ -3313,7 +3897,9 @@ async def process_buffered_messages(
             exception=e,
         )
         if not await _check_scope_guard():
-            return
+            return _scope_drop_outcome()
+        if scoped_kickoff and scoped_kickoff.suppress_error_message:
+            return KickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(e))
         reply_markup = None
         failed_log_id = getattr(e, "ai_log_id", None) or (e.ai_log_ids[-1] if getattr(e, "ai_log_ids", None) else None)
         is_hidden_job = bool(scoped_kickoff and scoped_kickoff.is_hidden)
@@ -3338,6 +3924,7 @@ async def process_buffered_messages(
             text=await _resolve_user_system_text(user_id, message_key, locale, fallback=message_fallback),
             reply_markup=reply_markup,
         )
+        return KickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(e))
     except Exception as e:
         if typing_task: typing_task.cancel()
         provider, model = _resolve_ai_provider_model(ai_config, "chat")
@@ -3353,16 +3940,18 @@ async def process_buffered_messages(
             exception=e,
         )
         if not await _check_scope_guard():
-            return
-        await bot.send_message(
-            chat_id=user_id,
-            text=await _resolve_user_system_text(
-                user_id,
-                "ui.ai.processing_failed",
-                locale,
-                fallback="Произошла ошибка при обработке сообщения.",
-            ),
-        )
+            return _scope_drop_outcome()
+        if not (scoped_kickoff and scoped_kickoff.suppress_error_message):
+            await bot.send_message(
+                chat_id=user_id,
+                text=await _resolve_user_system_text(
+                    user_id,
+                    "ui.ai.processing_failed",
+                    locale,
+                    fallback="Произошла ошибка при обработке сообщения.",
+                ),
+            )
+        return KickoffOutcome("failed_uncertain" if send_started else "failed_before_send", error=str(e))
     finally:
         await _cancel_task(typing_task)
         await _delete_ai_processing_message(processing_message)
@@ -3894,6 +4483,11 @@ async def process_response_button(callback: CallbackQuery, state: FSMContext, bo
         if not accepted or not isinstance(button_text, str) or not button_text:
             return
         user_message_buffers[user_id] = [build_ai_button_system_message(button_text, action)]
+        cb_id = getattr(callback, "id", None)
+        if cb_id is not None and cb_id != "":
+            user_message_buffer_event_ids[user_id] = [f"tg_cb:{cb_id}"]
+        else:
+            user_message_buffer_event_ids.pop(user_id, None)
         await process_buffered_messages(
             user_id,
             bot,
@@ -4002,6 +4596,7 @@ async def process_ai_retry(callback: CallbackQuery, state: FSMContext, bot: Bot)
                 if user_id not in user_message_buffers:
                     user_message_buffers[user_id] = []
                 user_message_buffers[user_id].append(prompt_to_retry)
+                user_message_buffer_event_ids.setdefault(user_id, []).append(f"tg_retry:{failed_log_id}")
                 user_message_buffer_leases[user_id] = lease
                 _ensure_telegram_drain_runner(user_id, bot, state, initial_delay=0.0)
             except BaseException:
@@ -4012,6 +4607,10 @@ async def process_ai_retry(callback: CallbackQuery, state: FSMContext, bot: Bot)
                     user_message_buffers[user_id].pop()
                     if not user_message_buffers[user_id]:
                         user_message_buffers.pop(user_id, None)
+                if user_id in user_message_buffer_event_ids:
+                    user_message_buffer_event_ids[user_id].pop()
+                    if not user_message_buffer_event_ids[user_id]:
+                        user_message_buffer_event_ids.pop(user_id, None)
                 single_flight.release(lease)
                 raise
 
@@ -4927,43 +5526,14 @@ async def cb_event_reminder_actions(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("cert_meet:"), StateFilter("*"))
 async def cb_cert_meet_actions(callback: CallbackQuery):
-    admin_flag = await is_admin(callback.from_user.id)
-    async with async_session_maker() as session:
-        user = await session.get(User, callback.from_user.id)
-        topic_id = user.current_topic_id if user and user.current_topic_id else 0
-        dialogue_id = user.current_dialogue_id if user and user.current_dialogue_id else 1
-
-    res = await handle_cert_meet_click(
-        async_session_maker,
-        user_id=callback.from_user.id,
-        topic_id=topic_id,
-        dialogue_id=dialogue_id,
-        callback_data=callback.data or "",
-        is_admin_user=admin_flag,
-    )
-
-    if not res.success:
-        await callback.answer(res.alert_text or "Действие недоступно.", show_alert=True)
-        return
-
-    if res.is_test:
-        await callback.answer(res.alert_text or "Тестовый выбор зафиксирован.", show_alert=True)
-        if res.response_text:
-            await callback.message.answer(res.response_text)
-        return
-
-    await callback.answer(res.alert_text or "Выбор сохранён.")
-    if res.response_text:
-        await callback.message.answer(res.response_text)
-        async with async_session_maker() as session:
-            session.add(DBMessage(
-                user_id=callback.from_user.id,
-                role="assistant",
-                content=res.response_text,
-                dialogue_id=dialogue_id,
-                topic_id=topic_id,
-            ))
-            await session.commit()
+    """Read-only retirement handler for previously sent legacy meeting choice buttons."""
+    notice = legacy_cert_callback_message(callback.data)
+    await callback.answer(notice, show_alert=True)
+    if callback.message is not None:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
 
 
 @router.callback_query(F.data.startswith("select_telegram_language:"))
@@ -9840,9 +10410,22 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             user_gender = user.gender
             dialogue_id = user.current_dialogue_id
             topic_id = user.current_topic_id
-        session.add(
-            DBMessage(user_id=user_id, role='user', content=prompt_text, dialogue_id=dialogue_id, topic_id=topic_id))
+    try:
+        settled_events = await settle_pending_receipts_on_user_message(
+            async_session_maker,
+            user_id=user_id,
+            dialogue_id=dialogue_id,
+            topic_id=topic_id,
+        )
+        if settled_events:
+            await _process_pending_automation_events_best_effort(bot, user_id)
+    except Exception as settle_err:
+        log.debug("settle_pending_receipts_on_user_message error ignored in process_user_prompt: %s", settle_err)
+    async with async_session_maker() as session:
+        prompt_user_msg = DBMessage(user_id=user_id, role='user', content=prompt_text, dialogue_id=dialogue_id, topic_id=topic_id)
+        session.add(prompt_user_msg)
         await session.commit()
+        prompt_user_msg_id = prompt_user_msg.id
 
     locale = await _get_user_locale(user_id)
     thinking_msg = await message.answer(
@@ -9884,14 +10467,37 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             topic_id,
             ai_config,
             deferred_service_blocks=resp_cap.get("deferred_service_blocks"),
+            source_db_message_id=prompt_user_msg_id,
         )
         if media_delivery is not None:
             await _delete_ai_processing_message(thinking_msg)
-            if media_delivery.content is not None and await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id):
+            if (
+                not media_delivery.assistant_history_persisted
+                and media_delivery.content is not None
+                and await media_edit_context_is_current(async_session_maker, user_id, dialogue_id, topic_id)
+            ):
                 async with async_session_maker() as session:
                     session.add(DBMessage(user_id=user_id, role='assistant', content=media_delivery.content,
                                           dialogue_id=dialogue_id, topic_id=topic_id))
                     await session.commit()
+            if media_delivery.continuation_receipt_id is not None:
+                await _run_telegram_certificate_continuation(
+                    bot,
+                    user_id,
+                    media_delivery.continuation_receipt_id,
+                    state=state,
+                )
+            elif media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    bot,
+                    user_id,
+                    dialogue_id,
+                    topic_id,
+                    media_delivery,
+                    user_text=prompt_text,
+                    exclude_user_message_id=prompt_user_msg_id,
+                    state=state,
+                )
             return
 
         should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
@@ -25496,7 +26102,22 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
 
             raw_caption = message.caption.strip() if message.caption else ""
             vision_user_prompt = raw_caption if raw_caption else "Опиши это изображение подробно."
+            await session.commit()
 
+        if current_dialogue_id is not None:
+            try:
+                settled_events = await settle_pending_receipts_on_user_message(
+                    async_session_maker,
+                    user_id=user_id,
+                    dialogue_id=current_dialogue_id,
+                    topic_id=current_topic_id,
+                )
+                if settled_events:
+                    await _process_pending_automation_events_best_effort(bot, user_id)
+            except Exception as settle_err:
+                log.debug("settle_pending_receipts_on_user_message error ignored in handle_photo_message: %s", settle_err)
+
+        async with async_session_maker() as session:
             user_photo_msg = DBMessage(
                 user_id=user_id,
                 role='user',
@@ -25707,6 +26328,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
         # =========================================================================
         # Outer Conversational Layer: Fresh scope checks, message sending, assistant DB persistence
         # =========================================================================
+        photo_event_ids = (f"tg_photo:{message.message_id}",) if getattr(message, "message_id", None) is not None else ()
         media_delivery = await _deliver_media_edit(
             bot,
             user_id,
@@ -25715,15 +26337,39 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             current_topic_id,
             ai_config,
             deferred_service_blocks=service_blocks if has_media_template else None,
+            source_event_ids=photo_event_ids,
+            source_db_message_id=photo_msg_id,
         )
         if media_delivery is not None:
             if processing_msg:
                 await _delete_ai_processing_message(processing_msg)
-            if media_delivery.content is not None and await media_edit_context_is_current(async_session_maker, user_id, current_dialogue_id, current_topic_id):
+            if (
+                not media_delivery.assistant_history_persisted
+                and media_delivery.content is not None
+                and await media_edit_context_is_current(async_session_maker, user_id, current_dialogue_id, current_topic_id)
+            ):
                 async with async_session_maker() as session:
                     session.add(DBMessage(user_id=user_id, role='assistant', content=media_delivery.content,
                                           dialogue_id=current_dialogue_id, topic_id=current_topic_id))
                     await session.commit()
+            if media_delivery.continuation_receipt_id is not None:
+                await _run_telegram_certificate_continuation(
+                    bot,
+                    user_id,
+                    media_delivery.continuation_receipt_id,
+                    state=state,
+                )
+            elif media_delivery.duplicate_reply_kind is not None:
+                await _reply_after_suppressed_duplicate_template(
+                    bot,
+                    user_id,
+                    current_dialogue_id,
+                    current_topic_id,
+                    media_delivery,
+                    user_text=user_photo_msg.content,
+                    exclude_user_message_id=photo_msg_id,
+                    state=state,
+                )
             return
         edit_prompt, clean_text = _extract_ai_directive_payload(visible_text, "EDIT_IMG")
         gen_prompt, clean_text = _extract_ai_directive_payload(clean_text, "GEN_IMG")
@@ -26330,10 +26976,14 @@ async def handle_ai_chat(message: Message, state: FSMContext, bot: Bot):
         if lease is None:
             busy = True
         else:
+            appended_event_id = False
             try:
                 if user_id not in user_message_buffers:
                     user_message_buffers[user_id] = []
                 user_message_buffers[user_id].append(message.text)
+                if getattr(message, "message_id", None) is not None:
+                    user_message_buffer_event_ids.setdefault(user_id, []).append(f"tg:{message.message_id}")
+                    appended_event_id = True
                 user_message_buffer_leases[user_id] = lease
                 _ensure_telegram_drain_runner(user_id, bot, state, initial_delay=0.8)
             except BaseException:
@@ -26342,6 +26992,10 @@ async def handle_ai_chat(message: Message, state: FSMContext, bot: Bot):
                     user_message_buffers[user_id].pop()
                     if not user_message_buffers[user_id]:
                         user_message_buffers.pop(user_id, None)
+                if appended_event_id and user_id in user_message_buffer_event_ids:
+                    user_message_buffer_event_ids[user_id].pop()
+                    if not user_message_buffer_event_ids[user_id]:
+                        user_message_buffer_event_ids.pop(user_id, None)
                 single_flight.release(lease)
                 raise
 
