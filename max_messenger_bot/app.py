@@ -3120,16 +3120,7 @@ class MaxBotApplication:
                 return
             if data == "admin_ai_set_audio_limit":
                 await self.client.answer_callback(callback.callback_id)
-                await admin_ai_service.start_set_int(
-                    self.client,
-                    self.states,
-                    chat_id,
-                    user_id,
-                    "admin_ai_set_audio_limit",
-                    "max_voice_duration_sec",
-                    "Введите лимит длительности аудио в секундах (целое число не меньше 1, например 180).",
-                    cancel_callback="admin_ai_cancel_audio_limit",
-                )
+                await admin_ai_service.start_set_audio_limit(self.client, self.states, chat_id, user_id)
                 return
             if data == "admin_ai_set_primary_timeout":
                 await admin_ai_service.start_set_int(

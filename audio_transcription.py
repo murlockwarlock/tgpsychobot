@@ -208,7 +208,7 @@ TRANSCRIPTION_PROVIDER_SPECS: dict[str, TranscriptionProviderSpec] = {
         max_file_bytes=OPENAI_MAX_FILE_BYTES,
         max_duration_sec=None,
         processing_timeout_sec=OPENAI_TRANSCRIPTION_TIMEOUT_SEC,
-        limits_summary="до 25 МБ",
+        limits_summary="до 25 МБ, без лимита по длительности",
     ),
     PROVIDER_GEMINI: TranscriptionProviderSpec(
         provider=PROVIDER_GEMINI,
@@ -222,7 +222,7 @@ TRANSCRIPTION_PROVIDER_SPECS: dict[str, TranscriptionProviderSpec] = {
         max_file_bytes=DEEPGRAM_MAX_FILE_BYTES,
         max_duration_sec=None,
         processing_timeout_sec=DEEPGRAM_PROCESSING_TIMEOUT_SEC,
-        limits_summary="до 2 ГБ, обработка до 10 мин",
+        limits_summary="без лимита по длительности, до 2 ГБ, обработка до 10 мин",
     ),
     PROVIDER_KIE: TranscriptionProviderSpec(
         provider=PROVIDER_KIE,
@@ -447,7 +447,47 @@ def format_transcription_fallback_summary(config: Any) -> str:
     return f"{status} · {provider} · {model}"
 
 
-def get_transcription_fallback_warnings(config: Any) -> list[str]:
+AUDIO_STRICT_LIMIT_RULE = "Срабатывает самое строгое ограничение: лимит бота, мессенджер и провайдер."
+AUDIO_FALLBACK_SKIP_NOTE = "Если файл не проходит лимиты резерва, резервная попытка будет пропущена."
+
+
+def get_transcription_warnings(config: Any, *, platform: str | None = None) -> list[str]:
+    """Return explicit operator warnings for the primary audio transcription config."""
+    warnings: list[str] = []
+    provider = normalize_transcription_provider(getattr(config, "transcription_provider", None) if config else None)
+    model = resolve_configured_transcription_model(config, provider) if (config and provider) else None
+    if provider and provider not in ALL_TRANSCRIPTION_PROVIDERS:
+        warnings.append("⚠️ Провайдер не поддерживается — выберите актуального.")
+        return warnings
+    if not provider:
+        return warnings
+    if not get_transcription_api_key(config, provider):
+        warnings.append("⚠️ API-ключ не задан.")
+    selectable = get_selectable_models(provider, channel="transcription")
+    if model and model not in selectable:
+        warnings.append("⚠️ Модель не поддерживается — выберите актуальную.")
+    limit_sec = resolve_transcription_duration_limit(config)
+    caps: list[tuple[int, str]] = []
+    platform_norm = (platform or "").strip().lower()
+    if platform_norm == "max":
+        caps.append((
+            MAX_PLATFORM_AUDIO_MAX_DURATION_SEC,
+            f"MAX ({format_duration_minutes(MAX_PLATFORM_AUDIO_MAX_DURATION_SEC)} мин.)",
+        ))
+    spec = get_transcription_provider_spec(provider)
+    if spec is not None and spec.max_duration_sec is not None:
+        caps.append((spec.max_duration_sec, f"{provider} ({format_duration_minutes(spec.max_duration_sec)} мин.)"))
+    if caps:
+        effective_cap, cap_label = min(caps, key=lambda item: item[0])
+        if limit_sec > effective_cap:
+            warnings.append(
+                f"⚠️ Лимит бота ({format_duration_minutes(limit_sec)} мин.) выше лимита {cap_label} — "
+                f"фактически сработает {format_duration_minutes(effective_cap)} мин."
+            )
+    return warnings
+
+
+def get_transcription_fallback_warnings(config: Any, *, platform: str | None = None) -> list[str]:
     """Return explicit operator warnings for the configured audio fallback."""
     if config is None:
         return []
@@ -467,6 +507,27 @@ def get_transcription_fallback_warnings(config: Any) -> list[str]:
     selectable = get_selectable_models(fb_provider, channel="transcription_fallback")
     if fb_model and fb_model not in selectable:
         warnings.append("⚠️ Резервная модель не поддерживается — выберите актуальную.")
+    platform_norm = (platform or "").strip().lower()
+    if platform_norm in {"telegram", "max"}:
+        fb_spec = get_transcription_provider_spec(fb_provider)
+        platform_label = "Telegram" if platform_norm == "telegram" else "MAX"
+        platform_max_bytes = TELEGRAM_MAX_FILE_BYTES if platform_norm == "telegram" else MAX_PLATFORM_AUDIO_MAX_BYTES
+        if fb_spec is not None and fb_spec.max_file_bytes is not None and fb_spec.max_file_bytes < platform_max_bytes:
+            warnings.append(
+                f"⚠️ В {platform_label} резерв {fb_provider} примет только файлы до "
+                f"{format_bytes_mb(fb_spec.max_file_bytes)} (более крупные будут пропущены)."
+            )
+        platform_max_dur = MAX_PLATFORM_AUDIO_MAX_DURATION_SEC if platform_norm == "max" else None
+        if (
+            fb_spec is not None
+            and platform_max_dur is not None
+            and fb_spec.max_duration_sec is not None
+            and fb_spec.max_duration_sec < platform_max_dur
+        ):
+            warnings.append(
+                f"⚠️ В {platform_label} резерв {fb_provider} примет только записи до "
+                f"{format_duration_minutes(fb_spec.max_duration_sec)} мин. (более длинные будут пропущены)."
+            )
     return warnings
 
 
@@ -496,6 +557,72 @@ def format_duration_minutes(seconds: float | int) -> str:
     if minutes.is_integer():
         return str(int(minutes))
     return f"{minutes:.1f}"
+
+
+def format_duration_sec_and_min(seconds: float | int) -> str:
+    sec = int(seconds)
+    if sec < 60:
+        return f"{sec} сек."
+    return f"{sec} сек. ({format_duration_minutes(sec)} мин.)"
+
+
+def format_audio_providers_hint_html(
+    *,
+    platform: str,
+    providers: tuple[str, ...] | list[str] | None = None,
+) -> str:
+    """Return a compact HTML block comparing official limits for audio providers."""
+    platform_norm = (platform or "").strip().lower()
+    target_providers = tuple(providers) if providers is not None else ALL_TRANSCRIPTION_PROVIDERS
+    lines = ["<i>Лимиты провайдеров:</i>"]
+    for provider in target_providers:
+        spec = get_transcription_provider_spec(provider)
+        summary = spec.limits_summary if spec is not None else "лимит не указан"
+        lines.append(f"• <b>{html.escape(provider)}</b> — {html.escape(summary)}")
+    if platform_norm == "telegram":
+        platform_note = (
+            f"Telegram: до {format_bytes_mb(TELEGRAM_MAX_FILE_BYTES)} "
+            "(длительность зависит от кодека/битрейта)."
+        )
+    else:
+        platform_note = (
+            f"MAX: до {format_bytes_mb(MAX_PLATFORM_AUDIO_MAX_BYTES)}, "
+            f"до {format_duration_minutes(MAX_PLATFORM_AUDIO_MAX_DURATION_SEC)} мин."
+        )
+    lines.append(f"<i>Платформа:</i> {html.escape(platform_note)}")
+    lines.append(f"<i>{html.escape(AUDIO_STRICT_LIMIT_RULE)}</i>")
+    return "\n".join(lines)
+
+
+def format_audio_models_hint_html(
+    provider: str,
+    *,
+    channel: str = "transcription",
+    extra_info: dict[str, dict[str, str]] | None = None,
+) -> str:
+    """Return compact HTML bullet descriptions for selectable audio models."""
+    models = get_selectable_models(provider, channel=channel)
+    info = {**(extra_info or {}), **TRANSCRIPTION_MODEL_INFO.get(canonical_provider_name(provider), {})}
+    lines: list[str] = []
+    for model_id in models:
+        meta = info.get(model_id, {"name": model_id, "desc": "Доступная модель."})
+        lines.append(f"▪️ <b>{html.escape(meta['name'])}</b> — {html.escape(meta.get('desc', ''))}")
+    return "\n".join(lines)
+
+
+def format_audio_limit_prompt_html(config: Any, *, platform: str) -> str:
+    """Return the shared HTML prompt for editing ``max_voice_duration_sec``."""
+    current_limit = resolve_transcription_duration_limit(config)
+    provider = normalize_transcription_provider(getattr(config, "transcription_provider", None) if config else None)
+    limits_line = format_audio_limits_line(provider, platform=platform)
+    return (
+        "⏱️ <b>Лимит длительности аудио</b>\n\n"
+        f"Текущий лимит: <b>{html.escape(format_duration_sec_and_min(current_limit))}</b>\n"
+        f"Лимиты API: {html.escape(limits_line)}\n"
+        f"<i>{html.escape(AUDIO_STRICT_LIMIT_RULE)}</i>\n\n"
+        f"Введите новое значение в секундах (целое число не меньше {MIN_VOICE_DURATION_LIMIT_SEC}, "
+        "например, <code>180</code> для 3 минут):"
+    )
 
 
 def effective_platform_audio_max_bytes(platform: str, provider: str | None) -> int:
