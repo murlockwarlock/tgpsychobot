@@ -1644,3 +1644,193 @@ async def test_audio_fallback_admin_ui_tg_and_max(audio_db, monkeypatch):
         cfg = await s.get(AIConfig, 1)
         assert (cfg.allow_transcription_fallback, cfg.transcription_fallback_provider, cfg.transcription_fallback_model) == (False, PROVIDER_DEEPGRAM, "nova-2")
 
+
+@pytest.mark.asyncio
+async def test_audio_admin_limit_hints_tg_and_max(audio_db, monkeypatch):
+    from types import SimpleNamespace
+
+    # Helper invariants
+    assert at.format_duration_sec_and_min(1) == "1 сек."
+    assert at.format_duration_sec_and_min(45) == "45 сек."
+    assert at.format_duration_sec_and_min(60) == "60 сек. (1 мин.)"
+    assert at.format_duration_sec_and_min(90) == "90 сек. (1.5 мин.)"
+    assert at.format_duration_sec_and_min(180) == "180 сек. (3 мин.)"
+    assert at.format_duration_sec_and_min(3600) == "3600 сек. (60 мин.)"
+
+    cfg_max_over = SimpleNamespace(
+        transcription_provider=at.PROVIDER_GEMINI,
+        gemini_api_key="g",
+        max_voice_duration_sec=7200,
+    )
+    assert any("60 мин." in w for w in at.get_transcription_warnings(cfg_max_over, platform="max"))
+    assert not any("60 мин." in w for w in at.get_transcription_warnings(cfg_max_over, platform="telegram"))
+    cfg_gem_over = SimpleNamespace(
+        transcription_provider=at.PROVIDER_GEMINI,
+        gemini_api_key="g",
+        max_voice_duration_sec=40000,
+    )
+    assert any("570 мин." in w for w in at.get_transcription_warnings(cfg_gem_over, platform="telegram"))
+    cfg_oai_long = SimpleNamespace(
+        transcription_provider=at.PROVIDER_OPENAI,
+        openai_api_key="o",
+        max_voice_duration_sec=40000,
+    )
+    assert at.get_transcription_warnings(cfg_oai_long, platform="telegram") == []
+
+    cfg_fb_oai = SimpleNamespace(
+        transcription_provider=at.PROVIDER_GEMINI,
+        transcription_fallback_provider=at.PROVIDER_OPENAI,
+        transcription_fallback_model="gpt-transcribe",
+        openai_api_key="o",
+    )
+    assert any("25 МБ" in w for w in at.get_transcription_fallback_warnings(cfg_fb_oai, platform="max"))
+    assert at.get_transcription_fallback_warnings(cfg_fb_oai, platform="telegram") == []
+    cfg_fb_gem = SimpleNamespace(
+        transcription_provider=at.PROVIDER_OPENAI,
+        transcription_fallback_provider=at.PROVIDER_GEMINI,
+        transcription_fallback_model="gemini-3.7-flash",
+        gemini_api_key="g",
+    )
+    assert at.get_transcription_fallback_warnings(cfg_fb_gem, platform="max") == []
+
+    sf, _ = audio_db
+    tg_session = RecordingTelegramSession()
+    bot = Bot("123456:TEST", session=tg_session)
+    handlers.router._parent_router = None
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(handlers.router)
+    monkeypatch.setattr(handlers, "is_admin", AsyncMock(return_value=True))
+
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.transcription_provider = at.PROVIDER_GEMINI
+        cfg.gemini_api_key = "gem-k"
+        cfg.openai_api_key = "oai-k"
+        cfg.max_voice_duration_sec = 180
+        cfg.allow_transcription_fallback = True
+        cfg.transcription_fallback_provider = at.PROVIDER_OPENAI
+        cfg.transcription_fallback_model = "gpt-transcribe"
+        await s.commit()
+
+    uid = 0
+
+    async def tg_edit(data: str) -> EditMessageText:
+        nonlocal uid
+        uid += 1
+        before = len(tg_session.calls)
+        await dp.feed_update(
+            bot,
+            Update(
+                update_id=uid,
+                callback_query=CallbackQuery(
+                    id=f"ch_{uid}",
+                    from_user=TgUser(id=1, is_bot=False, first_name="A"),
+                    chat_instance="ci",
+                    message=Message(message_id=30, date=datetime.now(timezone.utc), chat=Chat(id=1, type=ChatType.PRIVATE), text="m"),
+                    data=data,
+                ),
+            ),
+        )
+        return next(c for c in reversed(tg_session.calls[before:]) if isinstance(c, EditMessageText))
+
+    def _assert_safe_html(text: str) -> None:
+        assert len(text) < 4000
+        assert "Files API > 20" not in text
+
+    audio_msg = await tg_edit("admin_ai_audio")
+    _assert_safe_html(audio_msg.text)
+    assert "180 сек. (3 мин.)" in audio_msg.text
+    assert "Files API &gt; 20 МБ" in audio_msg.text
+    assert at.AUDIO_STRICT_LIMIT_RULE in audio_msg.text
+
+    for cb in ("admin_select_transcription_provider", "admin_ai_audio_fallback_provider"):
+        picker = await tg_edit(cb)
+        assert picker.parse_mode == "HTML"
+        _assert_safe_html(picker.text)
+        for p in ("OpenAI", "Gemini", "Deepgram", "KIE"):
+            assert p in picker.text
+        assert "без лимита по длительности" in picker.text
+        assert "Telegram: до 20 МБ" in picker.text
+        assert at.AUDIO_STRICT_LIMIT_RULE in picker.text
+
+    fb_msg = await tg_edit("admin_ai_audio_fallback")
+    _assert_safe_html(fb_msg.text)
+    assert at.AUDIO_FALLBACK_SKIP_NOTE in fb_msg.text
+    assert "примет только файлы до 25 МБ" not in fb_msg.text
+
+    limit_msg = await tg_edit("set_audio_limit")
+    _assert_safe_html(limit_msg.text)
+    assert "180 сек. (3 мин.)" in limit_msg.text
+    assert "Лимиты API:" in limit_msg.text
+    assert at.AUDIO_STRICT_LIMIT_RULE in limit_msg.text
+
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.max_voice_duration_sec = 40000
+        await s.commit()
+    over_msg = await tg_edit("admin_ai_audio")
+    assert "570 мин." in over_msg.text
+    await bot.session.close()
+
+    # MAX screens
+    async with sf() as s:
+        cfg = await s.get(AIConfig, 1)
+        cfg.max_voice_duration_sec = 7200
+        await s.commit()
+
+    sent: list[dict] = []
+
+    async def fake_req(method, path, *, params=None, json_data=None, expected_status=200):
+        sent.append({"method": method, "path": path, "body": json_data or {}})
+        return {"message": {"body": {"mid": f"m_{len(sent)}"}}} if path == "/messages" else {}
+
+    client = MaxApiClient(token="t", base_url="https://botapi.max.ru")
+    client._request = fake_req
+    app = MaxBotApplication(client=client)
+    monkeypatch.setattr(max_common, "is_admin", AsyncMock(return_value=True))
+
+    async def max_press(payload: str) -> str:
+        nonlocal uid
+        uid += 1
+        before = len(sent)
+        await app.handle_update({
+            "update_type": "message_callback",
+            "update_id": uid,
+            "callback": {"callback_id": f"mch_{uid}", "payload": payload, "sender": {"user_id": 10, "first_name": "A"}},
+            "message": {"mid": f"mmh_{uid}", "recipient": {"chat_id": 10}, "body": {"attachments": []}},
+        })
+        return [m["body"] for m in sent[before:] if m["path"] == "/messages"][-1]["text"]
+
+    m_audio = await max_press("admin_ai_audio")
+    _assert_safe_html(m_audio)
+    assert "7200 сек. (120 мин.)" in m_audio
+    assert "MAX: до 256 МБ, до 60 мин" in m_audio
+    assert at.AUDIO_STRICT_LIMIT_RULE in m_audio
+    assert "60 мин." in m_audio and "выше лимита MAX" in m_audio
+
+    for cb in ("admin_ai_select_transcription_provider", "admin_ai_audio_fallback_provider"):
+        m_picker = await max_press(cb)
+        _assert_safe_html(m_picker)
+        for p in ("OpenAI", "Gemini", "Deepgram", "KIE"):
+            assert p in m_picker
+        assert "MAX: до 256 МБ, до 60 мин" in m_picker
+
+    m_model = await max_press("admin_ai_audio_model")
+    _assert_safe_html(m_model)
+    assert "gemini-3.7-flash" in m_model and "до 2 ГБ через Files API" in m_model
+
+    m_limit = await max_press("admin_ai_set_audio_limit")
+    _assert_safe_html(m_limit)
+    assert "7200 сек. (120 мин.)" in m_limit
+    assert "Лимиты API:" in m_limit
+    assert at.AUDIO_STRICT_LIMIT_RULE in m_limit
+
+    m_fb = await max_press("admin_ai_audio_fallback")
+    _assert_safe_html(m_fb)
+    assert at.AUDIO_FALLBACK_SKIP_NOTE in m_fb
+    assert "примет только файлы до 25 МБ" in m_fb
+
+    m_fb_model = await max_press("admin_ai_audio_fallback_model")
+    _assert_safe_html(m_fb_model)
+    assert "gpt-transcribe" in m_fb_model and "25 МБ" in m_fb_model
+

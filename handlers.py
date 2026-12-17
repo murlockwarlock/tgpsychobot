@@ -6750,6 +6750,9 @@ async def admin_ai_settings(message: Message | CallbackQuery):
     else:
         fb_text = "\n🔄 <b>Резервный провайдер (текст):</b> ❌ выключен\n"
 
+    from audio_transcription import format_duration_sec_and_min, resolve_transcription_duration_limit
+
+    voice_limit_label = format_duration_sec_and_min(resolve_transcription_duration_limit(config) if voice_limit is None else voice_limit)
     text = (f"🤖 <b>Настройки ИИ</b>\n\n"
             f"▫️ Текущий провайдер: <b>{provider}</b>\n"
             f"▫️ {model_label}: <code>{model_name}</code>\n"
@@ -6760,7 +6763,7 @@ async def admin_ai_settings(message: Message | CallbackQuery):
             f"▫️ Служебный блок: <b>{service_block_status}</b>\n\n"
             f"🎙 <b>Аудио:</b>\n"
             f"▫️ Провайдер: <b>{trans_provider}</b>\n"
-            f"▫️ Лимит: <b>{voice_limit} сек.</b>\n\n"
+            f"▫️ Лимит: <b>{html.escape(voice_limit_label)}</b>\n\n"
             f"🖼 <b>Фото (Vision):</b>\n"
             f"▫️ Провайдер: <b>{vis_provider}</b>\n"
             f"▫️ Модель: <code>{vis_model}</code>\n\n"
@@ -7562,11 +7565,14 @@ async def _show_capability_provider_picker(
     include_off: bool = False,
     back_callback: str = "admin_ai_keys",
     answer: bool = True,
+    parse_mode: str | None = None,
 ):
-    await callback.message.edit_text(
-        title,
-        reply_markup=_capability_picker_keyboard(channel, include_off=include_off, back_callback=back_callback),
-    )
+    edit_kwargs = {
+        "reply_markup": _capability_picker_keyboard(channel, include_off=include_off, back_callback=back_callback),
+    }
+    if parse_mode is not None:
+        edit_kwargs["parse_mode"] = parse_mode
+    await callback.message.edit_text(title, **edit_kwargs)
     if answer:
         await callback.answer()
 
@@ -7576,7 +7582,20 @@ async def select_transcription_provider(callback: CallbackQuery):
     if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
         await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
         return
-    await _show_capability_provider_picker(callback, "transcription", "Выберите провайдера распознавания голосовых:", include_off=True, back_callback="admin_ai_audio")
+    from audio_transcription import format_audio_providers_hint_html
+
+    hint = format_audio_providers_hint_html(
+        platform="telegram",
+        providers=get_capability_providers("transcription"),
+    )
+    await _show_capability_provider_picker(
+        callback,
+        "transcription",
+        f"Выберите провайдера распознавания голосовых:\n\n{hint}",
+        include_off=True,
+        back_callback="admin_ai_audio",
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "admin_select_vision_provider")
@@ -8615,9 +8634,11 @@ async def open_audio_settings(callback: CallbackQuery, *, answer: bool = True):
         await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
         return
     from audio_transcription import (
+        AUDIO_STRICT_LIMIT_RULE,
         format_audio_limits_line,
+        format_duration_sec_and_min,
         format_transcription_fallback_summary,
-        get_transcription_api_key,
+        get_transcription_warnings,
         normalize_transcription_provider,
         resolve_configured_transcription_model,
         resolve_transcription_duration_limit,
@@ -8629,24 +8650,17 @@ async def open_audio_settings(callback: CallbackQuery, *, answer: bool = True):
     provider_label = provider or "выключено"
     model = resolve_configured_transcription_model(config, provider) if provider else None
     limit_sec = resolve_transcription_duration_limit(config)
-    warnings: list[str] = []
-    if provider and provider not in get_capability_providers("transcription"):
-        warnings.append("⚠️ Провайдер не поддерживается — выберите актуального.")
-    elif provider:
-        if not get_transcription_api_key(config, provider):
-            warnings.append("⚠️ API-ключ не задан.")
-        selectable = get_selectable_models(provider, channel="transcription")
-        if model and model not in selectable:
-            warnings.append("⚠️ Модель не поддерживается — выберите актуальную.")
-    warning_block = ("\n\n" + "\n".join(warnings)) if warnings else ""
+    warnings = get_transcription_warnings(config, platform="telegram")
+    warning_block = ("\n\n" + "\n".join(html.escape(w) for w in warnings)) if warnings else ""
     limits_line = format_audio_limits_line(provider, platform="telegram")
     text = (
         "🎙 <b>Аудио</b>\n\n"
         f"Провайдер: <b>{html.escape(provider_label)}</b>\n"
         f"Модель: <code>{html.escape(model or 'не выбрана')}</code>\n"
         f"Резерв: <b>{html.escape(format_transcription_fallback_summary(config))}</b>\n"
-        f"Лимит: <b>{limit_sec} сек.</b>\n"
-        f"Лимиты API: {html.escape(limits_line)}"
+        f"Лимит: <b>{html.escape(format_duration_sec_and_min(limit_sec))}</b>\n"
+        f"Лимиты API: {html.escape(limits_line)}\n"
+        f"<i>{html.escape(AUDIO_STRICT_LIMIT_RULE)}</i>"
         f"{warning_block}"
     )
     builder = InlineKeyboardBuilder()
@@ -8668,6 +8682,8 @@ async def open_audio_model_picker(callback: CallbackQuery, state: FSMContext | N
         return
     from audio_transcription import (
         TRANSCRIPTION_MODEL_INFO,
+        format_audio_models_hint_html,
+        format_audio_providers_hint_html,
         normalize_transcription_provider,
         resolve_configured_transcription_model,
     )
@@ -8677,24 +8693,30 @@ async def open_audio_model_picker(callback: CallbackQuery, state: FSMContext | N
     provider = normalize_transcription_provider(getattr(config, "transcription_provider", None) if config else None)
     if not provider or provider not in get_capability_providers("transcription"):
         await callback.answer("Сначала выберите провайдера.", show_alert=True)
+        hint = format_audio_providers_hint_html(
+            platform="telegram",
+            providers=get_capability_providers("transcription"),
+        )
         await _show_capability_provider_picker(
             callback,
             "transcription",
-            "Выберите провайдера распознавания голосовых:",
+            f"Выберите провайдера распознавания голосовых:\n\n{hint}",
             include_off=True,
             back_callback="admin_ai_audio",
             answer=False,
+            parse_mode="HTML",
         )
         return
     models = get_selectable_models(provider, channel="transcription")
     info = {**MODELS_INFO.get(provider, {}), **TRANSCRIPTION_MODEL_INFO.get(provider, {})}
     current_model = resolve_configured_transcription_model(config, provider)
-    lines = [f"Выберите модель аудио (<b>{html.escape(provider)}</b>):"]
-    for model_id in models:
-        meta = info.get(model_id, {"name": model_id, "desc": "Доступная модель."})
-        lines.append(f"▪️ <b>{html.escape(meta['name'])}</b> — {html.escape(meta.get('desc', ''))}")
+    models_hint = format_audio_models_hint_html(
+        provider,
+        channel="transcription",
+        extra_info=MODELS_INFO.get(provider, {}),
+    )
     await callback.message.edit_text(
-        "\n".join(lines),
+        f"Выберите модель аудио (<b>{html.escape(provider)}</b>):\n{models_hint}",
         reply_markup=kb.model_selection_keyboard(
             provider,
             {model: info.get(model, {"name": model, "desc": "Доступная модель."}) for model in models},
@@ -8711,6 +8733,7 @@ async def open_audio_model_picker(callback: CallbackQuery, state: FSMContext | N
 
 async def _render_audio_fallback(target: CallbackQuery | Message):
     from audio_transcription import (
+        AUDIO_FALLBACK_SKIP_NOTE,
         format_audio_limits_line,
         get_transcription_fallback_warnings,
         normalize_transcription_provider,
@@ -8723,8 +8746,8 @@ async def _render_audio_fallback(target: CallbackQuery | Message):
     provider = normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None) if config else None)
     model = str(getattr(config, "transcription_fallback_model", None) or "").strip() if config else ""
     status = "Включён" if enabled else "Выключен"
-    warnings = get_transcription_fallback_warnings(config)
-    warning_block = ("\n\n" + "\n".join(warnings)) if warnings else ""
+    warnings = get_transcription_fallback_warnings(config, platform="telegram")
+    warning_block = ("\n\n" + "\n".join(html.escape(w) for w in warnings)) if warnings else ""
     limits_line = format_audio_limits_line(provider, platform="telegram") if provider else ""
     limits_block = f"\nЛимиты API: {html.escape(limits_line)}" if limits_line else ""
     text = (
@@ -8732,7 +8755,8 @@ async def _render_audio_fallback(target: CallbackQuery | Message):
         f"Статус: <b>{status}</b>\n"
         f"Провайдер: <b>{html.escape(provider or 'не выбран')}</b>\n"
         f"Модель: <code>{html.escape(model or 'не выбрана')}</code>"
-        f"{limits_block}"
+        f"{limits_block}\n"
+        f"<i>{html.escape(AUDIO_FALLBACK_SKIP_NOTE)}</i>"
         f"{warning_block}"
     )
     builder = InlineKeyboardBuilder()
@@ -8745,16 +8769,24 @@ async def _render_audio_fallback(target: CallbackQuery | Message):
 
 
 async def _show_audio_fallback_provider_picker(callback: CallbackQuery):
+    from audio_transcription import format_audio_providers_hint_html
+
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
     current = str(getattr(config, "transcription_fallback_provider", None) or "").strip() if config else ""
+    providers = get_capability_providers("transcription_fallback")
     builder = InlineKeyboardBuilder()
-    for provider in get_capability_providers("transcription_fallback"):
+    for provider in providers:
         label = f"✅ {provider}" if provider == current else provider
         builder.button(text=label, callback_data=f"admin_ai_audio_fallback_set_provider_{provider}")
     builder.button(text="⬅️ Назад", callback_data="admin_ai_audio_fallback")
     builder.adjust(2)
-    await callback.message.edit_text("Выберите провайдера для аудио резерва:", reply_markup=builder.as_markup())
+    hint = format_audio_providers_hint_html(platform="telegram", providers=providers)
+    await callback.message.edit_text(
+        f"Выберите провайдера для аудио резерва:\n\n{hint}",
+        reply_markup=builder.as_markup(),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "admin_ai_audio_fallback")
@@ -22469,19 +22501,16 @@ async def set_audio_limit_start(callback: CallbackQuery, state: FSMContext):
     if not getattr(callback, "from_user", None) or not await is_admin(callback.from_user.id):
         await _safe_answer_ai_log_callback(callback, "Недостаточно прав.", show_alert=True)
         return
-    from audio_transcription import format_duration_minutes, resolve_transcription_duration_limit
+    from audio_transcription import format_audio_limit_prompt_html
 
     async with async_session_maker() as session:
         config = await session.get(AIConfig, 1)
-    current_limit = resolve_transcription_duration_limit(config)
 
     await state.set_state(AdminStates.set_voice_limit)
     await state.update_data(message_id_to_edit=callback.message.message_id)
 
     await callback.message.edit_text(
-        f"⏱️ <b>Лимит длительности аудио</b>\n\n"
-        f"Текущий лимит: <b>{current_limit} сек.</b> ({format_duration_minutes(current_limit)} мин.)\n\n"
-        f"Введите новое значение в секундах (целое число не меньше 1, например, <code>180</code> для 3 минут):",
+        format_audio_limit_prompt_html(config, platform="telegram"),
         reply_markup=kb.back_to_previous_menu("admin_ai_audio"),
         parse_mode="HTML",
     )

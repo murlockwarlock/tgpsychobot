@@ -58,14 +58,20 @@ from ai_model_settings import (
     REASONING_MAX,
 )
 from audio_transcription import (
+    AUDIO_FALLBACK_SKIP_NOTE,
+    AUDIO_STRICT_LIMIT_RULE,
     MIN_VOICE_DURATION_LIMIT_SEC,  # noqa: F401 (re-exported for max_messenger_bot.app)
     TRANSCRIPTION_MODEL_INFO,
     apply_transcription_model_to_config,
+    format_audio_limit_prompt_html,
     format_audio_limits_line,
+    format_audio_models_hint_html,
+    format_audio_providers_hint_html,
+    format_duration_sec_and_min,
     format_transcription_fallback_summary,
     format_transcription_summary,
-    get_transcription_api_key,
     get_transcription_fallback_warnings,
+    get_transcription_warnings,
     normalize_transcription_provider,
     resolve_configured_transcription_model,
     resolve_transcription_duration_limit,
@@ -201,7 +207,7 @@ async def show_settings(client: MaxApiClient, chat_id: int) -> None:
         f"▫️ Активная модель: <code>{html.escape(model_name)}</code>\n\n"
         f"🎙 <b>Аудио:</b> {html.escape(format_transcription_summary(config))}\n"
         f"🖼 <b>Vision:</b> {html.escape(config.vision_provider)} / <code>{html.escape(config.vision_model)}</code>\n"
-        f"⏱️ <b>Лимит аудио:</b> {config.max_voice_duration_sec} сек."
+        f"⏱️ <b>Лимит аудио:</b> {html.escape(format_duration_sec_and_min(resolve_transcription_duration_limit(config)))}"
     )
     await client.send_message(chat_id=chat_id, text=text, attachments=admin_ai_settings_keyboard(config.provider or "Gemini"))
 
@@ -339,16 +345,8 @@ async def show_audio(client: MaxApiClient, chat_id: int) -> None:
     provider_label = provider or "выключено"
     model = resolve_configured_transcription_model(config, provider) if provider else None
     limit_sec = resolve_transcription_duration_limit(config)
-    warnings: list[str] = []
-    if provider and provider not in get_capability_providers("transcription"):
-        warnings.append("⚠️ Провайдер не поддерживается — выберите актуального.")
-    elif provider:
-        if not get_transcription_api_key(config, provider):
-            warnings.append("⚠️ API-ключ не задан.")
-        selectable = get_selectable_models(provider, channel="transcription")
-        if model and model not in selectable:
-            warnings.append("⚠️ Модель не поддерживается — выберите актуальную.")
-    warning_block = ("\n\n" + "\n".join(warnings)) if warnings else ""
+    warnings = get_transcription_warnings(config, platform="max")
+    warning_block = ("\n\n" + "\n".join(html.escape(w) for w in warnings)) if warnings else ""
     limits_line = format_audio_limits_line(provider, platform="max")
     rows = [
         [callback_button("🏢 Выбрать провайдера", "admin_ai_select_transcription_provider")],
@@ -364,8 +362,9 @@ async def show_audio(client: MaxApiClient, chat_id: int) -> None:
             f"Провайдер: <b>{html.escape(provider_label)}</b>\n"
             f"Модель: <code>{html.escape(model or 'не выбрана')}</code>\n"
             f"Резерв: <b>{html.escape(format_transcription_fallback_summary(config))}</b>\n"
-            f"Лимит: <b>{limit_sec} сек.</b>\n"
-            f"Лимиты API: {html.escape(limits_line)}"
+            f"Лимит: <b>{html.escape(format_duration_sec_and_min(limit_sec))}</b>\n"
+            f"Лимиты API: {html.escape(limits_line)}\n"
+            f"<i>{html.escape(AUDIO_STRICT_LIMIT_RULE)}</i>"
             f"{warning_block}"
         ),
         attachments=inline_keyboard(rows),
@@ -533,11 +532,15 @@ async def show_capability_providers(client: MaxApiClient, chat_id: int, channel:
         "image_gen": "Выберите провайдера генерации изображений:",
         "image_edit": "Выберите провайдера редактирования изображений:",
     }
-    rows = [[callback_button(provider, f"admin_ai_choose_capability_{channel}_{provider}")] for provider in get_capability_providers(channel)]
+    providers = get_capability_providers(channel)
+    rows = [[callback_button(provider, f"admin_ai_choose_capability_{channel}_{provider}")] for provider in providers]
     if channel in {"transcription", "image_gen", "image_edit"}:
         rows.append([callback_button("Выкл", f"admin_ai_choose_capability_{channel}_None")])
     rows.append([callback_button("⬅️ Назад", back_callback)])
-    await client.send_message(chat_id=chat_id, text=labels.get(channel, "Выберите провайдера:"), attachments=inline_keyboard(rows))
+    text = labels.get(channel, "Выберите провайдера:")
+    if channel == "transcription":
+        text = f"{text}\n\n{format_audio_providers_hint_html(platform='max', providers=providers)}"
+    await client.send_message(chat_id=chat_id, text=text, attachments=inline_keyboard(rows))
 
 
 async def choose_capability_provider(client: MaxApiClient, chat_id: int, channel: str, provider_value: str) -> None:
@@ -620,7 +623,12 @@ async def show_channel_models(client: MaxApiClient, chat_id: int, provider: str,
         for m in models
     ]
     rows.append([callback_button("⬅️ Назад", back_callback)])
-    await client.send_message(chat_id=chat_id, text=f"Выберите модель для {provider}:", attachments=inline_keyboard(rows))
+    if channel == "transcription":
+        models_hint = format_audio_models_hint_html(provider, channel="transcription")
+        prompt_text = f"Выберите модель для <b>{html.escape(provider)}</b>:\n{models_hint}"
+    else:
+        prompt_text = f"Выберите модель для {provider}:"
+    await client.send_message(chat_id=chat_id, text=prompt_text, attachments=inline_keyboard(rows))
 
 
 async def set_channel_model(client: MaxApiClient, chat_id: int, channel: str, provider: str, model: str) -> None:
@@ -1892,8 +1900,8 @@ async def show_audio_fallback_screen(client: MaxApiClient, chat_id: int) -> None
     provider = normalize_transcription_provider(getattr(config, "transcription_fallback_provider", None))
     model = str(getattr(config, "transcription_fallback_model", None) or "").strip()
     status = "Включён" if enabled else "Выключен"
-    warnings = get_transcription_fallback_warnings(config)
-    warning_block = ("\n\n" + "\n".join(warnings)) if warnings else ""
+    warnings = get_transcription_fallback_warnings(config, platform="max")
+    warning_block = ("\n\n" + "\n".join(html.escape(w) for w in warnings)) if warnings else ""
     limits_line = format_audio_limits_line(provider, platform="max") if provider else ""
     limits_block = f"\nЛимиты API: {html.escape(limits_line)}" if limits_line else ""
     rows = [
@@ -1909,7 +1917,8 @@ async def show_audio_fallback_screen(client: MaxApiClient, chat_id: int) -> None
             f"Статус: <b>{status}</b>\n"
             f"Провайдер: <b>{html.escape(provider or 'не выбран')}</b>\n"
             f"Модель: <code>{html.escape(model or 'не выбрана')}</code>"
-            f"{limits_block}"
+            f"{limits_block}\n"
+            f"<i>{html.escape(AUDIO_FALLBACK_SKIP_NOTE)}</i>"
             f"{warning_block}"
         ),
         attachments=inline_keyboard(rows),
@@ -1919,14 +1928,16 @@ async def show_audio_fallback_screen(client: MaxApiClient, chat_id: int) -> None
 async def show_audio_fallback_models(client: MaxApiClient, chat_id: int) -> None:
     config = await _get_config()
     current_provider = str(getattr(config, "transcription_fallback_provider", None) or "").strip()
+    providers = get_capability_providers("transcription_fallback")
     rows = [
         [callback_button(f"{'✅ ' if p == current_provider else ''}{p}", f"admin_ai_set_audio_fallback_provider_{p}")]
-        for p in get_capability_providers("transcription_fallback")
+        for p in providers
     ]
     rows.append([callback_button("◀️ Назад", "admin_ai_audio_fallback")])
+    hint = format_audio_providers_hint_html(platform="max", providers=providers)
     await client.send_message(
         chat_id=chat_id,
-        text="Выберите провайдера для аудио резерва.",
+        text=f"Выберите провайдера для аудио резерва:\n\n{hint}",
         attachments=inline_keyboard(rows),
     )
 
@@ -1964,9 +1975,10 @@ async def set_audio_fallback_provider(client: MaxApiClient, chat_id: int, provid
         config.transcription_fallback_provider = provider
         config.transcription_fallback_model = next_model
         await session.commit()
+    models_hint = format_audio_models_hint_html(provider, channel="transcription_fallback")
     await client.send_message(
         chat_id=chat_id,
-        text=f"Выберите модель аудио резерва для {html.escape(provider)}.",
+        text=f"Выберите модель аудио резерва для <b>{html.escape(provider)}</b>:\n{models_hint}",
         attachments=inline_keyboard(_audio_fallback_model_rows(provider, next_model)),
     )
 
@@ -1993,10 +2005,25 @@ async def show_audio_fallback_model(client: MaxApiClient, chat_id: int) -> None:
         await show_audio_fallback_models(client, chat_id)
         return
     current_model = str(getattr(config, "transcription_fallback_model", None) or "").strip()
+    models_hint = format_audio_models_hint_html(provider, channel="transcription_fallback")
     await client.send_message(
         chat_id=chat_id,
-        text=f"Выберите модель аудио резерва для {html.escape(provider)}.",
+        text=f"Выберите модель аудио резерва для <b>{html.escape(provider)}</b>:\n{models_hint}",
         attachments=inline_keyboard(_audio_fallback_model_rows(provider, current_model)),
+    )
+
+
+async def start_set_audio_limit(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int) -> None:
+    config = await _get_config()
+    await start_set_int(
+        client,
+        states,
+        chat_id,
+        user_id,
+        "admin_ai_set_audio_limit",
+        "max_voice_duration_sec",
+        format_audio_limit_prompt_html(config, platform="max"),
+        cancel_callback="admin_ai_cancel_audio_limit",
     )
 
 
