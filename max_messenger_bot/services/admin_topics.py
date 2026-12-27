@@ -60,7 +60,10 @@ async def show_topic_editor(client: MaxApiClient, chat_id: int, topic_id: int) -
     topic_link_line = f"<b>Ссылка:</b> {html.escape(topic_url)}\n" if topic_url else ""
     text = (
         f"<b>{html.escape(topic.name)}</b>\n\n"
-        f"<b>ID:</b> {topic.id}\n"
+        f"<b>ID темы:</b> <code>{topic.id}</code>\n\n"
+        f"<b>Автоматический переход:</b>\n"
+        f"<code>[SWITCH_TOPIC: {topic.id}]</code>\n"
+        f"<i>Возврат в основной диалог из ответа ИИ:</i> <code>[SWITCH_TOPIC: MAIN]</code>\n"
         f"<b>Старт-параметр:</b> <code>{topic_payload}</code>\n"
         f"{topic_link_line}"
         f"<b>Активна:</b> {'да' if topic.is_active else 'нет'}\n"
@@ -85,6 +88,9 @@ async def show_topic_prompt(client: MaxApiClient, chat_id: int, topic_id: int) -
     preview = prompt_raw[:3000] + "…" if len(prompt_raw) > 3000 else prompt_raw
     text = (
         f"<b>Системный промпт темы «{html.escape(topic.name)}»</b>\n"
+        f"<b>ID темы:</b> <code>{topic.id}</code>\n"
+        f"<b>Автоматический переход:</b> <code>[SWITCH_TOPIC: {topic.id}]</code>\n"
+        f"<b>Возврат в основной диалог:</b> <code>[SWITCH_TOPIC: MAIN]</code>\n"
         f"<b>Длина:</b> {len(prompt_raw)} симв.\n\n"
         f"<pre><code>{html.escape(preview or 'Не задан')}</code></pre>"
     )

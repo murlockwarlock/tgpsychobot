@@ -1466,7 +1466,13 @@ async def start_edit_system_prompt(client: MaxApiClient, states: StateStore, cha
         time_str = "<b>Загружен:</b> —\n\n"
     await client.send_message(
         chat_id=chat_id,
-        text=f"<b>Текущий системный промпт</b>\n<pre><code>{html.escape(preview)}</code></pre>\n{time_str}Отправьте новый текст промпта сообщением или загрузите <b>.txt/.md</b> файл.",
+        text=(
+            f"<b>Текущий системный промпт</b>\n<pre><code>{html.escape(preview)}</code></pre>\n{time_str}"
+            "💡 <b>Автопереход по теме из ответа ИИ</b> (отдельной строкой):\n"
+            "• В тему по ID: <code>[SWITCH_TOPIC: ID]</code>\n"
+            "• В основной диалог: <code>[SWITCH_TOPIC: MAIN]</code>\n\n"
+            "Отправьте новый текст промпта сообщением или загрузите <b>.txt/.md</b> файл."
+        ),
         attachments=_prompt_input_keyboard("admin_ai_cancel_system_prompt"),
     )
 

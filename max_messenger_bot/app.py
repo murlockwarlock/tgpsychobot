@@ -447,6 +447,12 @@ class MaxBotApplication:
                     topics_service.select_topic(self.client, chat_id, user_id, topic_id, self.states),
                     on_complete=on_topic_switch_complete,
                 )
+        if not (start_payload or "").strip():
+            return await self._spawn_message_topic_task(
+                user_id,
+                common.show_start_screen(self.client, chat_id, user_id, start_payload, self.states),
+                on_complete=on_topic_switch_complete,
+            )
         await common.show_start_screen(self.client, chat_id, user_id, start_payload, self.states)
 
     async def _followup_scope(self, user_id: int) -> tuple[int, int] | None:
@@ -1577,6 +1583,7 @@ class MaxBotApplication:
             data in {
                 "admin_general_settings",
                 "admin_general_toggle_addressing_style",
+                "admin_general_toggle_reset_topic_on_start",
                 "admin_general_set_addressing_informal",
                 "admin_general_set_addressing_formal",
                 "admin_system_messages",
@@ -1600,6 +1607,9 @@ class MaxBotApplication:
                 elif data == "admin_general_toggle_addressing_style":
                     await self.states.clear(user_id)
                     await admin_system_messages_service.toggle_addressing_style(self.client, chat_id)
+                elif data == "admin_general_toggle_reset_topic_on_start":
+                    await self.states.clear(user_id)
+                    await admin_system_messages_service.toggle_reset_topic_on_start(self.client, chat_id)
                 elif data == "admin_general_set_addressing_informal":
                     await self.states.clear(user_id)
                     await admin_system_messages_service.set_addressing_style(self.client, chat_id, "informal")

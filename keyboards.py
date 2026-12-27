@@ -322,6 +322,12 @@ def admin_general_settings_keyboard(config, addressing_style=None):
         text=f"Обращение: ✅ {'Ты' if addressing_style == 'informal' else 'Вы'}",
         callback_data="admin_general_toggle_addressing_style",
     )
+    reset_topic_on_start = bool(getattr(config, "reset_topic_on_start", False))
+    reset_start_status = "✅ ВКЛ" if reset_topic_on_start else "❌ ВЫКЛ"
+    builder.button(
+        text=f"Возврат в основной диалог по /start: {reset_start_status}",
+        callback_data="admin_general_toggle_reset_topic_on_start",
+    )
     builder.button(
         text="💬 Системные сообщения",
         callback_data="admin_system_messages",

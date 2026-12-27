@@ -53,7 +53,7 @@ def build_response_language_directive(preferred_response_locale: str | None) -> 
         "LANGUAGE DIRECTIVE:\n"
         f"Respond to the user in {language}. Translate only natural-language user-visible text. "
         "Keep DATA blocks, JSON/schema keys, btn: targets, URLs, SHOW_IMG, GEN_IMG, "
-        "[START_TEST], and internal identifiers byte-for-byte unchanged."
+        "[START_TEST], [SWITCH_TOPIC: ...], and internal identifiers byte-for-byte unchanged."
     )
 
 

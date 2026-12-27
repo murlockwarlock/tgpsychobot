@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import or_, select, text
 
 from database import Message, TestAttempt
-from response_buttons import extract_response_buttons
+from response_buttons import extract_response_buttons, strip_topic_switch_directives
 from time_helpers import format_msk
 from user_metadata import extract_data_blocks, extract_service_data
 
@@ -171,6 +171,7 @@ def select_ai_history_messages(
             last_consecutive_user_content = None
             raw = getattr(message, "content", None) or getattr(message, "ai_context_content", None) or ""
             clean_content, _, _ = extract_service_data(raw)
+            clean_content = strip_topic_switch_directives(clean_content)
             if not clean_content or not clean_content.strip():
                 continue
             normalized.append(AIHistoryMessage(
@@ -456,6 +457,7 @@ def attempt_to_dict(attempt: TestAttempt) -> dict[str, Any]:
 
 def _plain_interpretation(value: str | None) -> str:
     visible, _, _ = extract_data_blocks(value or "")
+    visible = strip_topic_switch_directives(visible)
     visible, _ = extract_response_buttons(visible)
     return visible.strip()
 

@@ -703,6 +703,7 @@ class BotGeneralConfig(Base):
     telegram_enabled_languages = Column(Text, default='["ru"]', nullable=False)
     multilingual_authoring_enabled = Column(Boolean, default=False, nullable=False)
     translations_revision = Column(Integer, default=0, nullable=False)
+    reset_topic_on_start = Column(Boolean, default=False, nullable=False)
 
 
 class BotAddressingConfig(Base):
@@ -1933,6 +1934,11 @@ async def init_db():
                     "ALTER TABLE bot_general_config "
                     "ADD COLUMN translations_revision INTEGER DEFAULT 0 NOT NULL"
                 ))
+            if 'reset_topic_on_start' not in general_columns:
+                sync_conn.execute(text(
+                    "ALTER TABLE bot_general_config "
+                    "ADD COLUMN reset_topic_on_start BOOLEAN DEFAULT FALSE NOT NULL"
+                ))
 
             ai_log_columns = [c['name'] for c in insp.get_columns('ai_logs')]
             if 'request_payload' not in ai_log_columns:
@@ -2510,6 +2516,7 @@ async def init_db():
                 telegram_language_selection_enabled=False,
                 telegram_enabled_languages='["ru"]',
                 translations_revision=0,
+                reset_topic_on_start=False,
             )
             session.add(general_conf)
         else:
@@ -2532,6 +2539,8 @@ async def init_db():
                 general_conf.telegram_enabled_languages = '["ru"]'
             if getattr(general_conf, 'translations_revision', None) is None:
                 general_conf.translations_revision = 0
+            if getattr(general_conf, 'reset_topic_on_start', None) is None:
+                general_conf.reset_topic_on_start = False
 
         from sqlalchemy import select
 

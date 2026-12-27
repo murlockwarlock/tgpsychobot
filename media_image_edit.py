@@ -13,7 +13,7 @@ from sqlalchemy.orm import undefer
 
 from database import AIConfig, MediaLibrary, User
 from media_scope import PHOTO_MEDIA_TYPES, load_media_scope
-from response_buttons import extract_test_start_directive
+from response_buttons import extract_test_start_directive, extract_topic_switch_directive
 
 
 class MediaSourceError(ValueError):
@@ -83,14 +83,15 @@ def extract_media_edit_directive(text: str) -> tuple[MediaEditDirective | None, 
         directive = None
     if matches or inline_marker:
         starts_test, without_test = extract_test_start_directive(clean)
+        switch_extraction = extract_topic_switch_directive(without_test)
         other_commands = re.compile(
             r"\[(?:RENDER_IMG_MEDIA|SHOW_IMG|RANDOM_IMG|CHOICE_IMG(?:_HIDDEN)?|SEND_AUDIO|GEN_IMG|IMG|EDIT_IMG)\s*:[^\]]*(?:\]|$)"
             r"|\b(?:GEN_IMG|EDIT_IMG)\s*:[^\n]*",
             re.IGNORECASE,
         )
-        if starts_test or other_commands.search(without_test):
+        if starts_test or switch_extraction.had_switch_directive or other_commands.search(switch_extraction.clean_text):
             directive = None
-            clean = other_commands.sub('', without_test)
+            clean = other_commands.sub('', switch_extraction.clean_text)
     return directive, clean.strip()
 
 

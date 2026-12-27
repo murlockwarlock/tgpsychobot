@@ -36,6 +36,145 @@ MAIN_TOPIC_ACTIONS = frozenset({
     "svc:reset_topic",
 })
 
+MAX_TOPIC_ID = 2_147_483_647
+# Resource ceiling for a single unprompted AI-to-AI autonomous kickoff chain
+# (separate from exact graph cycle detection). Allows deep multi-stage acyclic
+# pipelines (up to 10 hops per single user message) while bounding runaway LLM cost.
+MAX_AUTONOMOUS_TOPIC_SWITCH_HOPS = 10
+
+_FENCE_MARKER_RE = re.compile(r"^(`{3,}|~{3,})")
+_VALID_SWITCH_TOPIC_LINE_RE = re.compile(
+    r"^[ ]{0,3}\[SWITCH_TOPIC:[ \t]*(MAIN|[1-9][0-9]{0,9})\][ \t]*$"
+)
+_ANY_SWITCH_TOPIC_LINE_RE = re.compile(
+    r"^[ \t]*(?:\[[ \t]*SWITCH_TOPIC\b[^\n]*|SWITCH_TOPIC[ \t]*:[^\n]*)$",
+    re.IGNORECASE,
+)
+_SWITCH_TOPIC_BRACKET_LABEL_RE = re.compile(r"^SWITCH_TOPIC\b", re.IGNORECASE)
+
+CONFLICTING_NAVIGATION_BUTTON_ACTIONS = frozenset({
+    *MAIN_TOPIC_ACTIONS,
+    "topics",
+    "svc:topics",
+    "start_test",
+    "new_dialogue",
+    "svc:reset",
+})
+
+
+@dataclass(frozen=True)
+class TopicSwitchDirective:
+    target_kind: str  # "topic" | "main"
+    topic_id: int | None = None
+    raw_directive: str = ""
+
+    @property
+    def target_scope_key(self) -> int:
+        return 0 if self.target_kind == "main" else int(self.topic_id or 0)
+
+
+@dataclass(frozen=True)
+class TopicSwitchExtraction:
+    clean_text: str
+    directive: TopicSwitchDirective | None = None
+    had_switch_directive: bool = False
+    conflict_reason: str | None = None
+
+
+def normalize_topic_scope_key(topic_id: int | None) -> int:
+    if topic_id is None:
+        return 0
+    return int(topic_id) if int(topic_id) > 0 else 0
+
+
+@dataclass(frozen=True)
+class AutoNavigationChain:
+    """Tracks one autonomous AI-driven topic navigation chain initiated by a user turn.
+
+    Separates:
+    1. Exact cycle detection (``visited_scopes`` path within the current unprompted chain),
+    2. Finite resource budget for one autonomous chain (``autonomous_hops < max_hops``),
+    3. Fresh reset on every real user message via ``AutoNavigationChain.from_user_turn(...)``.
+    """
+
+    visited_scopes: tuple[int, ...] = ()
+    autonomous_hops: int = 0
+
+    @classmethod
+    def from_user_turn(cls, current_topic_id: int | None) -> "AutoNavigationChain":
+        return cls(
+            visited_scopes=(normalize_topic_scope_key(current_topic_id),),
+            autonomous_hops=0,
+        )
+
+    def with_current_scope(self, current_topic_id: int | None) -> "AutoNavigationChain":
+        key = normalize_topic_scope_key(current_topic_id)
+        if not self.visited_scopes:
+            return AutoNavigationChain(visited_scopes=(key,), autonomous_hops=self.autonomous_hops)
+        if self.visited_scopes[-1] == key:
+            return self
+        return AutoNavigationChain(
+            visited_scopes=(*self.visited_scopes, key),
+            autonomous_hops=self.autonomous_hops,
+        )
+
+    def check_transition(
+        self,
+        current_topic_id: int | None,
+        directive: TopicSwitchDirective,
+        *,
+        max_hops: int = MAX_AUTONOMOUS_TOPIC_SWITCH_HOPS,
+    ) -> str:
+        normalized_chain = self.with_current_scope(current_topic_id)
+        current_key = normalize_topic_scope_key(current_topic_id)
+        target_key = directive.target_scope_key
+        if target_key == current_key:
+            return "already_current"
+        if target_key in normalized_chain.visited_scopes:
+            return "cycle_detected"
+        if normalized_chain.autonomous_hops >= max_hops:
+            return "resource_limit_exceeded"
+        return "allowed"
+
+    def advance(
+        self,
+        current_topic_id: int | None,
+        directive: TopicSwitchDirective,
+    ) -> "AutoNavigationChain":
+        normalized_chain = self.with_current_scope(current_topic_id)
+        target_key = directive.target_scope_key
+        return AutoNavigationChain(
+            visited_scopes=(*normalized_chain.visited_scopes, target_key),
+            autonomous_hops=normalized_chain.autonomous_hops + 1,
+        )
+
+    def to_resume_dict(self) -> dict[str, object]:
+        return {
+            "auto_nav_visited_scopes": list(self.visited_scopes),
+            "auto_nav_autonomous_hops": int(self.autonomous_hops),
+        }
+
+    @classmethod
+    def from_resume_dict(
+        cls,
+        data: dict[str, object] | None,
+        *,
+        fallback_topic_id: int | None = None,
+    ) -> "AutoNavigationChain":
+        if not isinstance(data, dict):
+            return cls.from_user_turn(fallback_topic_id)
+        raw_scopes = data.get("auto_nav_visited_scopes")
+        raw_hops = data.get("auto_nav_autonomous_hops", 0)
+        scopes: list[int] = []
+        if isinstance(raw_scopes, (list, tuple)):
+            for item in raw_scopes:
+                if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+                    scopes.append(item)
+        hops = int(raw_hops) if isinstance(raw_hops, int) and not isinstance(raw_hops, bool) and raw_hops >= 0 else 0
+        if not scopes:
+            scopes = [normalize_topic_scope_key(fallback_topic_id)]
+        return cls(visited_scopes=tuple(scopes), autonomous_hops=hops)
+
 
 @dataclass(frozen=True)
 class ResponseButton:
@@ -158,6 +297,8 @@ def _parse_button_part(part: str) -> ResponseButton | None:
     bracket_match = re.fullmatch(r"\[([^\]\n]{1,64})\]", cleaned_part)
     if bracket_match:
         text = _clean_part(bracket_match.group(1))
+        if _SWITCH_TOPIC_BRACKET_LABEL_RE.match(text):
+            return None
         if text and _is_valid_action(text):
             return ResponseButton(text=text, kind="action", value=text)
         return None
@@ -438,3 +579,160 @@ def extract_test_start_directive(text: str | None) -> tuple[bool, str]:
     clean_text = re.sub(r"\s+([.,!?;:])", r"\1", clean_text)
     clean_text = re.sub(r"\n{3,}", "\n\n", clean_text)
     return True, clean_text.strip(" \t\r\n-—–:;")
+
+
+def extract_topic_switch_directive(text: str | None) -> TopicSwitchExtraction:
+    """Extract and validate standalone ``[SWITCH_TOPIC: <ID|MAIN>]`` AI directives.
+
+    Rules:
+    - Never executes directives inside fenced code blocks (````` / ``~~~``),
+      inline code lines (`` `...` ``), indented code blocks (4+ spaces / tab),
+      markdown blockquotes (``> ...``), or inline prose/quotes/examples.
+    - Valid standalone directive syntax: ``[SWITCH_TOPIC: <positive_int>]`` or
+      ``[SWITCH_TOPIC: MAIN]`` (up to 3 leading spaces allowed).
+    - Malformed standalone ``SWITCH_TOPIC`` service lines are stripped from
+      user-visible output so raw service syntax never leaks, and flagged via
+      ``conflict_reason`` so user state is never mutated.
+    - Multiple ``SWITCH_TOPIC`` directives in one response are all stripped and
+      rejected via ``conflict_reason='multiple_switch_directives'``.
+    """
+    source = text or ""
+    if not source:
+        return TopicSwitchExtraction(clean_text="")
+
+    clean_lines: list[str] = []
+    valid_directives: list[TopicSwitchDirective] = []
+    invalid_count = 0
+    fenced_code_marker: str | None = None
+
+    for line in source.splitlines():
+        stripped_line = line.strip()
+        fence_match = _FENCE_MARKER_RE.match(stripped_line)
+        if fence_match:
+            marker = fence_match.group(1)
+            clean_lines.append(line)
+            if fenced_code_marker is None:
+                fenced_code_marker = marker
+            elif (
+                marker[0] == fenced_code_marker[0]
+                and len(marker) >= len(fenced_code_marker)
+                and stripped_line == marker
+            ):
+                fenced_code_marker = None
+            continue
+
+        if fenced_code_marker is not None:
+            clean_lines.append(line)
+            continue
+
+        if (
+            _is_inline_code_line(stripped_line)
+            or stripped_line.startswith(">")
+            or line.startswith(("\t", "    "))
+        ):
+            clean_lines.append(line)
+            continue
+
+        valid_match = _VALID_SWITCH_TOPIC_LINE_RE.fullmatch(line)
+        if valid_match:
+            raw_param = valid_match.group(1)
+            if raw_param == "MAIN":
+                valid_directives.append(
+                    TopicSwitchDirective(
+                        target_kind="main",
+                        topic_id=None,
+                        raw_directive=stripped_line,
+                    )
+                )
+            else:
+                topic_id = int(raw_param)
+                if 1 <= topic_id <= MAX_TOPIC_ID:
+                    valid_directives.append(
+                        TopicSwitchDirective(
+                            target_kind="topic",
+                            topic_id=topic_id,
+                            raw_directive=stripped_line,
+                        )
+                    )
+                else:
+                    invalid_count += 1
+            continue
+
+        if _ANY_SWITCH_TOPIC_LINE_RE.fullmatch(line):
+            invalid_count += 1
+            continue
+
+        clean_lines.append(line)
+
+    if not valid_directives and invalid_count == 0:
+        return TopicSwitchExtraction(clean_text=source)
+
+    cleaned = "\n".join(clean_lines).strip()
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+
+    if invalid_count > 0:
+        reason = (
+            "conflicting_invalid_switch_directive"
+            if valid_directives
+            else "invalid_switch_directive"
+        )
+        return TopicSwitchExtraction(
+            clean_text=cleaned,
+            directive=None,
+            had_switch_directive=True,
+            conflict_reason=reason,
+        )
+
+    if len(valid_directives) > 1:
+        return TopicSwitchExtraction(
+            clean_text=cleaned,
+            directive=None,
+            had_switch_directive=True,
+            conflict_reason="multiple_switch_directives",
+        )
+
+    return TopicSwitchExtraction(
+        clean_text=cleaned,
+        directive=valid_directives[0],
+        had_switch_directive=True,
+        conflict_reason=None,
+    )
+
+
+def strip_topic_switch_directives(text: str | None) -> str:
+    """Remove standalone ``SWITCH_TOPIC`` service lines without executing navigation."""
+    return extract_topic_switch_directive(text).clean_text
+
+
+def is_conflicting_navigation_button(button: ResponseButton) -> bool:
+    """Return True if an AI button triggers topic/reset/test navigation that conflicts with auto-switch."""
+    if button.kind != "action":
+        return False
+    action = button.value.strip()
+    if action.startswith("action:"):
+        action = action[7:].strip()
+    if action in CONFLICTING_NAVIGATION_BUTTON_ACTIONS:
+        return True
+    if action.startswith("svc:topic:") and len(action) > 10:
+        return True
+    if action.startswith("topic_") and action[6:].isdigit():
+        return True
+    return False
+
+
+def has_conflicting_navigation_buttons(rows: list[list[ResponseButton]]) -> bool:
+    return any(
+        is_conflicting_navigation_button(btn)
+        for row in rows
+        for btn in row
+    )
+
+
+def filter_url_buttons_only(rows: list[list[ResponseButton]]) -> list[list[ResponseButton]]:
+    """Keep only external URL buttons on a farewell message when auto-switching out of the source topic."""
+    filtered: list[list[ResponseButton]] = []
+    for row in rows:
+        url_row = [btn for btn in row if btn.kind == "url"]
+        if url_row:
+            filtered.append(url_row)
+    return filtered

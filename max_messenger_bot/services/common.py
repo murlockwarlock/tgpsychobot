@@ -81,8 +81,20 @@ from memory_mode import normalize_memory_mode
 from dialogue_reset_policy import configured_metadata_reset_mode, start_new_dialogue_scope
 from ai_retry_policy import is_retryable_ai_error
 from translation_service import resolve_user_effective_locale, translate
-from response_buttons import ResponseButton, build_action_callback_data, extract_response_buttons, extract_test_start_directive
+from database import BotGeneralConfig
+from response_buttons import (
+    AutoNavigationChain,
+    ResponseButton,
+    TopicSwitchDirective,
+    build_action_callback_data,
+    extract_response_buttons,
+    extract_test_start_directive,
+    extract_topic_switch_directive,
+    filter_url_buttons_only,
+    has_conflicting_navigation_buttons,
+)
 from result_history import is_topic_welcome_shown, record_topic_welcome_shown
+from system_events import AITurnScopeSnapshot, capture_ai_turn_scope_snapshot, is_ai_turn_scope_current
 from telegram_client import create_telegram_bot
 from telegram_start_service import grant_subscription_days
 from kie_image_inputs import ImageGeometryError
@@ -724,6 +736,14 @@ async def show_start_screen(client: MaxApiClient, chat_id: int, user_id: int, st
                 bonus_days_total += sub_config.welcome_bonus_days
             await session.commit()
 
+        if not skip_content and not (start_payload or "").strip():
+            general_config = await session.get(BotGeneralConfig, 1)
+            if bool(getattr(general_config, "reset_topic_on_start", False)) and user.current_topic_id is not None:
+                from .topics import transition_max_user_to_main_in_session
+
+                await transition_max_user_to_main_in_session(session, user)
+                await session.commit()
+
     if referrer_notification:
         referrer_id, bonus_days = referrer_notification
         try:
@@ -1112,6 +1132,177 @@ class MaxKickoffOutcome:
     status: str  # 'delivered', 'scope_changed', 'suppressed_template', 'lease_lost', 'failed_before_send', 'failed_uncertain'
     message_id: str | None = None
     error: str | None = None
+    pending_topic_switch: TopicSwitchDirective | None = None
+    pending_turn_snapshot: AITurnScopeSnapshot | None = None
+    pending_auto_nav_chain: AutoNavigationChain | None = None
+
+
+@dataclass(frozen=True)
+class _MaxTurnCommitOutcome:
+    scope_current: bool
+    switch_action: str = "none"  # 'none', 'switched_to_topic', 'switched_to_main', 'inaccessible', 'noop'
+    topic_switch_result: object = None
+    main_dialogue_id: int | None = None
+    main_navigation_message_id: int | None = None
+    main_synthetic_text: str | None = None
+    next_chain: AutoNavigationChain | None = None
+
+
+async def _can_execute_max_ai_topic_switch(
+    user_id: int,
+    source_topic_id: int | None,
+    directive: TopicSwitchDirective | None,
+    auto_nav_chain: AutoNavigationChain,
+) -> bool:
+    if directive is None:
+        return False
+    check = auto_nav_chain.check_transition(source_topic_id, directive)
+    if check != "allowed":
+        return False
+    if directive.target_kind == "main":
+        return source_topic_id is not None
+    if directive.topic_id is None:
+        return False
+    from .topics import is_max_topic_accessible
+
+    async with async_session_maker() as session:
+        user = await session.get(User, user_id)
+        topic = await session.get(Topic, directive.topic_id)
+        return is_max_topic_accessible(topic, user)
+
+
+async def _commit_max_ai_turn_and_prepare_switch(
+    *,
+    user_id: int,
+    turn_snapshot: AITurnScopeSnapshot | None,
+    assistant_text: str | None,
+    directive: TopicSwitchDirective | None,
+    auto_nav_chain: AutoNavigationChain,
+) -> _MaxTurnCommitOutcome:
+    """Atomically verify ABA turn freshness, persist assistant history in source scope, and commit topic switch."""
+    from .topics import perform_max_topic_switch_in_session, transition_max_user_to_main_in_session
+
+    async with async_session_maker() as session:
+        user = await session.get(User, user_id)
+        if not user:
+            return _MaxTurnCommitOutcome(scope_current=False)
+        if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
+            return _MaxTurnCommitOutcome(scope_current=False)
+
+        source_dialogue_id = (
+            turn_snapshot.dialogue_id
+            if turn_snapshot is not None and turn_snapshot.dialogue_id is not None
+            else user.current_dialogue_id
+        )
+        source_topic_id = (
+            turn_snapshot.topic_id
+            if turn_snapshot is not None
+            else user.current_topic_id
+        )
+
+        cleaned_assistant = (assistant_text or "").strip()
+        if cleaned_assistant:
+            session.add(
+                DBMessage(
+                    user_id=user_id,
+                    role="assistant",
+                    content=cleaned_assistant,
+                    dialogue_id=source_dialogue_id,
+                    topic_id=source_topic_id,
+                )
+            )
+            await session.flush()
+
+        if directive is None:
+            await session.commit()
+            return _MaxTurnCommitOutcome(scope_current=True)
+
+        transition_status = auto_nav_chain.check_transition(source_topic_id, directive)
+        if transition_status != "allowed":
+            if transition_status in ("cycle_detected", "resource_limit_exceeded"):
+                log.warning(
+                    "Suppressed MAX AI SWITCH_TOPIC (%s) user_id=%s target=%s chain=%s",
+                    transition_status,
+                    user_id,
+                    directive.raw_directive,
+                    auto_nav_chain,
+                )
+            await session.commit()
+            return _MaxTurnCommitOutcome(scope_current=True, switch_action="noop")
+
+        next_chain = auto_nav_chain.advance(source_topic_id, directive)
+        if directive.target_kind == "main":
+            if user.current_topic_id is None:
+                await session.commit()
+                return _MaxTurnCommitOutcome(scope_current=True, switch_action="noop")
+            main_d_id, main_nav_id, main_synth = await transition_max_user_to_main_in_session(session, user)
+            await session.commit()
+            return _MaxTurnCommitOutcome(
+                scope_current=True,
+                switch_action="switched_to_main",
+                main_dialogue_id=main_d_id,
+                main_navigation_message_id=main_nav_id,
+                main_synthetic_text=main_synth,
+                next_chain=next_chain,
+            )
+
+        assert directive.topic_id is not None
+        switch_res = await perform_max_topic_switch_in_session(session, user, directive.topic_id)
+        if switch_res.status != "switched":
+            if switch_res.status == "inaccessible":
+                log.warning(
+                    "Ignored MAX AI SWITCH_TOPIC to inaccessible topic_id=%s for user_id=%s",
+                    directive.topic_id,
+                    user_id,
+                )
+            await session.commit()
+            return _MaxTurnCommitOutcome(
+                scope_current=True,
+                switch_action=switch_res.status,
+                topic_switch_result=switch_res,
+            )
+
+        await session.commit()
+        return _MaxTurnCommitOutcome(
+            scope_current=True,
+            switch_action="switched_to_topic",
+            topic_switch_result=switch_res,
+            next_chain=next_chain,
+        )
+
+
+async def _complete_max_prepared_switch(
+    client: MaxApiClient,
+    chat_id: int | None,
+    user_id: int,
+    outcome: _MaxTurnCommitOutcome,
+    states: StateStore | None = None,
+) -> None:
+    if not outcome.scope_current:
+        return
+    from .topics import MaxTopicSwitchResult, complete_max_main_continuation, complete_max_topic_entry
+
+    if outcome.switch_action == "switched_to_topic" and isinstance(outcome.topic_switch_result, MaxTopicSwitchResult):
+        await complete_max_topic_entry(
+            client,
+            chat_id,
+            user_id,
+            outcome.topic_switch_result,
+            states=states,
+            initiated_by_ai=True,
+            auto_nav_chain=outcome.next_chain,
+        )
+    elif outcome.switch_action == "switched_to_main" and outcome.main_dialogue_id is not None:
+        await complete_max_main_continuation(
+            client,
+            chat_id,
+            user_id,
+            outcome.main_dialogue_id,
+            outcome.main_navigation_message_id,
+            outcome.main_synthetic_text or "",
+            states=states,
+            auto_nav_chain=outcome.next_chain,
+        )
 
 
 async def _settle_max_pending_receipts(user_id: int, dialogue_id: int | None = None, topic_id: int | None = None) -> None:
@@ -1332,6 +1523,21 @@ async def _run_max_certificate_continuation(
             continuation_status=CONT_COMPLETED,
             message_id=msg_id,
         )
+        if isinstance(outcome, MaxKickoffOutcome) and outcome.pending_topic_switch is not None:
+            switch_commit = await _commit_max_ai_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=outcome.pending_turn_snapshot,
+                assistant_text=None,
+                directive=outcome.pending_topic_switch,
+                auto_nav_chain=outcome.pending_auto_nav_chain or AutoNavigationChain.from_user_turn(claim.topic_id),
+            )
+            await _complete_max_prepared_switch(
+                client,
+                effective_chat_id,
+                user_id,
+                switch_commit,
+                states=states,
+            )
         return "delivered"
     if status == "scope_changed":
         await finalize_receipt_continuation(
@@ -1820,6 +2026,16 @@ async def _execute_ai_dialogue_turn(
             final_prompt = f"{prompt_text}\n\nКонтекст для ответа: {topic_phrase}"
 
         await _settle_max_pending_receipts(user_id, request_dialogue_id, request_topic_id)
+        async with async_session_maker() as session:
+            snap_user = await session.get(User, user_id)
+            turn_snapshot = await capture_ai_turn_scope_snapshot(
+                session,
+                snap_user,
+                expected_dialogue_id=request_dialogue_id,
+                expected_topic_id=request_topic_id,
+                use_expected_topic=(snap_user is not None),
+            )
+        auto_nav_chain = AutoNavigationChain.from_user_turn(request_topic_id)
 
         resp_capture = {}
         response_text = await get_ai_response(
@@ -1830,6 +2046,20 @@ async def _execute_ai_dialogue_turn(
         )
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ")
+
+        async with async_session_maker() as session:
+            if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
+                log.info("Dropping stale MAX AI response after navigation user_id=%s", user_id)
+                if thinking_message_id:
+                    schedule_max_message_cleanup(
+                        client,
+                        thinking_message_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="_execute_ai_dialogue_turn.stale_scope",
+                    )
+                    thinking_message_id = None
+                return
 
         media_delivery = await _deliver_media_edit(
             client,
@@ -1874,8 +2104,20 @@ async def _execute_ai_dialogue_turn(
                 )
             return
 
-        should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
-        await save_ai_message(user_id, response_without_test_directive)
+        switch_extraction = extract_topic_switch_directive(response_text)
+        effective_switch_directive = switch_extraction.directive
+        if switch_extraction.conflict_reason:
+            log.warning(
+                "Suppressed invalid/conflicting MAX SWITCH_TOPIC (%s) for user_id=%s",
+                switch_extraction.conflict_reason,
+                user_id,
+            )
+
+        should_start_test, response_without_test_directive = extract_test_start_directive(switch_extraction.clean_text)
+        if should_start_test and switch_extraction.had_switch_directive:
+            log.warning("Suppressed conflicting START_TEST and SWITCH_TOPIC directives in MAX response user_id=%s", user_id)
+            should_start_test = False
+            effective_switch_directive = None
 
         if should_start_test:
             clean_text = (response_without_test_directive or "").strip()
@@ -1885,6 +2127,15 @@ async def _execute_ai_dialogue_turn(
                 thinking_message_id = None
             else:
                 await client.send_message(chat_id=chat_id, text=text_to_send)
+            commit_res = await _commit_max_ai_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                assistant_text=response_without_test_directive,
+                directive=None,
+                auto_nav_chain=auto_nav_chain,
+            )
+            if not commit_res.scope_current:
+                return
             from .tests import start_test
 
             await start_test(client, chat_id, user_id, states)
@@ -1892,8 +2143,30 @@ async def _execute_ai_dialogue_turn(
 
         clean_response_text, response_buttons = extract_response_buttons(response_without_test_directive)
 
-        # Check for image generation directive GEN_IMG: [...] or [IMG: ...]
         img_match = re.search(r"GEN_IMG:\s*\[(.*?)\]|\[IMG:\s*(.*?)\]", clean_response_text, re.DOTALL)
+        if img_match and switch_extraction.had_switch_directive:
+            log.warning("Suppressed conflicting GEN_IMG/IMG and SWITCH_TOPIC directives in MAX response user_id=%s", user_id)
+            clean_response_text = re.sub(r"GEN_IMG:\s*\[.*?\]|\[IMG:\s*.*?\]", "", clean_response_text, flags=re.DOTALL).strip()
+            response_without_test_directive = re.sub(r"GEN_IMG:\s*\[.*?\]|\[IMG:\s*.*?\]", "", response_without_test_directive, flags=re.DOTALL).strip()
+            img_match = None
+            effective_switch_directive = None
+
+        if switch_extraction.had_switch_directive and has_conflicting_navigation_buttons(response_buttons):
+            log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC in MAX response user_id=%s", user_id)
+            effective_switch_directive = None
+
+        will_switch_topic = await _can_execute_max_ai_topic_switch(
+            user_id,
+            request_topic_id,
+            effective_switch_directive,
+            auto_nav_chain,
+        )
+        if will_switch_topic:
+            response_buttons = filter_url_buttons_only(response_buttons)
+        else:
+            effective_switch_directive = None
+
+        # Check for image generation directive GEN_IMG: [...] or [IMG: ...]
         if img_match:
             img_prompt = (img_match.group(1) or img_match.group(2) or "").strip()
             clean_text = re.sub(r"GEN_IMG:\s*\[.*?\]|\[IMG:\s*.*?\]", "", clean_response_text, flags=re.DOTALL).strip()
@@ -1990,13 +2263,28 @@ async def _execute_ai_dialogue_turn(
                     )
                 except Exception as exc:
                     log.warning("Failed to deliver fallback response buttons: %s", exc)
+            await _commit_max_ai_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                assistant_text=response_without_test_directive,
+                directive=None,
+                auto_nav_chain=auto_nav_chain,
+            )
             return
 
         if not clean_response_text and response_buttons:
             clean_response_text = await localized_system_text(user_id, "ui.ai.choose_action", "Выберите действие:")
         html_text = markdown_to_html(clean_response_text)
         chunks = split_text(html_text)
-        thinking_message_id, _ = await _send_ai_text(client, chat_id, thinking_message_id, chunks, response_buttons, user_id=user_id)
+        thinking_message_id, _ = await _send_ai_text(
+            client,
+            chat_id,
+            thinking_message_id,
+            chunks,
+            response_buttons,
+            user_id=user_id,
+            raise_on_error=bool(effective_switch_directive is not None),
+        )
         if thinking_message_id:
             schedule_max_message_cleanup(
                 client,
@@ -2006,6 +2294,20 @@ async def _execute_ai_dialogue_turn(
                 context="_execute_ai_dialogue_turn.remaining_thinking",
             )
             thinking_message_id = None
+        commit_outcome = await _commit_max_ai_turn_and_prepare_switch(
+            user_id=user_id,
+            turn_snapshot=turn_snapshot,
+            assistant_text=response_without_test_directive,
+            directive=effective_switch_directive,
+            auto_nav_chain=auto_nav_chain,
+        )
+        await _complete_max_prepared_switch(
+            client,
+            chat_id,
+            user_id,
+            commit_outcome,
+            states=states,
+        )
         log.info("AI dialogue completed user_id=%s chat_id=%s chunks=%s", user_id, chat_id, len(chunks))
     except AIServiceError as exc:
         log.exception("AIServiceError: %s", exc)
@@ -2131,6 +2433,7 @@ async def run_hidden_ai_kickoff(
     track_user_activity: bool = True,
     suppress_error_message: bool = False,
     before_send_hook: object = None,
+    auto_nav_chain: AutoNavigationChain | None = None,
 ) -> MaxKickoffOutcome:
     log.info(
         "Hidden AI kickoff requested user_id=%s chat_id=%s expected_d=%s expected_t=%s",
@@ -2164,7 +2467,7 @@ async def run_hidden_ai_kickoff(
         send_started = True
         return True
 
-    # Pre-call validation
+    # Pre-call validation (ABA-safe via navigation system_event ID)
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
         if not user:
@@ -2178,6 +2481,22 @@ async def run_hidden_ai_kickoff(
         if expected_topic_id is None and user.current_topic_id is not None:
             log.info("Pre-call drop: expected main (None) but user.current_topic_id=%s", user.current_topic_id)
             return MaxKickoffOutcome("scope_changed")
+        turn_snapshot = await capture_ai_turn_scope_snapshot(
+            session,
+            user,
+            expected_dialogue_id=expected_dialogue_id if expected_dialogue_id is not None else user.current_dialogue_id,
+            expected_topic_id=expected_topic_id,
+            use_expected_topic=True,
+            expected_system_event_id=exclude_message_id if not is_continuation_turn else None,
+        )
+        if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
+            log.info("Pre-call drop: ABA navigation epoch changed user_id=%s", user_id)
+            return MaxKickoffOutcome("scope_changed")
+    effective_chain = (
+        auto_nav_chain.with_current_scope(expected_topic_id)
+        if auto_nav_chain is not None
+        else AutoNavigationChain.from_user_turn(expected_topic_id)
+    )
 
     # Avoid emitting a persistent thinking message before before_send_hook fencing on continuation turns.
     thinking_message_id = None
@@ -2212,44 +2531,18 @@ async def run_hidden_ai_kickoff(
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ")
 
-        # Post-call validation
+        # Post-call validation (ABA-safe)
         async with async_session_maker() as session:
             db_user = await session.get(User, user_id)
-            if not db_user:
-                return MaxKickoffOutcome("scope_changed")
-            if expected_dialogue_id is not None and db_user.current_dialogue_id != expected_dialogue_id:
-                log.info("Post-call drop: dialogue_id mismatch (user=%s, expected=%s)", db_user.current_dialogue_id, expected_dialogue_id)
+            if not db_user or not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=db_user):
+                log.info("Post-call drop: scope/ABA mismatch user_id=%s", user_id)
                 if thinking_message_id:
                     schedule_max_message_cleanup(
                         client,
                         thinking_message_id,
                         user_id=user_id,
                         chat_id=chat_id,
-                        context="run_hidden_ai_kickoff.dialogue_mismatch",
-                    )
-                    thinking_message_id = None
-                return MaxKickoffOutcome("scope_changed")
-            if expected_topic_id is not None and db_user.current_topic_id != expected_topic_id:
-                log.info("Post-call drop: topic_id mismatch (user=%s, expected=%s)", db_user.current_topic_id, expected_topic_id)
-                if thinking_message_id:
-                    schedule_max_message_cleanup(
-                        client,
-                        thinking_message_id,
-                        user_id=user_id,
-                        chat_id=chat_id,
-                        context="run_hidden_ai_kickoff.topic_mismatch",
-                    )
-                    thinking_message_id = None
-                return MaxKickoffOutcome("scope_changed")
-            if expected_topic_id is None and db_user.current_topic_id is not None:
-                log.info("Post-call drop: expected main (None) but user.current_topic_id=%s", db_user.current_topic_id)
-                if thinking_message_id:
-                    schedule_max_message_cleanup(
-                        client,
-                        thinking_message_id,
-                        user_id=user_id,
-                        chat_id=chat_id,
-                        context="run_hidden_ai_kickoff.main_topic_mismatch",
+                        context="run_hidden_ai_kickoff.scope_mismatch",
                     )
                     thinking_message_id = None
                 return MaxKickoffOutcome("scope_changed")
@@ -2320,9 +2613,53 @@ async def run_hidden_ai_kickoff(
                     )
                 return MaxKickoffOutcome("delivered")
 
-        should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
+        switch_extraction = extract_topic_switch_directive(response_text)
+        effective_switch_directive = switch_extraction.directive
+        if switch_extraction.conflict_reason:
+            log.warning(
+                "Suppressed invalid/conflicting MAX kickoff SWITCH_TOPIC (%s) for user_id=%s",
+                switch_extraction.conflict_reason,
+                user_id,
+            )
+
+        should_start_test, response_without_test_directive = extract_test_start_directive(switch_extraction.clean_text)
+        if should_start_test and switch_extraction.had_switch_directive:
+            log.warning("Suppressed conflicting START_TEST and SWITCH_TOPIC in MAX kickoff user_id=%s", user_id)
+            should_start_test = False
+            effective_switch_directive = None
+
         clean_response_text, response_buttons = extract_response_buttons(response_without_test_directive)
-        if is_continuation_turn and not should_start_test and not (clean_response_text or "").strip() and not response_buttons:
+
+        img_match = re.search(r"GEN_IMG:\s*\[(.*?)\]|\[IMG:\s*(.*?)\]", clean_response_text, re.DOTALL)
+        if img_match and switch_extraction.had_switch_directive:
+            log.warning("Suppressed conflicting GEN_IMG/IMG and SWITCH_TOPIC in MAX kickoff user_id=%s", user_id)
+            clean_response_text = re.sub(r"GEN_IMG:\s*\[.*?\]|\[IMG:\s*.*?\]", "", clean_response_text, flags=re.DOTALL).strip()
+            response_without_test_directive = re.sub(r"GEN_IMG:\s*\[.*?\]|\[IMG:\s*.*?\]", "", response_without_test_directive, flags=re.DOTALL).strip()
+            img_match = None
+            effective_switch_directive = None
+
+        if switch_extraction.had_switch_directive and has_conflicting_navigation_buttons(response_buttons):
+            log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC in MAX kickoff user_id=%s", user_id)
+            effective_switch_directive = None
+
+        will_switch_topic = await _can_execute_max_ai_topic_switch(
+            user_id,
+            expected_topic_id,
+            effective_switch_directive,
+            effective_chain,
+        )
+        if will_switch_topic:
+            response_buttons = filter_url_buttons_only(response_buttons)
+        else:
+            effective_switch_directive = None
+
+        if (
+            is_continuation_turn
+            and not should_start_test
+            and effective_switch_directive is None
+            and not (clean_response_text or "").strip()
+            and not response_buttons
+        ):
             raise AIServiceError("ИИ вернул пустой ответ")
 
         if not await _enter_send_gate():
@@ -2337,8 +2674,6 @@ async def run_hidden_ai_kickoff(
                 thinking_message_id = None
             return MaxKickoffOutcome(last_gate_fail_status)
 
-        await save_ai_message(user_id, response_without_test_directive, dialogue_id=expected_dialogue_id, topic_id=expected_topic_id)
-
         if should_start_test:
             clean_text = (response_without_test_directive or "").strip()
             text_to_send = markdown_to_html(clean_text) if clean_text else "Запускаю тест."
@@ -2349,6 +2684,15 @@ async def run_hidden_ai_kickoff(
             else:
                 sent = await client.send_message(text=text_to_send, **send_target)
                 sent_mid = extract_sent_message_id(sent)
+            commit_res = await _commit_max_ai_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                assistant_text=response_without_test_directive,
+                directive=None,
+                auto_nav_chain=effective_chain,
+            )
+            if not commit_res.scope_current:
+                return MaxKickoffOutcome("scope_changed")
             if chat_id is not None:
                 from .tests import start_test
 
@@ -2356,7 +2700,6 @@ async def run_hidden_ai_kickoff(
             return MaxKickoffOutcome("delivered", message_id=sent_mid)
 
         # Check for image generation directive GEN_IMG: [...] or [IMG: ...]
-        img_match = re.search(r"GEN_IMG:\s*\[(.*?)\]|\[IMG:\s*(.*?)\]", clean_response_text, re.DOTALL)
         if img_match and chat_id is not None:
             img_prompt = (img_match.group(1) or img_match.group(2) or "").strip()
             clean_text = re.sub(r"GEN_IMG:\s*\[.*?\]|\[IMG:\s*.*?\]", "", clean_response_text, flags=re.DOTALL).strip()
@@ -2453,6 +2796,13 @@ async def run_hidden_ai_kickoff(
                     )
                 except Exception as exc:
                     log.warning("Failed to deliver kickoff fallback response buttons: %s", exc)
+            await _commit_max_ai_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                assistant_text=response_without_test_directive,
+                directive=None,
+                auto_nav_chain=effective_chain,
+            )
             return MaxKickoffOutcome("delivered")
 
         if not clean_response_text and response_buttons:
@@ -2467,7 +2817,7 @@ async def run_hidden_ai_kickoff(
             chunks,
             response_buttons,
             user_id=user_id,
-            raise_on_error=is_continuation_turn,
+            raise_on_error=bool(is_continuation_turn or effective_switch_directive is not None),
         )
         if thinking_message_id:
             schedule_max_message_cleanup(
@@ -2478,6 +2828,40 @@ async def run_hidden_ai_kickoff(
                 context="run_hidden_ai_kickoff.remaining_thinking",
             )
             thinking_message_id = None
+        if is_continuation_turn and effective_switch_directive is not None:
+            commit_res = await _commit_max_ai_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                assistant_text=response_without_test_directive,
+                directive=None,
+                auto_nav_chain=effective_chain,
+            )
+            if not commit_res.scope_current:
+                return MaxKickoffOutcome("scope_changed")
+            return MaxKickoffOutcome(
+                "delivered",
+                message_id=used_mid,
+                pending_topic_switch=effective_switch_directive,
+                pending_turn_snapshot=turn_snapshot,
+                pending_auto_nav_chain=effective_chain,
+            )
+
+        commit_outcome = await _commit_max_ai_turn_and_prepare_switch(
+            user_id=user_id,
+            turn_snapshot=turn_snapshot,
+            assistant_text=response_without_test_directive,
+            directive=effective_switch_directive,
+            auto_nav_chain=effective_chain,
+        )
+        if not commit_outcome.scope_current:
+            return MaxKickoffOutcome("scope_changed")
+        await _complete_max_prepared_switch(
+            client,
+            chat_id,
+            user_id,
+            commit_outcome,
+            states=states,
+        )
         log.info("Hidden AI kickoff completed user_id=%s chat_id=%s chunks=%s", user_id, chat_id, len(chunks))
         return MaxKickoffOutcome("delivered", message_id=used_mid)
     except AIServiceError as exc:
@@ -2571,6 +2955,16 @@ async def run_ai_dialogue_with_image(
     user_msg_id = getattr(user_msg, "id", None) if user_msg else None
     request_dialogue_id = getattr(user_msg, 'dialogue_id', None)
     request_topic_id = getattr(user_msg, 'topic_id', None)
+    async with async_session_maker() as session:
+        snap_user = await session.get(User, user_id)
+        turn_snapshot = await capture_ai_turn_scope_snapshot(
+            session,
+            snap_user,
+            expected_dialogue_id=request_dialogue_id,
+            expected_topic_id=request_topic_id,
+            use_expected_topic=(snap_user is not None),
+        )
+    auto_nav_chain = AutoNavigationChain.from_user_turn(request_topic_id)
     thinking = await client.send_message(
         chat_id=chat_id,
         text=await localized_system_text(user_id, "ui.ai.image_analyzing", "🤖 Анализирую изображение..."),
@@ -2597,6 +2991,19 @@ async def run_ai_dialogue_with_image(
         )
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ при анализе изображения")
+
+        async with async_session_maker() as session:
+            if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
+                if thinking_message_id:
+                    schedule_max_message_cleanup(
+                        client,
+                        thinking_message_id,
+                        user_id=user_id,
+                        chat_id=chat_id,
+                        context="run_ai_dialogue_with_image.stale_scope",
+                    )
+                    thinking_message_id = None
+                return
 
         eff_source_mid = source_message_id if source_message_id is not None else current_source_message_id.get()
         media_delivery = await _deliver_media_edit(
@@ -2639,15 +3046,46 @@ async def run_ai_dialogue_with_image(
                     exclude_user_message_id=user_msg_id,
                 )
             return
-        edit_prompt, clean_text = _extract_ai_directive_payload(response_text, "EDIT_IMG")
+        switch_extraction = extract_topic_switch_directive(response_text)
+        effective_switch_directive = switch_extraction.directive
+        edit_prompt, clean_text = _extract_ai_directive_payload(switch_extraction.clean_text, "EDIT_IMG")
         gen_prompt, clean_text = _extract_ai_directive_payload(clean_text, "GEN_IMG")
+        if switch_extraction.had_switch_directive and (edit_prompt or gen_prompt):
+            log.warning("Suppressed conflicting EDIT_IMG/GEN_IMG and SWITCH_TOPIC in MAX vision user_id=%s", user_id)
+            edit_prompt = None
+            gen_prompt = None
+            effective_switch_directive = None
 
-        await save_ai_message(user_id, clean_text)
+        clean_text, vision_buttons = extract_response_buttons(clean_text)
+        if switch_extraction.had_switch_directive and has_conflicting_navigation_buttons(vision_buttons):
+            effective_switch_directive = None
+        will_switch_topic = await _can_execute_max_ai_topic_switch(
+            user_id,
+            request_topic_id,
+            effective_switch_directive,
+            auto_nav_chain,
+        )
+        if will_switch_topic:
+            vision_buttons = filter_url_buttons_only(vision_buttons)
+        else:
+            effective_switch_directive = None
+
         html_text = markdown_to_html(clean_text)
         chunks = [c for c in split_text(html_text) if c.strip()] if clean_text else []
 
-        if chunks:
-            thinking_message_id, _ = await _send_ai_text(client, chat_id, thinking_message_id, chunks)
+        if chunks or vision_buttons:
+            if not chunks and vision_buttons:
+                fallback_choose = await localized_system_text(user_id, "ui.ai.choose_action", "Выберите действие:")
+                chunks = [markdown_to_html(fallback_choose)]
+            thinking_message_id, _ = await _send_ai_text(
+                client,
+                chat_id,
+                thinking_message_id,
+                chunks,
+                vision_buttons,
+                user_id=user_id,
+                raise_on_error=bool(effective_switch_directive is not None),
+            )
 
         if edit_prompt:
             edit_status_id, thinking_message_id = await _transition_localized_image_progress_status(
@@ -2738,6 +3176,20 @@ async def run_ai_dialogue_with_image(
                     context="run_ai_dialogue_with_image.remaining_thinking",
                 )
                 thinking_message_id = None
+
+        commit_outcome = await _commit_max_ai_turn_and_prepare_switch(
+            user_id=user_id,
+            turn_snapshot=turn_snapshot,
+            assistant_text=clean_text,
+            directive=effective_switch_directive,
+            auto_nav_chain=auto_nav_chain,
+        )
+        await _complete_max_prepared_switch(
+            client,
+            chat_id,
+            user_id,
+            commit_outcome,
+        )
 
     except AIServiceError as exc:
         log.exception("Vision AIServiceError: %s", exc)
@@ -2912,6 +3364,7 @@ async def resume_pending_ai_turn(client: MaxApiClient, chat_id: int, user_id: in
             expected_topic_id=None,
             states=states,
             exclude_message_id=nav_msg_id,
+            auto_nav_chain=AutoNavigationChain.from_resume_dict(data, fallback_topic_id=None),
         )
         return
 
@@ -2967,6 +3420,7 @@ async def resume_pending_ai_turn(client: MaxApiClient, chat_id: int, user_id: in
             expected_topic_id=topic_id_int,
             states=states,
             exclude_message_id=nav_msg_id,
+            auto_nav_chain=AutoNavigationChain.from_resume_dict(data, fallback_topic_id=topic_id_int),
         )
         return
 

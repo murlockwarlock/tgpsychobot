@@ -14,7 +14,7 @@ from test_content_identity import question_snapshot, questions_for_session
 from ..logging_utils import get_ai_logger, get_bot_logger
 from ..storage import StateStore
 from ai_request_builder import get_user_ai_activity_gaps
-from response_buttons import extract_response_buttons
+from response_buttons import extract_response_buttons, strip_topic_switch_directives
 from result_history import attach_secret_answers, save_test_attempt, save_test_history_message
 from universal_tests import (
     build_result_handoff_prompt,
@@ -364,6 +364,7 @@ async def _finish_universal_test(client: MaxApiClient, chat_id: int, user_id: in
         ai_log.exception("Universal Max test final interpretation failed user_id=%s", user_id)
         final_text = preliminary or "Интерпретация результата сейчас недоступна. Попробуйте открыть результат позже."
 
+    final_text = strip_topic_switch_directives(final_text)
     visible_text, button_rows = extract_response_buttons(final_text)
     await client.send_message(
         chat_id=chat_id,
@@ -431,7 +432,7 @@ async def show_results(client: MaxApiClient, chat_id: int, user_id: int) -> None
         await client.send_message(chat_id=chat_id, text=diagram_text)
     case_study = _pick_relevant_case(case_studies, ranking)
     await client.send_message(chat_id=chat_id, text=_render_case_block(case_study, ranking))
-    ai_summary = await _build_ai_summary(user, test_config, diagram_text, ranking, case_study)
+    ai_summary = strip_topic_switch_directives(await _build_ai_summary(user, test_config, diagram_text, ranking, case_study))
     visible_summary, summary_buttons = extract_response_buttons(ai_summary)
     await client.send_message(
         chat_id=chat_id,

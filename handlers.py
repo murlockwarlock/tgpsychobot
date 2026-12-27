@@ -375,14 +375,25 @@ from event_content_validator import utf16_code_units_len
 from metadata_export import metadata_export_entry
 from profile_onboarding import missing_profile_fields
 from response_buttons import (
+    AutoNavigationChain,
     MAIN_TOPIC_ACTIONS,
     ResponseButton,
+    TopicSwitchDirective,
     _sanitize_ai_button_fragment,
     build_action_callback_data,
     build_ai_button_system_message,
     extract_response_buttons,
     extract_test_start_directive,
+    extract_topic_switch_directive,
+    filter_url_buttons_only,
+    has_conflicting_navigation_buttons,
     split_action_callback_data,
+    strip_topic_switch_directives,
+)
+from system_events import (
+    AITurnScopeSnapshot,
+    capture_ai_turn_scope_snapshot,
+    is_ai_turn_scope_current,
 )
 from result_history import (
     TEST_RESULT_ROLE,
@@ -3010,6 +3021,7 @@ def _telegram_response_text_markup(
 
 async def _send_generated_response(bot: Bot, user_id: int, text: str) -> None:
     visible_text, _, _ = extract_service_data(text)
+    visible_text = strip_topic_switch_directives(visible_text)
     clean_text, button_rows = extract_response_buttons(visible_text)
     presentation = await _prepare_telegram_response_buttons(user_id, button_rows)
     text_markup = _telegram_response_text_markup(presentation)
@@ -3153,6 +3165,9 @@ class KickoffOutcome:
     status: str  # 'delivered', 'scope_changed', 'suppressed_template', 'lease_lost', 'failed_before_send', 'failed_uncertain'
     message_id: str | None = None
     error: str | None = None
+    pending_topic_switch: TopicSwitchDirective | None = None
+    pending_turn_snapshot: AITurnScopeSnapshot | None = None
+    pending_auto_nav_chain: AutoNavigationChain | None = None
 
 
 @dataclass(frozen=True)
@@ -3167,6 +3182,8 @@ class ScopedAIKickoff:
     track_user_activity: bool = True
     suppress_error_message: bool = False
     before_send_hook: Any = None
+    expected_system_event_id: int | None = None
+    auto_nav_chain: AutoNavigationChain | None = None
 
 
 async def _reply_after_suppressed_duplicate_template(
@@ -3358,6 +3375,24 @@ async def _run_telegram_certificate_continuation(
             continuation_status=CONT_COMPLETED,
             message_id=msg_id,
         )
+        if isinstance(outcome, KickoffOutcome) and outcome.pending_topic_switch is not None:
+            commit_res = await _commit_telegram_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=outcome.pending_turn_snapshot,
+                pending_user_message=None,
+                assistant_content=None,
+                assistant_ai_context=None,
+                drawn_cards_info=None,
+                directive=outcome.pending_topic_switch,
+                auto_nav_chain=outcome.pending_auto_nav_chain or AutoNavigationChain.from_user_turn(claim.topic_id),
+            )
+            await _complete_telegram_prepared_switch(
+                user_id=user_id,
+                chat_id=user_id,
+                bot=bot,
+                state=state,
+                outcome=commit_res,
+            )
         return "delivered"
     if status == "scope_changed":
         await finalize_receipt_continuation(
@@ -3478,16 +3513,20 @@ async def _telegram_scoped_kickoff_is_current(
     user_id: int,
     expected_dialogue_id: int,
     expected_topic_id: int | None,
+    *,
+    expected_system_event_id: int | None = None,
 ) -> bool:
-    """Validate that the user's current (dialogue_id, topic_id) scope matches the expected kickoff scope."""
+    """Validate that the user's current (dialogue_id, topic_id) and navigation epoch match the expected kickoff scope."""
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
         if not user:
             return False
-        return (
-            user.current_dialogue_id == expected_dialogue_id
-            and user.current_topic_id == expected_topic_id
+        snapshot = AITurnScopeSnapshot(
+            dialogue_id=expected_dialogue_id,
+            topic_id=expected_topic_id,
+            last_system_event_id=expected_system_event_id,
         )
+        return await is_ai_turn_scope_current(session, user_id, snapshot, user=user)
 
 
 async def process_buffered_messages(
@@ -3519,9 +3558,14 @@ async def process_buffered_messages(
         history_user_text = visible_user_text if visible_user_text is not None else full_text
         user_ai_context_content = full_text if visible_user_text is not None else None
 
-    # Pre-call validation for scoped hidden kickoff
+    # Pre-call validation for scoped hidden kickoff (ABA-safe)
     if scoped_kickoff is not None:
-        if not await _telegram_scoped_kickoff_is_current(user_id, scoped_kickoff.expected_dialogue_id, scoped_kickoff.expected_topic_id):
+        if not await _telegram_scoped_kickoff_is_current(
+            user_id,
+            scoped_kickoff.expected_dialogue_id,
+            scoped_kickoff.expected_topic_id,
+            expected_system_event_id=scoped_kickoff.expected_system_event_id,
+        ):
             return KickoffOutcome("scope_changed")
 
     async def keep_typing_loop():
@@ -3532,10 +3576,21 @@ async def process_buffered_messages(
         except asyncio.CancelledError:
             pass
 
+    turn_snapshot: AITurnScopeSnapshot | None = None
+
     async def _check_scope_guard() -> bool:
         if scoped_kickoff is not None:
-            if not await _telegram_scoped_kickoff_is_current(user_id, scoped_kickoff.expected_dialogue_id, scoped_kickoff.expected_topic_id):
+            if not await _telegram_scoped_kickoff_is_current(
+                user_id,
+                scoped_kickoff.expected_dialogue_id,
+                scoped_kickoff.expected_topic_id,
+                expected_system_event_id=scoped_kickoff.expected_system_event_id,
+            ):
                 return False
+        if turn_snapshot is not None:
+            async with async_session_maker() as session_guard:
+                if not await is_ai_turn_scope_current(session_guard, user_id, turn_snapshot):
+                    return False
         return True
 
     is_continuation_turn = bool(scoped_kickoff is not None and not scoped_kickoff.allow_media_template_render)
@@ -3612,6 +3667,41 @@ async def process_buffered_messages(
                     await _process_pending_automation_events_best_effort(bot, user_id)
             except Exception as settle_err:
                 log.debug("settle_pending_receipts_on_user_message error ignored: %s", settle_err)
+
+        expected_turn_dialogue_id = (
+            scoped_kickoff.expected_dialogue_id if scoped_kickoff is not None else request_dialogue_id
+        )
+        expected_turn_topic_id = (
+            scoped_kickoff.expected_topic_id if scoped_kickoff is not None else request_topic_id
+        )
+        if scoped_kickoff is not None or request_user is not None:
+            async with async_session_maker() as snap_session:
+                snap_user = await snap_session.get(User, user_id)
+                if scoped_kickoff is not None and not snap_user:
+                    return KickoffOutcome("scope_changed")
+                if snap_user is not None:
+                    if (
+                        expected_turn_dialogue_id is not None
+                        and getattr(snap_user, "current_dialogue_id", expected_turn_dialogue_id) != expected_turn_dialogue_id
+                    ) or getattr(snap_user, "current_topic_id", expected_turn_topic_id) != expected_turn_topic_id:
+                        return KickoffOutcome("scope_changed")
+                    turn_snapshot = await capture_ai_turn_scope_snapshot(
+                        snap_session,
+                        snap_user,
+                        expected_dialogue_id=expected_turn_dialogue_id,
+                        expected_topic_id=expected_turn_topic_id,
+                        use_expected_topic=True,
+                        expected_system_event_id=(
+                            scoped_kickoff.expected_system_event_id
+                            if scoped_kickoff is not None and scoped_kickoff.expected_system_event_id is not None
+                            else None
+                        ),
+                    )
+        auto_nav_chain = (
+            scoped_kickoff.auto_nav_chain.with_current_scope(expected_turn_topic_id)
+            if (scoped_kickoff is not None and scoped_kickoff.auto_nav_chain is not None)
+            else AutoNavigationChain.from_user_turn(expected_turn_topic_id)
+        )
 
         # Avoid emitting a persistent processing message before before_send_hook fencing on continuation turns.
         if not is_continuation_turn:
@@ -3725,11 +3815,29 @@ async def process_buffered_messages(
                 )
             return KickoffOutcome("delivered") if media_delivery.content is not None else KickoffOutcome("scope_changed")
 
-        # Post-call validation for scoped hidden kickoff
+        # Post-call validation for turn / scoped hidden kickoff
         if not await _check_scope_guard():
             return KickoffOutcome("scope_changed")
 
-        should_start_test, directive_clean_text = extract_test_start_directive(response_text)
+        switch_extraction = extract_topic_switch_directive(response_text)
+        effective_switch_directive = switch_extraction.directive
+        if switch_extraction.conflict_reason:
+            log.warning(
+                "Suppressed invalid/conflicting Telegram SWITCH_TOPIC (%s) for user_id=%s",
+                switch_extraction.conflict_reason,
+                user_id,
+            )
+
+        cleaned_ai_context_content = strip_topic_switch_directives(ai_context_content) if ai_context_content else ai_context_content
+        if switch_extraction.had_switch_directive and not (cleaned_ai_context_content or "").strip():
+            cleaned_ai_context_content = None
+
+        should_start_test, directive_clean_text = extract_test_start_directive(switch_extraction.clean_text)
+        if should_start_test and switch_extraction.had_switch_directive:
+            log.warning("Suppressed conflicting START_TEST and SWITCH_TOPIC directives for user_id=%s", user_id)
+            should_start_test = False
+            effective_switch_directive = None
+
         if should_start_test:
             if not await _check_scope_guard():
                 return _scope_drop_outcome()
@@ -3756,29 +3864,20 @@ async def process_buffered_messages(
 
             if not await _check_scope_guard():
                 return _scope_drop_outcome()
-            async with async_session_maker() as session:
-                user = await session.get(User, user_id)
-                if user:
-                    target_dialogue_id = scoped_kickoff.expected_dialogue_id if scoped_kickoff else user.current_dialogue_id
-                    target_topic_id = scoped_kickoff.expected_topic_id if scoped_kickoff else user.current_topic_id
-                    if not (scoped_kickoff and scoped_kickoff.is_hidden):
-                        session.add(DBMessage(
-                            user_id=user.id,
-                            role='user',
-                            content=history_user_text,
-                            ai_context_content=user_ai_context_content,
-                            dialogue_id=target_dialogue_id,
-                            topic_id=target_topic_id,
-                        ))
-                    session.add(DBMessage(
-                        user_id=user.id,
-                        role='assistant',
-                        content=directive_clean_text,
-                        ai_context_content=ai_context_content,
-                        dialogue_id=target_dialogue_id,
-                        topic_id=target_topic_id,
-                    ))
-                    await session.commit()
+            commit_res = await _commit_telegram_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                pending_user_message=(
+                    None if (scoped_kickoff and scoped_kickoff.is_hidden) else (history_user_text, user_ai_context_content)
+                ),
+                assistant_content=directive_clean_text,
+                assistant_ai_context=cleaned_ai_context_content,
+                drawn_cards_info=None,
+                directive=None,
+                auto_nav_chain=auto_nav_chain,
+            )
+            if not commit_res.scope_current:
+                return _scope_drop_outcome()
 
             if not await _check_scope_guard():
                 return _scope_drop_outcome()
@@ -3787,8 +3886,46 @@ async def process_buffered_messages(
 
         if not await _check_scope_guard():
             return _scope_drop_outcome()
-        clean_text, audios, random_imgs, choices, choices_hidden, show_imgs = await handle_ai_media_content(bot, user_id, response_text)
+        clean_text, audios, random_imgs, choices, choices_hidden, show_imgs = await handle_ai_media_content(
+            bot,
+            user_id,
+            directive_clean_text,
+        )
+        if switch_extraction.had_switch_directive and (random_imgs or choices or choices_hidden):
+            log.warning("Suppressed conflicting card spread/draw and SWITCH_TOPIC directives for user_id=%s", user_id)
+            random_imgs = []
+            choices = []
+            choices_hidden = []
+            effective_switch_directive = None
+
+        probe_gen_prompt, text_without_gen = _extract_ai_directive_payload(clean_text, "GEN_IMG")
+        if switch_extraction.had_switch_directive and probe_gen_prompt:
+            log.warning("Suppressed conflicting GEN_IMG and SWITCH_TOPIC directives for user_id=%s", user_id)
+            clean_text = text_without_gen
+            directive_clean_text = _extract_ai_directive_payload(directive_clean_text, "GEN_IMG")[1]
+            cleaned_ai_context_content = (
+                _extract_ai_directive_payload(cleaned_ai_context_content, "GEN_IMG")[1]
+                if cleaned_ai_context_content
+                else None
+            )
+            effective_switch_directive = None
+
         clean_text, response_button_rows = extract_response_buttons(clean_text)
+        if switch_extraction.had_switch_directive and has_conflicting_navigation_buttons(response_button_rows):
+            log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC for user_id=%s", user_id)
+            effective_switch_directive = None
+
+        will_switch_topic = await _can_execute_telegram_ai_topic_switch(
+            user_id,
+            expected_turn_topic_id,
+            effective_switch_directive,
+            auto_nav_chain,
+        )
+        if will_switch_topic:
+            response_button_rows = filter_url_buttons_only(response_button_rows)
+        else:
+            effective_switch_directive = None
+
         presentation = await _prepare_telegram_response_buttons(user_id, response_button_rows)
         response_text_markup = _telegram_response_text_markup(presentation)
 
@@ -3796,6 +3933,7 @@ async def process_buffered_messages(
             return _scope_drop_outcome()
         if (
             is_continuation_turn
+            and effective_switch_directive is None
             and not (clean_text or "").strip()
             and not response_text_markup
             and not audios
@@ -4094,35 +4232,66 @@ async def process_buffered_messages(
             if not await _check_scope_guard():
                 return _scope_drop_outcome()
 
-            if user:
-                target_dialogue_id = scoped_kickoff.expected_dialogue_id if scoped_kickoff else user.current_dialogue_id
-                target_topic_id = scoped_kickoff.expected_topic_id if scoped_kickoff else user.current_topic_id
-                if not (scoped_kickoff and scoped_kickoff.is_hidden):
-                    session.add(DBMessage(
-                        user_id=user.id,
-                        role='user',
-                        content=history_user_text,
-                        ai_context_content=user_ai_context_content,
-                        dialogue_id=target_dialogue_id,
-                        topic_id=target_topic_id,
-                    ))
-                session.add(DBMessage(
-                    user_id=user.id,
-                    role='assistant',
-                    content=response_text,
-                    ai_context_content=ai_context_content,
-                    dialogue_id=target_dialogue_id,
-                    topic_id=target_topic_id,
-                ))
-                current_card_message_id = None
-                if drawn_cards_info:
-                    cards_text = "; ".join(drawn_cards_info)
-                    card_system_msg = f"[СИСТЕМА: Случайно выпала карта: {cards_text}. Дай интерпретацию этой карты.]"
-                    card_db_msg = DBMessage(user_id=user.id, role='user', content=card_system_msg, dialogue_id=target_dialogue_id, topic_id=target_topic_id)
-                    session.add(card_db_msg)
-                await session.commit()
-                if drawn_cards_info and card_db_msg:
-                    current_card_message_id = card_db_msg.id
+        assistant_content_to_save = (
+            directive_clean_text if switch_extraction.had_switch_directive else response_text
+        )
+        if is_continuation_turn and effective_switch_directive is not None:
+            commit_res = await _commit_telegram_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                pending_user_message=(
+                    None if (scoped_kickoff and scoped_kickoff.is_hidden) else (history_user_text, user_ai_context_content)
+                ),
+                assistant_content=assistant_content_to_save,
+                assistant_ai_context=cleaned_ai_context_content,
+                drawn_cards_info=drawn_cards_info,
+                directive=None,
+                auto_nav_chain=auto_nav_chain,
+                suppress_empty_assistant=switch_extraction.had_switch_directive,
+            )
+            if not commit_res.scope_current:
+                return _scope_drop_outcome()
+            return KickoffOutcome(
+                "delivered",
+                message_id=first_sent_message_id,
+                pending_topic_switch=effective_switch_directive,
+                pending_turn_snapshot=turn_snapshot,
+                pending_auto_nav_chain=auto_nav_chain,
+            )
+
+        commit_res = await _commit_telegram_turn_and_prepare_switch(
+            user_id=user_id,
+            turn_snapshot=turn_snapshot,
+            pending_user_message=(
+                None if (scoped_kickoff and scoped_kickoff.is_hidden) else (history_user_text, user_ai_context_content)
+            ),
+            assistant_content=assistant_content_to_save,
+            assistant_ai_context=cleaned_ai_context_content,
+            drawn_cards_info=drawn_cards_info,
+            directive=effective_switch_directive,
+            auto_nav_chain=auto_nav_chain,
+            suppress_empty_assistant=switch_extraction.had_switch_directive,
+        )
+        if not commit_res.scope_current:
+            return _scope_drop_outcome()
+        current_card_message_id = commit_res.card_message_id
+
+        if commit_res.switch_action in ("switched_to_topic", "switched_to_main"):
+            await _cancel_task(typing_task)
+            typing_task = None
+            _schedule_ai_processing_message_cleanup(
+                processing_message,
+                user_id=user_id,
+                context="process_buffered_messages.before_topic_switch",
+            )
+            processing_message = None
+            await _complete_telegram_prepared_switch(
+                user_id=user_id,
+                chat_id=user_id,
+                bot=bot,
+                state=state,
+                outcome=commit_res,
+            )
 
         if drawn_cards_info:
             typing_task_interp = None
@@ -4140,14 +4309,16 @@ async def process_buffered_messages(
                 await _cancel_task(typing_task_interp)
                 if not await _check_scope_guard():
                     return
-                clean_interpretation = re.sub(r"\[(SEND_AUDIO|RANDOM_IMG|CHOICE_IMG|CHOICE_IMG_HIDDEN|SHOW_IMG|GEN_IMG):.*?\]", "", interpretation).strip()
+                clean_interpretation = strip_topic_switch_directives(
+                    re.sub(r"\[(SEND_AUDIO|RANDOM_IMG|CHOICE_IMG|CHOICE_IMG_HIDDEN|SHOW_IMG|GEN_IMG):.*?\]", "", interpretation)
+                ).strip()
                 if clean_interpretation:
                     await _send_generated_response(bot, user_id, clean_interpretation)
                     if not await _check_scope_guard():
                         return
                     async with async_session_maker() as s2:
                         u2 = await s2.get(User, user_id)
-                        s2.add(DBMessage(user_id=user_id, role='assistant', content=interpretation, dialogue_id=u2.current_dialogue_id, topic_id=u2.current_topic_id))
+                        s2.add(DBMessage(user_id=user_id, role='assistant', content=strip_topic_switch_directives(interpretation), dialogue_id=u2.current_dialogue_id, topic_id=u2.current_topic_id))
                         await s2.commit()
             except Exception as e:
                 await _cancel_task(typing_task_interp)
@@ -4382,6 +4553,8 @@ async def _start_telegram_hidden_kickoff(
     dialogue_id: int,
     topic_id: int | None,
     navigation_message_id: int | None = None,
+    *,
+    auto_nav_chain: AutoNavigationChain | None = None,
 ) -> None:
     kickoff = ScopedAIKickoff(
         user_id=user_id,
@@ -4390,6 +4563,8 @@ async def _start_telegram_hidden_kickoff(
         synthetic_prompt=synthetic_prompt,
         is_hidden=True,
         navigation_message_id=navigation_message_id,
+        expected_system_event_id=navigation_message_id,
+        auto_nav_chain=auto_nav_chain,
     )
     async with _get_user_scheduling_lock(user_id):
         queue = user_isolated_turn_queues.setdefault(user_id, deque())
@@ -4405,6 +4580,7 @@ async def _start_telegram_topic_auto_start(
     dialogue_id: int | None = None,
     *,
     navigation_message_id: int | None = None,
+    auto_nav_chain: AutoNavigationChain | None = None,
 ) -> None:
     from system_events import build_topic_auto_start_system_message, record_navigation_system_event
     synthetic_text = build_topic_auto_start_system_message(topic.name)
@@ -4432,6 +4608,7 @@ async def _start_telegram_topic_auto_start(
         dialogue_id=effective_dialogue_id,
         topic_id=topic.id,
         navigation_message_id=navigation_message_id,
+        auto_nav_chain=auto_nav_chain,
     )
 
 
@@ -5027,12 +5204,14 @@ async def process_card_selection(callback: CallbackQuery, bot: Bot):
                     exclude_message_id=current_card_message_id,
                 )
                 typing_task_interp.cancel()
-                clean_interpretation = re.sub(r"\[(SEND_AUDIO|RANDOM_IMG|CHOICE_IMG|CHOICE_IMG_HIDDEN|SHOW_IMG|GEN_IMG):.*?\]", "", interpretation).strip()
+                clean_interpretation = strip_topic_switch_directives(
+                    re.sub(r"\[(SEND_AUDIO|RANDOM_IMG|CHOICE_IMG|CHOICE_IMG_HIDDEN|SHOW_IMG|GEN_IMG):.*?\]", "", interpretation)
+                ).strip()
                 if clean_interpretation:
                     await _send_generated_response(bot, user_id, clean_interpretation)
                     async with async_session_maker() as s2:
                         u2 = await s2.get(User, user_id)
-                        s2.add(DBMessage(user_id=user_id, role='assistant', content=interpretation,
+                        s2.add(DBMessage(user_id=user_id, role='assistant', content=strip_topic_switch_directives(interpretation),
                                          dialogue_id=u2.current_dialogue_id, topic_id=spread_topic_id))
                         await s2.commit()
             except Exception as e:
@@ -5785,6 +5964,9 @@ async def cmd_help(message: Message):
             • В меню редактирования темы нажмите <code>📎 Привязать файлы БЗ</code>.
             • В открывшемся списке вы увидите все файлы из вашей БЗ. Нажимайте на них, чтобы привязать (✅) или отвязать (⭕️) файл от текущей темы.
             • <i>Важно:</i> При активной теме бот будет искать ответы <b>только</b> в привязанных к ней файлах.
+        5.  <b>Автоматическое переключение тем по ответу ИИ:</b>
+            • Для автоматического перехода в тему из ответа ИИ укажите в системном промпте отдельной строкой: <code>[SWITCH_TOPIC: ID]</code> (фактический ID темы указан в карточке темы).
+            • Для автоматического возврата в основной диалог укажите отдельной строкой: <code>[SWITCH_TOPIC: MAIN]</code>.
 
         ---
 
@@ -6108,6 +6290,20 @@ async def _run_start_business(
                         await send_bonus_messages()
                     await complete_start_intent_if_safe()
                     return
+
+    if not (args or "").strip():
+        reset_performed = False
+        async with user_locks.setdefault(user_id, asyncio.Lock()):
+            async with async_session_maker() as reset_session:
+                general_cfg = await reset_session.get(BotGeneralConfig, 1)
+                if bool(getattr(general_cfg, "reset_topic_on_start", False)):
+                    db_user = await reset_session.get(User, user_id)
+                    if db_user is not None and db_user.current_topic_id is not None:
+                        await _transition_to_main_db_locked(reset_session, db_user)
+                        reset_performed = True
+        if reset_performed:
+            async with _get_user_scheduling_lock(user_id):
+                user_isolated_turn_queues.pop(user_id, None)
 
     await render_static_content_telegram(bot, message.chat.id, user_id, "start_message", is_start=True)
     if start_intent_exists:
@@ -11916,9 +12112,11 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
     user_gender = "unknown"
     dialogue_id = 1
     topic_id = None
+    had_db_user = False
     async with async_session_maker() as session:
         user = await session.get(User, user_id, options=[selectinload(User.current_topic)])
         if user:
+            had_db_user = True
             user_name = user.name
             user_gender = user.gender
             dialogue_id = user.current_dialogue_id
@@ -11934,11 +12132,23 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             await _process_pending_automation_events_best_effort(bot, user_id)
     except Exception as settle_err:
         log.debug("settle_pending_receipts_on_user_message error ignored in process_user_prompt: %s", settle_err)
+    turn_snapshot: AITurnScopeSnapshot | None = None
     async with async_session_maker() as session:
         prompt_user_msg = DBMessage(user_id=user_id, role='user', content=prompt_text, dialogue_id=dialogue_id, topic_id=topic_id)
         session.add(prompt_user_msg)
         await session.commit()
         prompt_user_msg_id = prompt_user_msg.id
+        if had_db_user:
+            snap_user = await session.get(User, user_id)
+            if snap_user is not None:
+                turn_snapshot = await capture_ai_turn_scope_snapshot(
+                    session,
+                    snap_user,
+                    expected_dialogue_id=dialogue_id,
+                    expected_topic_id=topic_id,
+                    use_expected_topic=True,
+                )
+    auto_nav_chain = AutoNavigationChain.from_user_turn(topic_id)
 
     locale = await _get_user_locale(user_id)
     thinking_msg = await message.answer(
@@ -11989,6 +12199,17 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             bot=bot,
             response_capture=resp_cap,
         )
+        if turn_snapshot is not None:
+            async with async_session_maker() as guard_session:
+                if not await is_ai_turn_scope_current(guard_session, user_id, turn_snapshot):
+                    _schedule_ai_processing_message_cleanup(
+                        thinking_msg,
+                        user_id=user_id,
+                        context="process_user_prompt.stale_scope",
+                    )
+                    thinking_msg = None
+                    thinking_msg_can_be_edited = False
+                    return
         media_delivery = await _deliver_media_edit(
             bot,
             user_id,
@@ -12036,9 +12257,52 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                 )
             return
 
-        should_start_test, response_without_test_directive = extract_test_start_directive(response_text)
+        switch_extraction = extract_topic_switch_directive(response_text)
+        effective_switch_directive = switch_extraction.directive
+        if switch_extraction.conflict_reason:
+            log.warning(
+                "Suppressed invalid/conflicting SWITCH_TOPIC (%s) in process_user_prompt user_id=%s",
+                switch_extraction.conflict_reason,
+                user_id,
+            )
+
+        should_start_test, response_without_test_directive = extract_test_start_directive(switch_extraction.clean_text)
+        if should_start_test and switch_extraction.had_switch_directive:
+            log.warning("Suppressed conflicting START_TEST and SWITCH_TOPIC in process_user_prompt user_id=%s", user_id)
+            should_start_test = False
+            effective_switch_directive = None
+
         clean_text, audios, random_imgs, choices, choices_hidden, show_imgs = await handle_ai_media_content(bot, user_id, response_without_test_directive)
+        if switch_extraction.had_switch_directive and (random_imgs or choices or choices_hidden):
+            log.warning("Suppressed conflicting card spread/draw and SWITCH_TOPIC in process_user_prompt user_id=%s", user_id)
+            random_imgs = []
+            choices = []
+            choices_hidden = []
+            effective_switch_directive = None
+
+        probe_gen_prompt, clean_without_gen = _extract_ai_directive_payload(clean_text, "GEN_IMG")
+        if switch_extraction.had_switch_directive and probe_gen_prompt:
+            log.warning("Suppressed conflicting GEN_IMG and SWITCH_TOPIC in process_user_prompt user_id=%s", user_id)
+            clean_text = clean_without_gen
+            response_without_test_directive = _extract_ai_directive_payload(response_without_test_directive, "GEN_IMG")[1]
+            effective_switch_directive = None
+
         clean_text, response_button_rows = extract_response_buttons(clean_text)
+        if switch_extraction.had_switch_directive and has_conflicting_navigation_buttons(response_button_rows):
+            log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC in process_user_prompt user_id=%s", user_id)
+            effective_switch_directive = None
+
+        will_switch_topic = await _can_execute_telegram_ai_topic_switch(
+            user_id,
+            topic_id,
+            effective_switch_directive,
+            auto_nav_chain,
+        )
+        if will_switch_topic:
+            response_button_rows = filter_url_buttons_only(response_button_rows)
+        else:
+            effective_switch_directive = None
+
         presentation = await _prepare_telegram_response_buttons(user_id, response_button_rows)
         response_text_markup = _telegram_response_text_markup(presentation)
 
@@ -12055,15 +12319,20 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                 )
                 thinking_msg = None
                 thinking_msg_can_be_edited = False
+            commit_res = await _commit_telegram_turn_and_prepare_switch(
+                user_id=user_id,
+                turn_snapshot=turn_snapshot,
+                pending_user_message=None,
+                assistant_content=response_without_test_directive,
+                assistant_ai_context=None,
+                drawn_cards_info=None,
+                directive=None,
+                auto_nav_chain=auto_nav_chain,
+            )
+            if not commit_res.scope_current:
+                return
             await _start_test_from_ai_directive(bot, user_id, state)
             return
-
-        async with async_session_maker() as session:
-            user = await session.get(User, user_id)
-            session.add(DBMessage(user_id=user_id, role='assistant', content=response_without_test_directive,
-                                  dialogue_id=user.current_dialogue_id, topic_id=user.current_topic_id))
-            await session.commit()
-            topic_id = user.current_topic_id if user else None
 
         async with async_session_maker() as session:
             media_scope = await load_media_scope(session, topic_id, include_media_ids=False)
@@ -12410,16 +12679,29 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                         reply_markup=keyboards.card_selection_keyboard(cat_stripped, [c.id for c in cards]),
                     )
 
-            current_card_message_id = None
-            if drawn_cards_info:
-                cards_text = "; ".join(drawn_cards_info)
-                card_system_msg = f"[СИСТЕМА: Случайно выпала карта: {cards_text}. Дай интерпретацию этой карты.]"
-                user_obj = await session.get(User, user_id)
-                if user_obj:
-                    card_db_msg = DBMessage(user_id=user_id, role='user', content=card_system_msg, dialogue_id=user_obj.current_dialogue_id, topic_id=user_obj.current_topic_id)
-                    session.add(card_db_msg)
-                    await session.commit()
-                    current_card_message_id = card_db_msg.id
+        commit_res = await _commit_telegram_turn_and_prepare_switch(
+            user_id=user_id,
+            turn_snapshot=turn_snapshot,
+            pending_user_message=None,
+            assistant_content=response_without_test_directive,
+            assistant_ai_context=None,
+            drawn_cards_info=drawn_cards_info,
+            directive=effective_switch_directive,
+            auto_nav_chain=auto_nav_chain,
+            suppress_empty_assistant=switch_extraction.had_switch_directive,
+        )
+        if not commit_res.scope_current:
+            return
+        current_card_message_id = commit_res.card_message_id
+        if commit_res.switch_action in ("switched_to_topic", "switched_to_main"):
+            chat_target = message.chat.id if (message and getattr(message, "chat", None)) else user_id
+            await _complete_telegram_prepared_switch(
+                user_id=user_id,
+                chat_id=chat_target,
+                bot=bot,
+                state=state,
+                outcome=commit_res,
+            )
 
         if drawn_cards_info:
             typing_task_interp = None
@@ -12441,12 +12723,14 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
                     exclude_message_id=current_card_message_id,
                 )
                 typing_task_interp.cancel()
-                clean_interpretation = re.sub(r"\[(SEND_AUDIO|RANDOM_IMG|CHOICE_IMG|CHOICE_IMG_HIDDEN|SHOW_IMG|GEN_IMG):.*?\]", "", interpretation).strip()
+                clean_interpretation = strip_topic_switch_directives(
+                    re.sub(r"\[(SEND_AUDIO|RANDOM_IMG|CHOICE_IMG|CHOICE_IMG_HIDDEN|SHOW_IMG|GEN_IMG):.*?\]", "", interpretation)
+                ).strip()
                 if clean_interpretation:
                     await _send_generated_response(bot, user_id, clean_interpretation)
                     async with async_session_maker() as s2:
                         u2 = await s2.get(User, user_id)
-                        s2.add(DBMessage(user_id=user_id, role='assistant', content=interpretation, dialogue_id=u2.current_dialogue_id, topic_id=u2.current_topic_id))
+                        s2.add(DBMessage(user_id=user_id, role='assistant', content=strip_topic_switch_directives(interpretation), dialogue_id=u2.current_dialogue_id, topic_id=u2.current_topic_id))
                         await s2.commit()
             except Exception as e:
                 if typing_task_interp:
@@ -12602,6 +12886,7 @@ async def disclaimer_accepted_handler(callback: CallbackQuery, state: FSMContext
                 await _start_telegram_hidden_kickoff(
                     user_id, bot, state, synthetic_prompt, user.current_dialogue_id, None,
                     navigation_message_id=nav_msg_id,
+                    auto_nav_chain=AutoNavigationChain.from_resume_dict(data, fallback_topic_id=None),
                 )
                 return
 
@@ -12645,12 +12930,14 @@ async def disclaimer_accepted_handler(callback: CallbackQuery, state: FSMContext
                         await _start_telegram_hidden_kickoff(
                             user_id, bot, state, synthetic_prompt, user.current_dialogue_id, int(pending_topic_id),
                             navigation_message_id=nav_msg_id,
+                            auto_nav_chain=AutoNavigationChain.from_resume_dict(data, fallback_topic_id=int(pending_topic_id)),
                         )
                         return
                     elif getattr(topic, "auto_start_dialogue", False):
                         await _start_telegram_topic_auto_start(
                             user_id, bot, state, topic, user.current_dialogue_id,
                             navigation_message_id=data.get("pending_auto_start_message_id"),
+                            auto_nav_chain=AutoNavigationChain.from_resume_dict(data, fallback_topic_id=int(pending_topic_id)),
                         )
                         return
 
@@ -13841,58 +14128,293 @@ class TopicSwitchResult:
         self.synthetic_prompt = synthetic_prompt
 
 
+async def _perform_telegram_topic_switch_in_session(
+    session: AsyncSession,
+    user: User | None,
+    user_id: int,
+    topic_id: int,
+) -> TopicSwitchResult:
+    """Execute canonical Telegram DB topic switch inside an active session without committing."""
+    topic = await session.get(Topic, topic_id)
+    if not topic or not getattr(topic, "name", None) or not str(topic.name).strip() or not is_topic_accessible(topic, user, user_id):
+        return TopicSwitchResult("inaccessible")
+    locale = await resolve_user_effective_locale(session, user or user_id)
+    if not translate(f"topic.{topic.id}.name", locale, fallback=topic.name, source=topic.name or ""):
+        return TopicSwitchResult("inaccessible")
+
+    if user and user.current_topic_id == topic_id:
+        return TopicSwitchResult("already_current", topic=topic, dialogue_id=user.current_dialogue_id, topic_id=topic_id)
+
+    if user:
+        ai_config = await session.get(AIConfig, 1)
+        memory_mode = get_memory_mode(ai_config) if ai_config else MEMORY_MODE_RESET
+        restored = await _apply_topic_switch(session, user, topic_id, memory_mode)
+        user.current_topic_id = topic_id
+        dialogue_id = user.current_dialogue_id
+        welcome_shown = await resolve_topic_entry_state(session, user.id, dialogue_id, topic_id)
+
+        from system_events import (
+            build_topic_auto_start_system_message,
+            build_topic_resume_system_message,
+            record_navigation_system_event,
+        )
+        synthetic_prompt = (
+            build_topic_resume_system_message(topic.name)
+            if welcome_shown
+            else build_topic_auto_start_system_message(topic.name)
+        )
+        nav_msg = await record_navigation_system_event(
+            session,
+            user_id=user.id,
+            dialogue_id=dialogue_id,
+            topic_id=topic_id,
+            text=synthetic_prompt,
+        )
+        return TopicSwitchResult(
+            "switched",
+            topic=topic,
+            restored=restored,
+            memory_mode=memory_mode,
+            welcome_shown=welcome_shown,
+            dialogue_id=dialogue_id,
+            topic_id=topic_id,
+            navigation_message_id=nav_msg.id,
+            synthetic_prompt=synthetic_prompt,
+        )
+    return TopicSwitchResult("inaccessible")
+
+
 async def _perform_telegram_topic_switch(user_id: int, topic_id: int) -> TopicSwitchResult:
     async with user_locks.setdefault(user_id, asyncio.Lock()):
         async with async_session_maker() as session:
             user = await session.get(User, user_id)
-            topic = await session.get(Topic, topic_id)
-            if not is_topic_accessible(topic, user, user_id):
-                return TopicSwitchResult("inaccessible")
-            locale = await resolve_user_effective_locale(session, user or user_id)
-            if not translate(f"topic.{topic.id}.name", locale, fallback=topic.name, source=topic.name or ""):
-                return TopicSwitchResult("inaccessible")
-
-            if user and user.current_topic_id == topic_id:
-                return TopicSwitchResult("already_current", topic=topic, dialogue_id=user.current_dialogue_id, topic_id=topic_id)
-
-            if user:
-                ai_config = await session.get(AIConfig, 1)
-                memory_mode = get_memory_mode(ai_config) if ai_config else MEMORY_MODE_RESET
-                restored = await _apply_topic_switch(session, user, topic_id, memory_mode)
-                user.current_topic_id = topic_id
-                dialogue_id = user.current_dialogue_id
-                welcome_shown = await resolve_topic_entry_state(session, user.id, dialogue_id, topic_id)
-
-                from system_events import (
-                    build_topic_auto_start_system_message,
-                    build_topic_resume_system_message,
-                    record_navigation_system_event,
-                )
-                synthetic_prompt = (
-                    build_topic_resume_system_message(topic.name)
-                    if welcome_shown
-                    else build_topic_auto_start_system_message(topic.name)
-                )
-                nav_msg = await record_navigation_system_event(
-                    session,
-                    user_id=user.id,
-                    dialogue_id=dialogue_id,
-                    topic_id=topic_id,
-                    text=synthetic_prompt,
-                )
+            res = await _perform_telegram_topic_switch_in_session(session, user, user_id, topic_id)
+            if res.status == "switched":
                 await session.commit()
-                return TopicSwitchResult(
-                    "switched",
-                    topic=topic,
-                    restored=restored,
-                    memory_mode=memory_mode,
-                    welcome_shown=welcome_shown,
-                    dialogue_id=dialogue_id,
-                    topic_id=topic_id,
-                    navigation_message_id=nav_msg.id,
-                    synthetic_prompt=synthetic_prompt,
+            return res
+
+
+@dataclass(frozen=True)
+class _TelegramTurnCommitOutcome:
+    scope_current: bool
+    switch_action: str = "none"  # 'none', 'switched_to_topic', 'switched_to_main', 'inaccessible', 'noop'
+    topic_switch_result: TopicSwitchResult | None = None
+    main_dialogue_id: int | None = None
+    main_navigation_message_id: int | None = None
+    next_chain: AutoNavigationChain | None = None
+    card_message_id: int | None = None
+
+
+async def _can_execute_telegram_ai_topic_switch(
+    user_id: int,
+    source_topic_id: int | None,
+    directive: TopicSwitchDirective | None,
+    auto_nav_chain: AutoNavigationChain,
+) -> bool:
+    if directive is None:
+        return False
+    if auto_nav_chain.check_transition(source_topic_id, directive) != "allowed":
+        return False
+    if directive.target_kind == "main":
+        return source_topic_id is not None
+    if directive.topic_id is None:
+        return False
+    async with async_session_maker() as session:
+        user = await session.get(User, user_id)
+        topic = await session.get(Topic, directive.topic_id)
+        if not user or not topic or not getattr(topic, "name", None) or not str(topic.name).strip():
+            return False
+        if not is_topic_accessible(topic, user, user_id):
+            return False
+        locale = await resolve_user_effective_locale(session, user)
+        return bool(translate(f"topic.{topic.id}.name", locale, fallback=topic.name, source=topic.name or ""))
+
+
+async def _commit_telegram_turn_and_prepare_switch(
+    *,
+    user_id: int,
+    turn_snapshot: AITurnScopeSnapshot | None,
+    pending_user_message: tuple[str | None, str | None] | None,
+    assistant_content: str | None,
+    assistant_ai_context: str | None,
+    drawn_cards_info: list[str] | None,
+    directive: TopicSwitchDirective | None,
+    auto_nav_chain: AutoNavigationChain,
+    suppress_empty_assistant: bool = False,
+) -> _TelegramTurnCommitOutcome:
+    """Atomically verify ABA turn freshness, persist source turn history, and commit canonical topic switch."""
+    async with user_locks.setdefault(user_id, asyncio.Lock()):
+        async with async_session_maker() as session:
+            user = await session.get(User, user_id)
+            if turn_snapshot is not None:
+                if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
+                    return _TelegramTurnCommitOutcome(scope_current=False)
+
+            if user is None:
+                return _TelegramTurnCommitOutcome(scope_current=(turn_snapshot is None))
+
+            source_dialogue_id = (
+                turn_snapshot.dialogue_id
+                if turn_snapshot is not None and turn_snapshot.dialogue_id is not None
+                else user.current_dialogue_id
+            )
+            source_topic_id = (
+                turn_snapshot.topic_id
+                if turn_snapshot is not None
+                else user.current_topic_id
+            )
+
+            if pending_user_message is not None and pending_user_message[0] is not None:
+                session.add(
+                    DBMessage(
+                        user_id=user.id,
+                        role="user",
+                        content=pending_user_message[0],
+                        ai_context_content=pending_user_message[1],
+                        dialogue_id=source_dialogue_id,
+                        topic_id=source_topic_id,
+                    )
                 )
-            return TopicSwitchResult("inaccessible")
+
+            should_persist_assistant = assistant_content is not None and (
+                bool(assistant_content.strip()) or not suppress_empty_assistant
+            )
+            if should_persist_assistant:
+                session.add(
+                    DBMessage(
+                        user_id=user.id,
+                        role="assistant",
+                        content=assistant_content,
+                        ai_context_content=assistant_ai_context,
+                        dialogue_id=source_dialogue_id,
+                        topic_id=source_topic_id,
+                    )
+                )
+
+            card_msg_id: int | None = None
+            card_db_msg = None
+            if drawn_cards_info:
+                cards_text = "; ".join(drawn_cards_info)
+                card_system_msg = f"[СИСТЕМА: Случайно выпала карта: {cards_text}. Дай интерпретацию этой карты.]"
+                card_db_msg = DBMessage(
+                    user_id=user.id,
+                    role="user",
+                    content=card_system_msg,
+                    dialogue_id=source_dialogue_id,
+                    topic_id=source_topic_id,
+                )
+                session.add(card_db_msg)
+
+            if hasattr(session, "flush"):
+                res_flush = session.flush()
+                if inspect.isawaitable(res_flush):
+                    await res_flush
+            if card_db_msg is not None:
+                card_msg_id = getattr(card_db_msg, "id", None)
+
+            if directive is None:
+                await session.commit()
+                return _TelegramTurnCommitOutcome(scope_current=True, card_message_id=card_msg_id)
+
+            transition_status = auto_nav_chain.check_transition(source_topic_id, directive)
+            if transition_status != "allowed":
+                if transition_status in ("cycle_detected", "resource_limit_exceeded"):
+                    log.warning(
+                        "Suppressed Telegram AI SWITCH_TOPIC (%s) user_id=%s target=%s chain=%s",
+                        transition_status,
+                        user_id,
+                        directive.raw_directive,
+                        auto_nav_chain,
+                    )
+                await session.commit()
+                return _TelegramTurnCommitOutcome(
+                    scope_current=True,
+                    switch_action="noop",
+                    card_message_id=card_msg_id,
+                )
+
+            next_chain = auto_nav_chain.advance(source_topic_id, directive)
+            if directive.target_kind == "main":
+                if user.current_topic_id is None:
+                    await session.commit()
+                    return _TelegramTurnCommitOutcome(
+                        scope_current=True,
+                        switch_action="noop",
+                        card_message_id=card_msg_id,
+                    )
+                main_d_id, main_nav_id = await _transition_to_main_in_session(session, user)
+                await session.commit()
+                return _TelegramTurnCommitOutcome(
+                    scope_current=True,
+                    switch_action="switched_to_main",
+                    main_dialogue_id=main_d_id,
+                    main_navigation_message_id=main_nav_id,
+                    next_chain=next_chain,
+                    card_message_id=card_msg_id,
+                )
+
+            assert directive.topic_id is not None
+            switch_res = await _perform_telegram_topic_switch_in_session(
+                session,
+                user,
+                user_id,
+                directive.topic_id,
+            )
+            if switch_res.status != "switched":
+                if switch_res.status == "inaccessible":
+                    log.warning(
+                        "Ignored Telegram AI SWITCH_TOPIC to inaccessible topic_id=%s for user_id=%s",
+                        directive.topic_id,
+                        user_id,
+                    )
+                await session.commit()
+                return _TelegramTurnCommitOutcome(
+                    scope_current=True,
+                    switch_action=switch_res.status,
+                    topic_switch_result=switch_res,
+                    card_message_id=card_msg_id,
+                )
+
+            await session.commit()
+            return _TelegramTurnCommitOutcome(
+                scope_current=True,
+                switch_action="switched_to_topic",
+                topic_switch_result=switch_res,
+                next_chain=next_chain,
+                card_message_id=card_msg_id,
+            )
+
+
+async def _complete_telegram_prepared_switch(
+    *,
+    user_id: int,
+    chat_id: int,
+    bot: Bot,
+    state: FSMContext | None,
+    outcome: _TelegramTurnCommitOutcome,
+) -> None:
+    if not outcome.scope_current:
+        return
+    if outcome.switch_action == "switched_to_topic" and outcome.topic_switch_result is not None:
+        await _complete_telegram_topic_entry(
+            user_id=user_id,
+            chat_id=chat_id,
+            switch_res=outcome.topic_switch_result,
+            bot=bot,
+            state=state,
+            message=None,
+            initiated_by_ai=True,
+            auto_nav_chain=outcome.next_chain,
+        )
+    elif outcome.switch_action == "switched_to_main" and outcome.main_dialogue_id is not None:
+        await _complete_telegram_main_continuation(
+            user_id,
+            outcome.main_dialogue_id,
+            bot,
+            state,
+            navigation_message_id=outcome.main_navigation_message_id,
+            auto_nav_chain=outcome.next_chain,
+        )
 
 
 def _localized_disclaimer_text(content: dict, locale: str) -> str:
@@ -13908,11 +14430,16 @@ async def _complete_telegram_topic_entry(
     chat_id: int,
     switch_res: TopicSwitchResult,
     bot: Bot,
-    state: FSMContext,
+    state: FSMContext | None,
     message: Message | None = None,
+    *,
+    initiated_by_ai: bool = False,
+    auto_nav_chain: AutoNavigationChain | None = None,
 ) -> None:
     locale = await _get_user_locale(user_id)
     if switch_res.status == "inaccessible":
+        if initiated_by_ai:
+            return
         if message and hasattr(message, "answer"):
             try:
                 await message.answer(
@@ -13943,6 +14470,8 @@ async def _complete_telegram_topic_entry(
         return
 
     if switch_res.status == "already_current":
+        if initiated_by_ai:
+            return
         topic_name = switch_res.topic.name if (switch_res.topic and getattr(switch_res.topic, "name", None)) else ""
         new_dialogue = translate("ui.button.new_dialogue", locale, fallback="🗑️ Новый диалог")
         if topic_name:
@@ -13984,7 +14513,9 @@ async def _complete_telegram_topic_entry(
         answer=lambda text, **kw: bot.send_message(chat_id, text, **kw),
     )
 
-    if await _request_profile_onboarding_if_needed(
+    chain_resume = auto_nav_chain.to_resume_dict() if auto_nav_chain is not None else {}
+
+    if state is not None and await _request_profile_onboarding_if_needed(
         context_msg,
         state,
         user,
@@ -13995,6 +14526,7 @@ async def _complete_telegram_topic_entry(
         topic_intro_restored=switch_res.restored,
         topic_intro_memory_mode=switch_res.memory_mode,
         topic_intro_navigation_message_id=switch_res.navigation_message_id,
+        auto_nav_chain=auto_nav_chain,
     ):
         return
 
@@ -14008,13 +14540,15 @@ async def _complete_telegram_topic_entry(
             if not user.accepted_disclaimer:
                 disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
                 if disclaimer_content.get('is_visible', True):
-                    await state.set_state(UserStates.awaiting_disclaimer_acceptance)
-                    await state.update_data(
-                        pending_auto_start_topic_id=int(switch_res.topic_id),
-                        pending_auto_start_dialogue_id=switch_res.dialogue_id,
-                        pending_auto_start_kind="first_entry",
-                        pending_auto_start_message_id=switch_res.navigation_message_id,
-                    )
+                    if state is not None:
+                        await state.set_state(UserStates.awaiting_disclaimer_acceptance)
+                        await state.update_data(
+                            pending_auto_start_topic_id=int(switch_res.topic_id),
+                            pending_auto_start_dialogue_id=switch_res.dialogue_id,
+                            pending_auto_start_kind="first_entry",
+                            pending_auto_start_message_id=switch_res.navigation_message_id,
+                            **chain_resume,
+                        )
                     text_to_send = _localized_disclaimer_text(disclaimer_content, locale)
                     await bot.send_message(chat_id, text_to_send, reply_markup=kb.confirm_disclaimer_keyboard(locale))
                     return
@@ -14030,18 +14564,21 @@ async def _complete_telegram_topic_entry(
             await _start_telegram_topic_auto_start(
                 user_id, bot, state, switch_res.topic, switch_res.dialogue_id,
                 navigation_message_id=switch_res.navigation_message_id,
+                auto_nav_chain=auto_nav_chain,
             )
     else:
         if not user.accepted_disclaimer:
             disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
             if disclaimer_content.get('is_visible', True):
-                await state.set_state(UserStates.awaiting_disclaimer_acceptance)
-                await state.update_data(
-                    pending_auto_start_topic_id=int(switch_res.topic_id),
-                    pending_auto_start_dialogue_id=switch_res.dialogue_id,
-                    pending_auto_start_kind="resume",
-                    pending_auto_start_message_id=switch_res.navigation_message_id,
-                )
+                if state is not None:
+                    await state.set_state(UserStates.awaiting_disclaimer_acceptance)
+                    await state.update_data(
+                        pending_auto_start_topic_id=int(switch_res.topic_id),
+                        pending_auto_start_dialogue_id=switch_res.dialogue_id,
+                        pending_auto_start_kind="resume",
+                        pending_auto_start_message_id=switch_res.navigation_message_id,
+                        **chain_resume,
+                    )
                 text_to_send = _localized_disclaimer_text(disclaimer_content, locale)
                 await bot.send_message(chat_id, text_to_send, reply_markup=kb.confirm_disclaimer_keyboard(locale))
                 return
@@ -14075,6 +14612,7 @@ async def _complete_telegram_topic_entry(
         await _start_telegram_hidden_kickoff(
             user_id, bot, state, synthetic_prompt, switch_res.dialogue_id, switch_res.topic_id,
             navigation_message_id=switch_res.navigation_message_id,
+            auto_nav_chain=auto_nav_chain,
         )
 
 
@@ -14201,6 +14739,7 @@ async def _send_pending_topic_intro(data: dict, bot: Bot, chat_id: int, state: F
             await s_mark.commit()
 
         if topic and getattr(topic, "auto_start_dialogue", False):
+            resumed_chain = AutoNavigationChain.from_resume_dict(data, fallback_topic_id=int(topic_id))
             if user and not user.accepted_disclaimer:
                 disclaimer_content = await get_content_from_db("disclaimer", user_id=chat_id)
                 if disclaimer_content.get('is_visible', True):
@@ -14211,6 +14750,7 @@ async def _send_pending_topic_intro(data: dict, bot: Bot, chat_id: int, state: F
                             pending_auto_start_dialogue_id=user.current_dialogue_id,
                             pending_auto_start_kind="first_entry",
                             pending_auto_start_message_id=data.get("topic_intro_navigation_message_id"),
+                            **resumed_chain.to_resume_dict(),
                         )
                     text_to_send = _localized_disclaimer_text(
                         disclaimer_content,
@@ -14235,8 +14775,10 @@ async def _send_pending_topic_intro(data: dict, bot: Bot, chat_id: int, state: F
             await _start_telegram_topic_auto_start(
                 chat_id, bot, state, topic, user.current_dialogue_id,
                 navigation_message_id=data.get("topic_intro_navigation_message_id"),
+                auto_nav_chain=resumed_chain,
             )
     else:
+        resumed_chain = AutoNavigationChain.from_resume_dict(data, fallback_topic_id=int(topic_id))
         if user and not user.accepted_disclaimer:
             disclaimer_content = await get_content_from_db("disclaimer", user_id=chat_id)
             if disclaimer_content.get('is_visible', True):
@@ -14247,6 +14789,7 @@ async def _send_pending_topic_intro(data: dict, bot: Bot, chat_id: int, state: F
                         pending_auto_start_dialogue_id=user.current_dialogue_id,
                         pending_auto_start_kind="resume",
                         pending_auto_start_message_id=data.get("topic_intro_navigation_message_id"),
+                        **resumed_chain.to_resume_dict(),
                     )
                 text_to_send = _localized_disclaimer_text(
                     disclaimer_content,
@@ -14300,6 +14843,7 @@ async def _send_pending_topic_intro(data: dict, bot: Bot, chat_id: int, state: F
         await _start_telegram_hidden_kickoff(
             chat_id, bot, state, synthetic_prompt, user.current_dialogue_id, int(topic_id),
             navigation_message_id=nav_msg_id,
+            auto_nav_chain=resumed_chain,
         )
 
     return True
@@ -14451,6 +14995,7 @@ async def _request_profile_onboarding_if_needed(
     topic_intro_restored: bool = False,
     topic_intro_memory_mode: str = MEMORY_MODE_RESET,
     topic_intro_navigation_message_id: int | None = None,
+    auto_nav_chain: AutoNavigationChain | None = None,
     resume_start: bool = False,
     resume_start_args: str | None = None,
     resume_start_new_user: bool = False,
@@ -14522,6 +15067,7 @@ async def _request_profile_onboarding_if_needed(
             "topic_intro_restored": topic_intro_restored,
             "topic_intro_memory_mode": topic_intro_memory_mode,
             "topic_intro_navigation_message_id": topic_intro_navigation_message_id,
+            **(auto_nav_chain.to_resume_dict() if auto_nav_chain is not None else {}),
         })
 
     await state.update_data(**state_data)
@@ -14625,7 +15171,8 @@ async def process_topic_selection(callback: CallbackQuery, state: FSMContext, bo
     )
 
 
-async def _transition_to_main_db_locked(session: AsyncSession, user: User) -> tuple[int, int | None]:
+async def _transition_to_main_in_session(session: AsyncSession, user: User) -> tuple[int, int | None]:
+    """Shared canonical DB state transition to main dialogue inside an open session (without committing)."""
     ai_config = await session.get(AIConfig, 1)
     memory_mode = get_memory_mode(ai_config) if ai_config else MEMORY_MODE_RESET
     await _apply_topic_switch(session, user, 0, memory_mode)
@@ -14641,8 +15188,13 @@ async def _transition_to_main_db_locked(session: AsyncSession, user: User) -> tu
         topic_id=None,
         text=synthetic_prompt,
     )
-    await session.commit()
     return dialogue_id, (nav_msg.id if nav_msg else None)
+
+
+async def _transition_to_main_db_locked(session: AsyncSession, user: User) -> tuple[int, int | None]:
+    dialogue_id, nav_msg_id = await _transition_to_main_in_session(session, user)
+    await session.commit()
+    return dialogue_id, nav_msg_id
 
 
 async def _complete_telegram_main_continuation(
@@ -14651,6 +15203,8 @@ async def _complete_telegram_main_continuation(
     bot: Bot,
     state: FSMContext | None = None,
     navigation_message_id: int | None = None,
+    *,
+    auto_nav_chain: AutoNavigationChain | None = None,
 ) -> None:
     async with async_session_maker() as session_acc:
         user = await session_acc.get(User, user_id)
@@ -14670,6 +15224,8 @@ async def _complete_telegram_main_continuation(
         ),
     )
 
+    chain_resume = auto_nav_chain.to_resume_dict() if auto_nav_chain is not None else {}
+
     if not accepted_disclaimer:
         async with async_session_maker() as session_acc:
             disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
@@ -14681,6 +15237,7 @@ async def _complete_telegram_main_continuation(
                         pending_auto_start_dialogue_id=dialogue_id,
                         pending_auto_start_kind="main_resume",
                         pending_auto_start_message_id=navigation_message_id,
+                        **chain_resume,
                     )
                 text_to_send_disc = _localized_disclaimer_text(disclaimer_content, locale)
                 await bot.send_message(
@@ -14713,6 +15270,7 @@ async def _complete_telegram_main_continuation(
     await _start_telegram_hidden_kickoff(
         user_id, bot, state, synthetic_prompt, dialogue_id, None,
         navigation_message_id=navigation_message_id,
+        auto_nav_chain=auto_nav_chain,
     )
 
 
@@ -14977,11 +15535,14 @@ async def topic_editor_router(callback: CallbackQuery, state: FSMContext):
 
         safe_prompt_text = html.escape(prompt_text) if topic.system_prompt else prompt_text
 
-        if len(safe_prompt_text) > 3500:
-            safe_prompt_text = safe_prompt_text[:3500] + "\n\n[...] (Промпт слишком длинный)"
+        if len(safe_prompt_text) > 3200:
+            safe_prompt_text = safe_prompt_text[:3200] + "\n\n[...] (Промпт слишком длинный)"
 
         await callback.message.edit_text(
             f"<b>Текущий промпт:</b>\n{safe_prompt_text}\n\n"
+            f"💡 <b>Автоматический переход из ответа ИИ</b> (отдельной строкой):\n"
+            f"• В эту тему: <code>[SWITCH_TOPIC: {topic_id}]</code>\n"
+            f"• В основной диалог: <code>[SWITCH_TOPIC: MAIN]</code>\n\n"
             f"Отправьте новый текст или .txt/.md файл.",
             reply_markup=kb.topic_prompt_keyboard(topic_id, page=topic_page)
         )
@@ -21410,7 +21971,10 @@ async def _show_edit_topic_menu(bot: Bot, chat_id: int, message_id: int, topic_i
 
     text = (
         f"Редактирование темы: <b>{html.escape(topic.name)}</b>\n\n"
-        f"<b>ID темы:</b> <code>{topic.id}</code>\n"
+        f"<b>ID темы:</b> <code>{topic.id}</code>\n\n"
+        f"<b>Автоматический переход:</b>\n"
+        f"<code>[SWITCH_TOPIC: {topic.id}]</code>\n"
+        f"<i>Возврат в основной диалог из ответа ИИ:</i> <code>[SWITCH_TOPIC: MAIN]</code>\n"
         f"<b>Ссылка:</b> <code>https://t.me/{(await bot.get_me()).username}?start=topic_{topic.id}</code>\n\n"
         f"<b>Статус:</b> {active_status}\n"
         f"<b>Видимость:</b> {admin_only_status}\n"
@@ -23929,6 +24493,7 @@ async def finish_test_generation(
             fallback="Интерпретация результата сейчас недоступна. Попробуйте открыть результат позже.",
         )
 
+    interpretation_text = strip_topic_switch_directives(interpretation_text)
     visible_interpretation, interpretation_buttons = extract_response_buttons(interpretation_text)
     html_story = markdown_to_html(visible_interpretation or ("Выберите действие:" if interpretation_buttons else ""))
 
@@ -24140,7 +24705,9 @@ async def show_test_results(callback: CallbackQuery, state: FSMContext):
 
     interpretation_response = await get_ai_response_direct(user_id, system_instruction, user_prompt_data)
 
-    interpretation_response = interpretation_response.replace("{user_name}", user_name)
+    interpretation_response = strip_topic_switch_directives(
+        interpretation_response.replace("{user_name}", user_name)
+    )
     visible_interpretation, interpretation_buttons = extract_response_buttons(interpretation_response)
     presentation = await _prepare_telegram_response_buttons(user_id, interpretation_buttons)
     interpretation_text_markup = _telegram_response_text_markup(presentation)
@@ -25629,9 +26196,11 @@ async def admin_general_settings(
         f"Режим текста: <b>{'единый для всех языков и вариантов обращения' if processing_text_explicit else 'по языку и обращению'}</b>\n"
         "Действующий текст: "
     )
+    reset_topic_on_start = bool(getattr(config, "reset_topic_on_start", False))
     text_suffix = (
         "\nНе влияет на выбор модели и саму генерацию.\n"
-        f"Обращение: <b>{addressing_style_label(addressing_style)}</b>"
+        f"Обращение: <b>{addressing_style_label(addressing_style)}</b>\n"
+        f"Возврат в основной диалог по /start: <b>{'ВКЛ' if reset_topic_on_start else 'ВЫКЛ'}</b>"
     )
     processing_text_display = await _effective_ai_processing_message_html(
         config,
@@ -26507,6 +27076,27 @@ async def admin_general_toggle_profile_field(callback: CallbackQuery):
         await session.commit()
 
     await admin_general_settings(callback)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_general_toggle_reset_topic_on_start")
+async def admin_general_toggle_reset_topic_on_start(callback: CallbackQuery, state: FSMContext | None = None):
+    if getattr(callback, "from_user", None) is not None and not await is_admin(callback.from_user.id):
+        await callback.answer("Недостаточно прав.", show_alert=True)
+        return
+    async with async_session_maker() as session:
+        config = await session.get(BotGeneralConfig, 1)
+        if not config:
+            config = BotGeneralConfig(id=1, reset_topic_on_start=True)
+            session.add(config)
+        else:
+            config.reset_topic_on_start = not bool(getattr(config, "reset_topic_on_start", False))
+        if hasattr(session, "get_bind"):
+            await commit_readiness_critical_mutation(session)
+        else:
+            await session.commit()
+
+    await admin_general_settings(callback, state)
     await callback.answer()
 
 
@@ -28048,6 +28638,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             except Exception as settle_err:
                 log.debug("settle_pending_receipts_on_user_message error ignored in handle_photo_message: %s", settle_err)
 
+        turn_snapshot: AITurnScopeSnapshot | None = None
         async with async_session_maker() as session:
             user_photo_msg = DBMessage(
                 user_id=user_id,
@@ -28059,6 +28650,16 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             session.add(user_photo_msg)
             await session.commit()
             photo_msg_id = user_photo_msg.id
+            snap_user = await session.get(User, user_id)
+            if snap_user is not None:
+                turn_snapshot = await capture_ai_turn_scope_snapshot(
+                    session,
+                    snap_user,
+                    expected_dialogue_id=current_dialogue_id,
+                    expected_topic_id=current_topic_id,
+                    use_expected_topic=True,
+                )
+        auto_nav_chain = AutoNavigationChain.from_user_turn(current_topic_id)
 
         # =========================================================================
         # External Preparation: download photo, start typing indicator
@@ -28090,10 +28691,10 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             if not user:
                 raise AIServiceError(f"User {user_id} not found")
 
-            # Stale scope guard: if scope changed between Transaction A commit and now, abort
-            if user.current_dialogue_id != current_dialogue_id or user.current_topic_id != current_topic_id:
+            # Stale scope guard: if scope/navigation epoch changed between Transaction A commit and now, abort
+            if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
                 logging.warning(
-                    "Scope changed for user %s before photo outbound (dialogue %s != %s, topic %s != %s)",
+                    "Scope/ABA changed for user %s before photo outbound (dialogue %s != %s, topic %s != %s)",
                     user_id, current_dialogue_id, user.current_dialogue_id, current_topic_id, user.current_topic_id
                 )
                 if processing_msg:
@@ -28311,10 +28912,40 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                     state=state,
                 )
             return
-        edit_prompt, clean_text = _extract_ai_directive_payload(visible_text, "EDIT_IMG")
+        switch_extraction = extract_topic_switch_directive(visible_text)
+        effective_switch_directive = switch_extraction.directive
+        if switch_extraction.conflict_reason:
+            logging.warning(
+                "Suppressed invalid/conflicting SWITCH_TOPIC (%s) in photo handler user_id=%s",
+                switch_extraction.conflict_reason,
+                user_id,
+            )
+        cleaned_analysis_context = strip_topic_switch_directives(analysis_result)
+        if switch_extraction.had_switch_directive and not cleaned_analysis_context.strip():
+            cleaned_analysis_context = None
+
+        edit_prompt, clean_text = _extract_ai_directive_payload(switch_extraction.clean_text, "EDIT_IMG")
         gen_prompt, clean_text = _extract_ai_directive_payload(clean_text, "GEN_IMG")
+        if switch_extraction.had_switch_directive and (edit_prompt or gen_prompt):
+            logging.warning("Suppressed conflicting EDIT_IMG/GEN_IMG and SWITCH_TOPIC in photo handler user_id=%s", user_id)
+            edit_prompt = None
+            gen_prompt = None
+            effective_switch_directive = None
 
         clean_text, button_rows = extract_response_buttons(clean_text)
+        if switch_extraction.had_switch_directive and has_conflicting_navigation_buttons(button_rows):
+            effective_switch_directive = None
+        will_switch_topic = await _can_execute_telegram_ai_topic_switch(
+            user_id,
+            current_topic_id,
+            effective_switch_directive,
+            auto_nav_chain,
+        )
+        if will_switch_topic:
+            button_rows = filter_url_buttons_only(button_rows)
+        else:
+            effective_switch_directive = None
+
         presentation = await _prepare_telegram_response_buttons(user_id, button_rows)
         response_text_markup = _telegram_response_text_markup(presentation)
 
@@ -28330,12 +28961,12 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             )
             processing_msg = None
 
-        # Step A: Immediate fresh scope check after provider and before first visible response
+        # Step A: Immediate fresh ABA-safe scope check after provider and before first visible response
         async with async_session_maker() as session:
             user = await session.get(User, user_id)
-            if not user or user.current_dialogue_id != current_dialogue_id or user.current_topic_id != current_topic_id:
+            if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
                 logging.warning(
-                    "Scope changed for user %s during inference (expected %s/%s, got %s/%s). Skipping assistant output.",
+                    "Scope/ABA changed for user %s during inference (expected %s/%s, got %s/%s). Skipping assistant output.",
                     user_id, current_dialogue_id, current_topic_id,
                     getattr(user, "current_dialogue_id", None), getattr(user, "current_topic_id", None)
                 )
@@ -28484,26 +29115,32 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                 finally:
                     upload_task.cancel()
 
-        # Step D: Fresh scope verification immediately before assistant DB persistence
-        async with async_session_maker() as session:
-            user = await session.get(User, user_id)
-            if not user or user.current_dialogue_id != current_dialogue_id or user.current_topic_id != current_topic_id:
-                logging.warning(
-                    "Scope changed for user %s before assistant photo message persistence (expected %s/%s, got %s/%s). Skipping assistant DB message.",
-                    user_id, current_dialogue_id, current_topic_id,
-                    getattr(user, "current_dialogue_id", None), getattr(user, "current_topic_id", None)
-                )
-                return
-
-            session.add(DBMessage(
+        # Step D: Atomic ABA-safe verification, assistant DB persistence, and canonical topic switch
+        commit_outcome = await _commit_telegram_turn_and_prepare_switch(
+            user_id=user_id,
+            turn_snapshot=turn_snapshot,
+            pending_user_message=None,
+            assistant_content=switch_extraction.clean_text if switch_extraction.had_switch_directive else visible_text,
+            assistant_ai_context=cleaned_analysis_context,
+            drawn_cards_info=None,
+            directive=effective_switch_directive,
+            auto_nav_chain=auto_nav_chain,
+            suppress_empty_assistant=switch_extraction.had_switch_directive,
+        )
+        if not commit_outcome.scope_current:
+            logging.warning(
+                "Scope/ABA changed for user %s before assistant photo message persistence. Skipping.",
+                user_id,
+            )
+            return
+        if commit_outcome.switch_action in ("switched_to_topic", "switched_to_main"):
+            await _complete_telegram_prepared_switch(
                 user_id=user_id,
-                role='assistant',
-                content=visible_text,
-                ai_context_content=analysis_result,
-                dialogue_id=current_dialogue_id,
-                topic_id=current_topic_id,
-            ))
-            await session.commit()
+                chat_id=message.chat.id,
+                bot=bot,
+                state=state,
+                outcome=commit_outcome,
+            )
 
 
     except ImageGeometryError as exc:
