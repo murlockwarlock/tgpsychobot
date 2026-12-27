@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import selectinload
 
 from ..ai import AIServiceError, generate_image, get_ai_response, edit_image
@@ -1182,6 +1183,22 @@ async def _commit_max_ai_turn_and_prepare_switch(
     """Atomically verify ABA turn freshness, persist assistant history in source scope, and commit topic switch."""
     from .topics import perform_max_topic_switch_in_session, transition_max_user_to_main_in_session
 
+    cleaned_assistant = (assistant_text or "").strip()
+    if directive is None:
+        if turn_snapshot is not None:
+            async with async_session_maker() as session:
+                if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
+                    return _MaxTurnCommitOutcome(scope_current=False)
+        if cleaned_assistant:
+            await save_ai_message(
+                user_id,
+                cleaned_assistant,
+                dialogue_id=turn_snapshot.dialogue_id if turn_snapshot is not None else None,
+                topic_id=turn_snapshot.topic_id if turn_snapshot is not None else None,
+                require_current_scope=bool(turn_snapshot is not None),
+            )
+        return _MaxTurnCommitOutcome(scope_current=True)
+
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
         if not user:
@@ -1200,7 +1217,6 @@ async def _commit_max_ai_turn_and_prepare_switch(
             else user.current_topic_id
         )
 
-        cleaned_assistant = (assistant_text or "").strip()
         if cleaned_assistant:
             session.add(
                 DBMessage(
@@ -1212,10 +1228,6 @@ async def _commit_max_ai_turn_and_prepare_switch(
                 )
             )
             await session.flush()
-
-        if directive is None:
-            await session.commit()
-            return _MaxTurnCommitOutcome(scope_current=True)
 
         transition_status = auto_nav_chain.check_transition(source_topic_id, directive)
         if transition_status != "allowed":
@@ -2955,15 +2967,18 @@ async def run_ai_dialogue_with_image(
     user_msg_id = getattr(user_msg, "id", None) if user_msg else None
     request_dialogue_id = getattr(user_msg, 'dialogue_id', None)
     request_topic_id = getattr(user_msg, 'topic_id', None)
-    async with async_session_maker() as session:
-        snap_user = await session.get(User, user_id)
-        turn_snapshot = await capture_ai_turn_scope_snapshot(
-            session,
-            snap_user,
-            expected_dialogue_id=request_dialogue_id,
-            expected_topic_id=request_topic_id,
-            use_expected_topic=(snap_user is not None),
-        )
+    try:
+        async with async_session_maker() as session:
+            snap_user = await session.get(User, user_id)
+            turn_snapshot = await capture_ai_turn_scope_snapshot(
+                session,
+                snap_user,
+                expected_dialogue_id=request_dialogue_id,
+                expected_topic_id=request_topic_id,
+                use_expected_topic=(snap_user is not None),
+            )
+    except OperationalError:
+        turn_snapshot = None
     auto_nav_chain = AutoNavigationChain.from_user_turn(request_topic_id)
     thinking = await client.send_message(
         chat_id=chat_id,
@@ -2992,18 +3007,19 @@ async def run_ai_dialogue_with_image(
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ при анализе изображения")
 
-        async with async_session_maker() as session:
-            if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
-                if thinking_message_id:
-                    schedule_max_message_cleanup(
-                        client,
-                        thinking_message_id,
-                        user_id=user_id,
-                        chat_id=chat_id,
-                        context="run_ai_dialogue_with_image.stale_scope",
-                    )
-                    thinking_message_id = None
-                return
+        if turn_snapshot is not None:
+            async with async_session_maker() as session:
+                if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
+                    if thinking_message_id:
+                        schedule_max_message_cleanup(
+                            client,
+                            thinking_message_id,
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            context="run_ai_dialogue_with_image.stale_scope",
+                        )
+                        thinking_message_id = None
+                    return
 
         eff_source_mid = source_message_id if source_message_id is not None else current_source_message_id.get()
         media_delivery = await _deliver_media_edit(
