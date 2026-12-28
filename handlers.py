@@ -30710,7 +30710,10 @@ async def _restore_test_state_from_db(message: Message, state: FSMContext, bot: 
 
 async def _restore_navigation_gate_from_db(message: Message, state: FSMContext, bot: Bot) -> bool:
     """Defense-in-depth DB recovery if a text message arrives while MemoryStorage state is empty."""
-    current_state = state.get_state()
+    get_state = getattr(state, "get_state", None)
+    if not callable(get_state):
+        return False
+    current_state = get_state()
     if inspect.isawaitable(current_state):
         current_state = await current_state
     if current_state is not None:

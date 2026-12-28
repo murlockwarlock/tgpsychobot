@@ -3641,7 +3641,14 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
             ),
         ])
         for kb_i in range(1, 13):
-            session.add(KnowledgeBase(id=900 + kb_i, filename=f"ui_kb_{kb_i:02d}.txt", indexed_content=f"KB_{kb_i}"))
+            session.add(
+                KnowledgeBase(
+                    id=900 + kb_i,
+                    filename=f"ui_kb_{kb_i:02d}.txt",
+                    indexed_content=f"KB_{kb_i}",
+                    use_in_general_mode=False,
+                )
+            )
         # Seed `2 * PAGE_SIZE + 1` topics (31 topics -> 3 pages: 15 + 15 + 1) to test 3-page pagination boundaries & last-page clamp!
         total_topics = 2 * handlers.PAGE_SIZE + 1
         for idx in range(total_topics):
@@ -4046,11 +4053,20 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     for restore_needle in ("Сделать активной", "Только для админов:", "Убрать из меню", "Показать в списке", "Начинать диалог сразу:"):
         mx_ed = await _press_mx_ed(restore_needle)
 
-    # KB assignment subscreen with pagination (`1/2 -> ➡️ 2/2 -> ⬅️ 1/2`), toggle KB file, Back to Topic Editor!
+    # KB assignment subscreen with pagination (`1/2 -> ➡️ 2/2 -> ⬅️ 1/2`), toggle KB file ON & OFF (verifying DB!), Back to Topic Editor!
+    from sqlalchemy.orm import selectinload as _sil
+
     mx_kb_p1 = await _press_mx_ed("📚 База знаний темы")
     mx_kb_p2 = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p1, "➡️")["payload"]))
     mx_kb_p1 = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p2, "⬅️")["payload"]))
     mx_kb_p1 = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p1, "ui_kb_01.txt")["payload"]))
+    async with sessions() as session:
+        t_kb_on = await session.get(Topic, target_tid, options=[_sil(Topic.knowledge_base_files)])
+        assert [kb_item.filename for kb_item in t_kb_on.knowledge_base_files] == ["ui_kb_01.txt"]
+    mx_kb_p1 = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p1, "ui_kb_01.txt")["payload"]))
+    async with sessions() as session:
+        t_kb_off = await session.get(Topic, target_tid, options=[_sil(Topic.knowledge_base_files)])
+        assert t_kb_off.knowledge_base_files == []
     mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p1, "К теме")["payload"]))
 
     # Media library subscreen -> Back to Topic Editor!

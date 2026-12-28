@@ -733,22 +733,31 @@ async def peek_current_prompted_gate_for_user(
     platform: str,
 ) -> NavigationSnapshot | None:
     """Verify and return the active prompted ``awaiting_gate`` navigation for ``user_id`` without consuming it."""
+    stmt = (
+        select(PendingTopicNavigation)
+        .where(
+            PendingTopicNavigation.user_id == user_id,
+            PendingTopicNavigation.platform == platform,
+            PendingTopicNavigation.status == NAV_STATUS_AWAITING_GATE,
+            or_(
+                PendingTopicNavigation.gate_prompt_sent_at.is_not(None),
+                PendingTopicNavigation.gate_prompt_send_started_at.is_not(None),
+            ),
+        )
+        .order_by(PendingTopicNavigation.id.desc())
+        .limit(1)
+    )
+    # Fast read-only pre-check avoids opening a write transaction (`BEGIN IMMEDIATE` on SQLite)
+    # on ordinary chat messages when the user has no pending gate row.
+    try:
+        async with session_maker() as ro_session:
+            if await ro_session.scalar(stmt) is None:
+                return None
+    except Exception:
+        return None
+
     async def _op(session: AsyncSession, user: User) -> NavigationSnapshot | None:
         now = datetime.utcnow()
-        stmt = (
-            select(PendingTopicNavigation)
-            .where(
-                PendingTopicNavigation.user_id == user_id,
-                PendingTopicNavigation.platform == platform,
-                PendingTopicNavigation.status == NAV_STATUS_AWAITING_GATE,
-                or_(
-                    PendingTopicNavigation.gate_prompt_sent_at.is_not(None),
-                    PendingTopicNavigation.gate_prompt_send_started_at.is_not(None),
-                ),
-            )
-            .order_by(PendingTopicNavigation.id.desc())
-            .limit(1)
-        )
         row = await session.scalar(stmt)
         if row is None:
             return None
