@@ -50,9 +50,14 @@ def extract_template_directive(text):
             return None, clean
         values = {key: plain_text(value) for key, value in values.items()}
         clean = (text[:start] + text[end + tail.end():]).strip()
-        from response_buttons import extract_test_start_directive
+        from response_buttons import extract_test_start_directive, extract_topic_switch_directive
         starts_test, _ = extract_test_start_directive(clean)
-        if starts_test or re.search(r'\b(?:EDIT_IMG_MEDIA|EDIT_IMG|GEN_IMG|SHOW_IMG|RANDOM_IMG|CHOICE_IMG(?:_HIDDEN)?|SEND_AUDIO|IMG)\s*:', clean, re.I):
+        switch_extraction = extract_topic_switch_directive(clean)
+        if (
+            starts_test
+            or switch_extraction.had_switch_directive
+            or re.search(r'\b(?:EDIT_IMG_MEDIA|EDIT_IMG|GEN_IMG|SHOW_IMG|RANDOM_IMG|CHOICE_IMG(?:_HIDDEN)?|SEND_AUDIO|IMG)\s*:', clean, re.I)
+        ):
             return None, ''
         return TemplateDirective(media_ref, values), clean
     except (ValueError, TypeError, RecursionError, TemplateRenderError):

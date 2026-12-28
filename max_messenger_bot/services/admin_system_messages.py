@@ -82,21 +82,43 @@ async def show_general_settings(client: MaxApiClient, chat_id: int) -> None:
             session.add(config)
             await session.commit()
         style = await resolve_addressing_style(session, bot_scope="max")
+        reset_topic_on_start = bool(getattr(config, "reset_topic_on_start", False))
+    reset_status_text = "ВКЛ" if reset_topic_on_start else "ВЫКЛ"
+    reset_btn_status = "✅ ВКЛ" if reset_topic_on_start else "❌ ВЫКЛ"
     await client.send_message(
         chat_id=chat_id,
         text=(
             "⚙️ <b>Общие настройки</b>\n\n"
             f"Обращение: <b>{addressing_style_label(style)}</b>\n"
-            "Стиль настраивается только для этого бота."
+            "Стиль настраивается только для этого бота.\n"
+            f"Возврат в основной диалог по /start: <b>{reset_status_text}</b>"
         ),
         attachments=inline_keyboard([
             [
                 callback_button(f"Обращение: ✅ {'Ты' if style == 'informal' else 'Вы'}", "admin_general_toggle_addressing_style"),
             ],
+            [
+                callback_button(
+                    f"Возврат в основной диалог по /start: {reset_btn_status}",
+                    "admin_general_toggle_reset_topic_on_start",
+                ),
+            ],
             [callback_button("💬 Системные сообщения", "admin_system_messages")],
             [callback_button("◀️ Назад", "admin_panel")],
         ]),
     )
+
+
+async def toggle_reset_topic_on_start(client: MaxApiClient, chat_id: int) -> None:
+    async with async_session_maker() as session:
+        config = await session.get(BotGeneralConfig, 1)
+        if config is None:
+            config = BotGeneralConfig(id=1, reset_topic_on_start=True)
+            session.add(config)
+        else:
+            config.reset_topic_on_start = not bool(getattr(config, "reset_topic_on_start", False))
+        await session.commit()
+    await show_general_settings(client, chat_id)
 
 
 async def set_addressing_style(client: MaxApiClient, chat_id: int, style: str) -> None:

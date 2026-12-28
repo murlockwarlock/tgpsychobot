@@ -31,7 +31,7 @@ from database import (
 from automation_events import condition_value_matches, resolve_condition_path
 from canonical_content import canonical_markup_to_html, split_canonical_html
 from memory_mode import MEMORY_MODE_GLOBAL, get_memory_mode
-from response_buttons import ResponseButton, extract_response_buttons
+from response_buttons import ResponseButton, extract_response_buttons, strip_topic_switch_directives
 from user_metadata import extract_service_data, load_metadata
 from translation_service import refresh_translation_cache, resolve_user_effective_locale, translate
 from max_messenger_bot.identity import is_max_user_id, raw_max_user_id
@@ -490,6 +490,7 @@ async def prepare_followup_step(
             if not isinstance(text, str) or not text.strip():
                 raise FollowupStepExecutionError("AI вернул пустое догоняющее сообщение")
             visible_text, _, _ = extract_service_data(text)
+            visible_text = strip_topic_switch_directives(visible_text)
             display_text, response_button_rows = extract_response_buttons(visible_text)
             if not display_text or not display_text.strip():
                 raise FollowupStepExecutionError("AI не подготовил видимое догоняющее сообщение")
@@ -498,7 +499,7 @@ async def prepare_followup_step(
                 display_text,
                 None,
                 response_button_rows,
-                raw_text=text,
+                raw_text=strip_topic_switch_directives(text),
             )
         except FollowupStepExecutionError:
             raise

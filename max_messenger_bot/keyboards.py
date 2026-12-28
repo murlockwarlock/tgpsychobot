@@ -628,6 +628,7 @@ def reset_confirmation_keyboard(token: str, dialogue_id: int, topic_id: int | No
 def admin_topic_prompt_keyboard(topic_id: int) -> list[dict]:
     return inline_keyboard(
         [
+            [callback_button("✏️ Изменить", f"admin_topic_edit_prompt_card_{topic_id}")],
             [
                 callback_button("📥 Скачать", f"admin_topic_prompt_download_{topic_id}"),
                 callback_button("⬅️ Назад", f"admin_edit_topic_{topic_id}"),
@@ -636,8 +637,9 @@ def admin_topic_prompt_keyboard(topic_id: int) -> list[dict]:
     )
 
 
-def admin_topic_prompt_input_keyboard(topic_id: int) -> list[dict]:
-    return inline_keyboard([[callback_button("⬅️ Отмена", f"admin_topic_prompt_{topic_id}")]])
+def admin_topic_prompt_input_keyboard(topic_id: int, *, cancel_payload: str | None = None) -> list[dict]:
+    target = cancel_payload or f"admin_edit_topic_{topic_id}"
+    return inline_keyboard([[callback_button("⬅️ Отмена", target)]])
 
 
 def admin_kb_list_keyboard(entries: list, page: int, total_pages: int) -> list[dict]:

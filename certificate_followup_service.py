@@ -1438,12 +1438,14 @@ async def finalize_receipt_continuation(
     continuation_status: str,
     message_id: str | None = None,
     error: str | None = None,
+    in_tx_hook: Any = None,
 ) -> bool:
     """Fenced transition of a running continuation into a terminal Phase 3 outcome.
 
     Sets ``status='completed'`` because Phase 1 document delivery is already confirmed;
     ``continuation_status`` preserves the exact continuation outcome separately from
-    document delivery uncertainty.
+    document delivery uncertainty. If ``in_tx_hook(session, user)`` is provided, it runs
+    atomically inside the exact same ``run_user_transaction`` when finalization succeeds.
     """
     if continuation_status not in TERMINAL_CONTINUATION_STATUSES:
         raise ValueError(f"Unsupported terminal continuation_status: {continuation_status}")
@@ -1474,7 +1476,10 @@ async def finalize_receipt_continuation(
                 updated_at=now,
             )
         )
-        return (getattr(res, "rowcount", 0) or 0) > 0
+        finalized = (getattr(res, "rowcount", 0) or 0) > 0
+        if finalized and in_tx_hook is not None:
+            await in_tx_hook(session, _user)
+        return finalized
 
     return await run_user_transaction(session_maker, user_id, _op)
 
@@ -1555,21 +1560,25 @@ async def reconcile_stuck_receipts(
     now: datetime | None = None,
     legacy_stale_seconds: int = LEGACY_RECONCILE_FALLBACK_SECONDS,
     max_attempts: int = MAX_CRASH_RECOVERY_ATTEMPTS,
+    force_expire_leases: bool = False,
 ) -> int:
-    """Reconcile expired leases (never active leased rows) and legacy stuck states."""
+    """Reconcile expired leases (or dead-process leases on fresh startup) and legacy stuck states."""
     ref_now = now or datetime.utcnow()
     legacy_cutoff = ref_now - timedelta(seconds=legacy_stale_seconds)
     plat_cond = _platform_filter(platform)
-    expired_cond = or_(
-        CertificateIssuanceReceipt.lease_until <= ref_now,
-        CertificateIssuanceReceipt.lease_until.is_(None)
-        & (
-            func.coalesce(
-                CertificateIssuanceReceipt.updated_at, CertificateIssuanceReceipt.created_at
-            )
-            <= legacy_cutoff
-        ),
-    )
+    if force_expire_leases:
+        expired_cond = CertificateIssuanceReceipt.id.is_not(None)
+    else:
+        expired_cond = or_(
+            CertificateIssuanceReceipt.lease_until <= ref_now,
+            CertificateIssuanceReceipt.lease_until.is_(None)
+            & (
+                func.coalesce(
+                    CertificateIssuanceReceipt.updated_at, CertificateIssuanceReceipt.created_at
+                )
+                <= legacy_cutoff
+            ),
+        )
 
     def _where(*conds):
         return (*conds, plat_cond) if plat_cond is not None else conds

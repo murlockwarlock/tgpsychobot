@@ -335,18 +335,39 @@ class MaxBotApplication:
         *,
         grace_seconds: float | None = None,
         limit: int = 20,
+        startup: bool = False,
     ) -> int:
         from certificate_followup_service import (
             DEFAULT_RECOVERY_GRACE_SECONDS,
             find_due_pending_receipts,
             reconcile_stuck_receipts,
         )
+        from topic_navigation_recovery import (
+            NAV_STATUS_AWAITING_GATE,
+            claim_pending_navigation_for_recovery,
+            find_due_pending_navigations,
+            find_prompted_gate_navigations_batch,
+            reconcile_stuck_pending_navigations,
+        )
 
-        eff_grace = DEFAULT_RECOVERY_GRACE_SECONDS if grace_seconds is None else grace_seconds
+        eff_grace = 0.0 if startup else (DEFAULT_RECOVERY_GRACE_SECONDS if grace_seconds is None else grace_seconds)
         try:
-            await reconcile_stuck_receipts(async_session_maker, platform="max")
+            await reconcile_stuck_receipts(
+                async_session_maker,
+                platform="max",
+                force_expire_leases=startup,
+            )
         except Exception:
             max_log.exception("MAX receipt reconciliation failed")
+
+        try:
+            await reconcile_stuck_pending_navigations(
+                async_session_maker,
+                platform="max",
+                force_expire_leases=startup,
+            )
+        except Exception:
+            max_log.exception("MAX pending topic navigation reconciliation failed")
 
         try:
             items = await find_due_pending_receipts(
@@ -357,7 +378,7 @@ class MaxBotApplication:
             )
         except Exception:
             max_log.exception("Failed to query due MAX template receipts")
-            return 0
+            items = []
 
         scheduled = 0
         for item in items:
@@ -378,6 +399,80 @@ class MaxBotApplication:
                     item.receipt_id,
                     item.user_id,
                 )
+
+        if startup:
+            try:
+                gate_cursor_id = 0
+                gate_batch_size = max(1, int(limit))
+                while True:
+                    prompted_gates = await find_prompted_gate_navigations_batch(
+                        async_session_maker,
+                        platform="max",
+                        after_id=gate_cursor_id,
+                        batch_size=gate_batch_size,
+                    )
+                    if not prompted_gates:
+                        break
+                    gate_cursor_id = prompted_gates[-1].id
+                    for g_nav in prompted_gates:
+                        if g_nav.status == NAV_STATUS_AWAITING_GATE and g_nav.is_gate_prompted:
+                            verified = await claim_pending_navigation_for_recovery(
+                                async_session_maker,
+                                g_nav.id,
+                                user_id=g_nav.user_id,
+                                allow_prompted_gate=True,
+                            )
+                            if verified is not None:
+                                await common.rehydrate_max_gate_state_if_missing(self.states, verified)
+                            else:
+                                snap_st = await self.states.get(g_nav.user_id)
+                                if snap_st and snap_st.data.get("pending_navigation_id") == g_nav.id:
+                                    await self.states.clear(g_nav.user_id)
+                    if len(prompted_gates) < gate_batch_size:
+                        break
+            except Exception:
+                max_log.exception("Failed to reconcile/rehydrate MAX awaiting_gate states on startup")
+
+        due_cursor_id = 0
+        eff_batch_limit = max(1, int(limit))
+        while True:
+            try:
+                due_navs = await find_due_pending_navigations(
+                    async_session_maker,
+                    platform="max",
+                    grace_seconds=eff_grace,
+                    include_prompted_gates=False,
+                    after_id=due_cursor_id,
+                    limit=eff_batch_limit,
+                )
+            except Exception:
+                max_log.exception("Failed to query due MAX pending topic navigations")
+                due_navs = []
+
+            if not due_navs:
+                break
+            due_cursor_id = due_navs[-1].id
+
+            for nav_item in due_navs:
+                lease = single_flight.try_claim("max", nav_item.user_id)
+                if lease is None:
+                    continue
+                try:
+                    self.spawn_ai_user_task(
+                        nav_item.user_id,
+                        common.recover_max_pending_navigation(self.client, nav_item, self.states),
+                        lease,
+                    )
+                    scheduled += 1
+                except Exception:
+                    single_flight.release(lease)
+                    max_log.exception(
+                        "Failed to schedule MAX pending navigation recovery nav_id=%s user_id=%s",
+                        nav_item.id,
+                        nav_item.user_id,
+                    )
+            if not startup or len(due_navs) < eff_batch_limit:
+                break
         return scheduled
 
     async def handle_update(self, update: dict[str, Any]) -> None:
@@ -447,6 +542,12 @@ class MaxBotApplication:
                     topics_service.select_topic(self.client, chat_id, user_id, topic_id, self.states),
                     on_complete=on_topic_switch_complete,
                 )
+        if not (start_payload or "").strip():
+            return await self._spawn_message_topic_task(
+                user_id,
+                common.show_start_screen(self.client, chat_id, user_id, start_payload, self.states),
+                on_complete=on_topic_switch_complete,
+            )
         await common.show_start_screen(self.client, chat_id, user_id, start_payload, self.states)
 
     async def _followup_scope(self, user_id: int) -> tuple[int, int] | None:
@@ -780,6 +881,14 @@ class MaxBotApplication:
                     initial_prompt=state_data.get("initial_prompt"),
                     resume_data={k: v for k, v in state_data.items() if k != "initial_prompt"},
                 )
+                from topic_navigation_recovery import advance_awaiting_gate_kind_for_user
+
+                await advance_awaiting_gate_kind_for_user(
+                    async_session_maker,
+                    message.sender.user_id,
+                    platform="max",
+                    gate_kind="profile:gender",
+                )
                 return
             if state.state == "awaiting_new_name":
                 await settings_service.process_new_name(self.client, self.states, message.chat_id, message.sender.user_id, text)
@@ -787,7 +896,19 @@ class MaxBotApplication:
             if state.state == "awaiting_age":
                 snapshot = await settings_service.save_age(self.client, self.states, message.chat_id, message.sender.user_id, text)
                 if snapshot and not snapshot.get("is_settings"):
-                    await tests_service.start_test(self.client, message.chat_id, message.sender.user_id, self.states)
+                    if snapshot.get("pending_navigation_id") or snapshot.get("is_onboarding"):
+                        self.spawn_user_task(
+                            message.sender.user_id,
+                            common.resume_pending_ai_turn(
+                                self.client,
+                                message.chat_id,
+                                message.sender.user_id,
+                                snapshot,
+                                self.states,
+                            ),
+                        )
+                    else:
+                        await tests_service.start_test(self.client, message.chat_id, message.sender.user_id, self.states)
                 return
             if state.state == "test_answering":
                 await tests_service.process_text_answer(self.client, self.states, message.chat_id, message.sender.user_id, text)
@@ -1577,6 +1698,7 @@ class MaxBotApplication:
             data in {
                 "admin_general_settings",
                 "admin_general_toggle_addressing_style",
+                "admin_general_toggle_reset_topic_on_start",
                 "admin_general_set_addressing_informal",
                 "admin_general_set_addressing_formal",
                 "admin_system_messages",
@@ -1600,6 +1722,9 @@ class MaxBotApplication:
                 elif data == "admin_general_toggle_addressing_style":
                     await self.states.clear(user_id)
                     await admin_system_messages_service.toggle_addressing_style(self.client, chat_id)
+                elif data == "admin_general_toggle_reset_topic_on_start":
+                    await self.states.clear(user_id)
+                    await admin_system_messages_service.toggle_reset_topic_on_start(self.client, chat_id)
                 elif data == "admin_general_set_addressing_informal":
                     await self.states.clear(user_id)
                     await admin_system_messages_service.set_addressing_style(self.client, chat_id, "informal")
@@ -3580,6 +3705,7 @@ class MaxBotApplication:
                 )
                 return
             if data == "admin_topics":
+                await self.states.clear(user_id)
                 await admin_topics_service.list_topics(self.client, chat_id)
                 return
             if data == "admin_topics_toggle_enabled":
@@ -3608,8 +3734,25 @@ class MaxBotApplication:
                 await self.states.clear(user_id)
                 await admin_topics_service.show_topic_prompt(self.client, chat_id, int(data.rsplit("_", 1)[1]))
                 return
+            if data.startswith("admin_topic_edit_prompt_card_"):
+                await admin_topics_service.start_edit_prompt(
+                    self.client,
+                    self.states,
+                    chat_id,
+                    user_id,
+                    int(data.rsplit("_", 1)[1]),
+                    origin="prompt_card",
+                )
+                return
             if data.startswith("admin_topic_edit_prompt_"):
-                await admin_topics_service.start_edit_prompt(self.client, self.states, chat_id, user_id, int(data.rsplit("_", 1)[1]))
+                await admin_topics_service.start_edit_prompt(
+                    self.client,
+                    self.states,
+                    chat_id,
+                    user_id,
+                    int(data.rsplit("_", 1)[1]),
+                    origin="editor",
+                )
                 return
             if data.startswith("admin_topic_edit_intro_"):
                 await admin_topics_service.start_edit_intro(self.client, self.states, chat_id, user_id, int(data.rsplit("_", 1)[1]))
@@ -4511,6 +4654,10 @@ async def create_web_app() -> web.Application:
 
     async def on_startup(app: web.Application) -> None:
         common.reopen_message_cleanups()
+        try:
+            await bot_app.process_pending_certificate_continuations(grace_seconds=0.0, startup=True)
+        except Exception:
+            max_log.exception("MAX initial startup pending operations recovery failed")
         app["cert_recovery_task"] = asyncio.create_task(_cert_recovery_loop())
         if settings.use_polling:
             app["polling_task"] = asyncio.create_task(polling_loop(bot_app, client, background_tasks))
