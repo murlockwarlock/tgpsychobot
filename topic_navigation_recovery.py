@@ -15,6 +15,7 @@ Guarantees:
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -64,7 +65,29 @@ ACTIVE_NAV_STATUSES = (
 
 DEFAULT_NAV_LEASE_SECONDS = 60.0
 DEFAULT_NAV_RECOVERY_GRACE_SECONDS = 15.0
+DEFAULT_PROMPTED_GATE_BATCH_SIZE = 50
 MAX_NAV_KICKOFF_RECOVERY_ATTEMPTS = 2
+_MAX_LOCAL_SUPERSEDED_CACHE = 4096
+
+_locally_superseded_nav_ids: OrderedDict[int, None] = OrderedDict()
+
+
+def mark_navigation_locally_superseded(nav_ids: list[int] | tuple[int, ...]) -> None:
+    for nid in nav_ids:
+        int_id = int(nid)
+        _locally_superseded_nav_ids[int_id] = None
+        _locally_superseded_nav_ids.move_to_end(int_id)
+    while len(_locally_superseded_nav_ids) > _MAX_LOCAL_SUPERSEDED_CACHE:
+        _locally_superseded_nav_ids.popitem(last=False)
+
+
+def is_navigation_locally_superseded(nav_id: int) -> bool:
+    """Zero-await synchronous in-process check preventing pre-send HTTP/FSM races right after DB fence."""
+    return int(nav_id) in _locally_superseded_nav_ids
+
+
+def clear_local_superseded_navigations() -> None:
+    _locally_superseded_nav_ids.clear()
 
 
 @dataclass(frozen=True)
@@ -95,6 +118,11 @@ class NavigationSnapshot:
     kickoff_send_started: bool
     kickoff_attempts: int
     claim_token: str | None
+    gate_prompt_send_started: bool = False
+
+    @property
+    def is_gate_prompted(self) -> bool:
+        return bool(self.gate_prompt_sent or self.gate_prompt_send_started)
 
 
 def serialize_auto_nav_chain(chain: AutoNavigationChain | None, fallback_scope: int | None = None) -> str:
@@ -170,6 +198,7 @@ def to_navigation_snapshot(row: PendingTopicNavigation) -> NavigationSnapshot:
         status=str(row.status),
         gate_kind=row.gate_kind,
         gate_prompt_sent=row.gate_prompt_sent_at is not None,
+        gate_prompt_send_started=getattr(row, "gate_prompt_send_started_at", None) is not None,
         welcome_send_started=row.welcome_send_started_at is not None,
         kickoff_send_started=row.kickoff_send_started_at is not None,
         kickoff_attempts=int(row.kickoff_attempts or 0),
@@ -193,9 +222,15 @@ async def supersede_active_navigations_in_session(
     ]
     if exclude_nav_id is not None:
         conds.append(PendingTopicNavigation.id != int(exclude_nav_id))
+    superseded_ids = [
+        int(nid)
+        for nid in (await session.scalars(select(PendingTopicNavigation.id).where(*conds))).all()
+    ]
+    if not superseded_ids:
+        return 0
     res = await session.execute(
         update(PendingTopicNavigation)
-        .where(*conds)
+        .where(PendingTopicNavigation.id.in_(superseded_ids))
         .values(
             status=NAV_STATUS_SUPERSEDED,
             claim_token=None,
@@ -205,7 +240,8 @@ async def supersede_active_navigations_in_session(
             completed_at=ref_now,
         )
     )
-    return int(getattr(res, "rowcount", 0) or 0)
+    mark_navigation_locally_superseded(superseded_ids)
+    return int(getattr(res, "rowcount", 0) or len(superseded_ids))
 
 
 async def supersede_active_navigations(
@@ -523,6 +559,7 @@ async def enter_navigation_gate(
             return None
         row.status = NAV_STATUS_AWAITING_GATE
         row.gate_kind = gate_kind
+        row.gate_prompt_send_started_at = None
         row.gate_prompt_sent_at = None
         row.updated_at = now
         await session.flush()
@@ -532,6 +569,84 @@ async def enter_navigation_gate(
         return await run_user_transaction(session_maker, user_id, _op)
     except ValueError:
         return None
+
+
+async def begin_navigation_gate_prompt_send(
+    session_maker: Any,
+    nav_id: int,
+    *,
+    user_id: int,
+    claim_token: str,
+    on_fenced_in_tx: Callable[[AsyncSession, User], Awaitable[None]] | None = None,
+) -> NavigationSnapshot | None:
+    """Fence ``gate_prompt_send_started_at`` and optionally mutate FSM/StateStore inside ``run_user_transaction``.
+
+    Guarantees:
+    - If a concurrent manual navigation superseded this entry right after ``enter_navigation_gate()``,
+      ``on_fenced_in_tx`` does NOT run (active FSM / MaxState is never overwritten) and returns ``None``.
+    - Marks ``gate_prompt_send_started_at`` before the outbound HTTP call so a crash after HTTP delivery
+      but before ``mark_navigation_gate_prompt_sent()`` never triggers a blind duplicate prompt retry.
+    """
+    async def _op(session: AsyncSession, user: User) -> NavigationSnapshot | None:
+        now = datetime.utcnow()
+        row = await session.get(PendingTopicNavigation, nav_id)
+        if (
+            row is None
+            or row.user_id != user_id
+            or row.status != NAV_STATUS_AWAITING_GATE
+            or row.claim_token != claim_token
+            or row.gate_prompt_send_started_at is not None
+            or row.gate_prompt_sent_at is not None
+            or (row.lease_until is not None and row.lease_until <= now)
+        ):
+            return None
+        entry_snap = entry_snapshot_of(row)
+        if entry_snap is None or not await is_ai_turn_scope_current(session, user_id, entry_snap, user=user):
+            row.status = NAV_STATUS_SUPERSEDED
+            row.claim_token = None
+            row.lease_until = None
+            row.error_details = "entry_scope_superseded_before_gate_prompt_send"
+            row.updated_at = now
+            row.completed_at = now
+            await session.flush()
+            mark_navigation_locally_superseded((int(row.id),))
+            return None
+        row.gate_prompt_send_started_at = now
+        row.updated_at = now
+        if on_fenced_in_tx is not None:
+            await on_fenced_in_tx(session, user)
+        await session.flush()
+        return to_navigation_snapshot(row)
+
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
+
+
+async def clear_aborted_pre_send_marker(
+    session_maker: Any,
+    nav_id: int,
+    *,
+    user_id: int,
+    clear_welcome: bool = False,
+    clear_gate_prompt: bool = False,
+) -> None:
+    """Clear ``welcome_send_started_at`` / ``gate_prompt_send_started_at`` when synchronous pre-HTTP fence prevented the call."""
+    async def _op(session: AsyncSession, _user: User) -> None:
+        row = await session.get(PendingTopicNavigation, nav_id)
+        if row is None or row.user_id != user_id:
+            return
+        if clear_welcome:
+            row.welcome_send_started_at = None
+        if clear_gate_prompt:
+            row.gate_prompt_send_started_at = None
+        await session.flush()
+
+    try:
+        await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return
 
 
 async def mark_navigation_gate_prompt_sent(
@@ -547,6 +662,8 @@ async def mark_navigation_gate_prompt_sent(
         row = await session.get(PendingTopicNavigation, nav_id)
         if row is None or row.user_id != user_id or row.status != NAV_STATUS_AWAITING_GATE or row.claim_token != claim_token:
             return False
+        if row.gate_prompt_send_started_at is None:
+            row.gate_prompt_send_started_at = now
         row.gate_prompt_sent_at = now
         row.claim_token = None
         row.lease_until = None
@@ -592,8 +709,10 @@ async def advance_awaiting_gate_kind_for_user(
             row.updated_at = now
             row.completed_at = now
             await session.flush()
+            mark_navigation_locally_superseded((int(row.id),))
             return False
         row.gate_kind = gate_kind
+        row.gate_prompt_send_started_at = now
         row.gate_prompt_sent_at = now
         row.claim_token = None
         row.lease_until = None
@@ -605,6 +724,51 @@ async def advance_awaiting_gate_kind_for_user(
         return await run_user_transaction(session_maker, user_id, _op)
     except ValueError:
         return False
+
+
+async def peek_current_prompted_gate_for_user(
+    session_maker: Any,
+    user_id: int,
+    *,
+    platform: str,
+) -> NavigationSnapshot | None:
+    """Verify and return the active prompted ``awaiting_gate`` navigation for ``user_id`` without consuming it."""
+    async def _op(session: AsyncSession, user: User) -> NavigationSnapshot | None:
+        now = datetime.utcnow()
+        stmt = (
+            select(PendingTopicNavigation)
+            .where(
+                PendingTopicNavigation.user_id == user_id,
+                PendingTopicNavigation.platform == platform,
+                PendingTopicNavigation.status == NAV_STATUS_AWAITING_GATE,
+                or_(
+                    PendingTopicNavigation.gate_prompt_sent_at.is_not(None),
+                    PendingTopicNavigation.gate_prompt_send_started_at.is_not(None),
+                ),
+            )
+            .order_by(PendingTopicNavigation.id.desc())
+            .limit(1)
+        )
+        row = await session.scalar(stmt)
+        if row is None:
+            return None
+        entry_snap = entry_snapshot_of(row)
+        if entry_snap is None or not await is_ai_turn_scope_current(session, user_id, entry_snap, user=user):
+            row.status = NAV_STATUS_SUPERSEDED
+            row.claim_token = None
+            row.lease_until = None
+            row.error_details = "entry_scope_superseded_during_gate_peek"
+            row.updated_at = now
+            row.completed_at = now
+            await session.flush()
+            mark_navigation_locally_superseded((int(row.id),))
+            return None
+        return to_navigation_snapshot(row)
+
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def claim_awaiting_gate_navigation_for_user(
@@ -641,11 +805,13 @@ async def claim_awaiting_gate_navigation_for_user(
             row.updated_at = now
             row.completed_at = now
             await session.flush()
+            mark_navigation_locally_superseded((int(row.id),))
             return None
 
         token = uuid.uuid4().hex
         row.status = NAV_STATUS_SWITCHED if row.welcome_needed else NAV_STATUS_WELCOME_SENT
         row.gate_kind = None
+        row.gate_prompt_send_started_at = None
         row.gate_prompt_sent_at = None
         row.claim_token = token
         row.lease_until = now + timedelta(seconds=lease_seconds)
@@ -1142,7 +1308,27 @@ async def reconcile_stuck_pending_navigations(
         )
         total += int(getattr(r4, "rowcount", 0) or 0)
 
-        # 5. Release expired leases on pre-send phases (intent_saved, switched before welcome, welcome_sent, kickoff_queued, unprompted awaiting_gate)
+        # 5a. Expired during gate prompt send AFTER gate_prompt_send_started_at (before mark_navigation_gate_prompt_sent):
+        #     Release dead lease WITHOUT re-sending prompt (prevent blind duplicate prompt), keeping it eligible for FSM rehydration.
+        r5_gate_started = await session.execute(
+            update(PendingTopicNavigation)
+            .where(
+                expired_cond,
+                PendingTopicNavigation.claim_token.is_not(None),
+                PendingTopicNavigation.status == NAV_STATUS_AWAITING_GATE,
+                PendingTopicNavigation.gate_prompt_send_started_at.is_not(None),
+                PendingTopicNavigation.gate_prompt_sent_at.is_(None),
+            )
+            .values(
+                claim_token=None,
+                lease_until=None,
+                error_details="gate_prompt_delivery_started_before_crash_no_resend",
+                updated_at=ref_now,
+            )
+        )
+        total += int(getattr(r5_gate_started, "rowcount", 0) or 0)
+
+        # 5b. Release expired leases on pre-send phases (intent_saved, switched before welcome, welcome_sent, kickoff_queued, unprompted awaiting_gate)
         r5 = await session.execute(
             update(PendingTopicNavigation)
             .where(
@@ -1168,16 +1354,45 @@ async def reconcile_stuck_pending_navigations(
     return total
 
 
+async def find_prompted_gate_navigations_batch(
+    session_maker: Any,
+    *,
+    platform: str,
+    after_id: int = 0,
+    batch_size: int = DEFAULT_PROMPTED_GATE_BATCH_SIZE,
+) -> list[NavigationSnapshot]:
+    """Keyset-paginated (`id > after_id`) query for all ``awaiting_gate`` rows whose prompt send started/completed."""
+    async with session_maker() as session:
+        stmt = (
+            select(PendingTopicNavigation)
+            .where(
+                PendingTopicNavigation.platform == platform,
+                PendingTopicNavigation.status == NAV_STATUS_AWAITING_GATE,
+                PendingTopicNavigation.claim_token.is_(None),
+                PendingTopicNavigation.id > int(after_id),
+                or_(
+                    PendingTopicNavigation.gate_prompt_sent_at.is_not(None),
+                    PendingTopicNavigation.gate_prompt_send_started_at.is_not(None),
+                ),
+            )
+            .order_by(PendingTopicNavigation.id.asc())
+            .limit(max(1, int(batch_size)))
+        )
+        rows = (await session.scalars(stmt)).all()
+        return [to_navigation_snapshot(r) for r in rows]
+
+
 async def find_due_pending_navigations(
     session_maker: Any,
     *,
     platform: str,
     grace_seconds: float = DEFAULT_NAV_RECOVERY_GRACE_SECONDS,
     include_prompted_gates: bool = False,
+    after_id: int = 0,
     limit: int = 20,
     now: datetime | None = None,
 ) -> list[NavigationSnapshot]:
-    """Return unleased unfinished navigations ready for recovery."""
+    """Return unleased unfinished navigations ready for recovery (supports keyset pagination via ``after_id``)."""
     ref_now = now or datetime.utcnow()
     cutoff = ref_now - timedelta(seconds=max(0.0, float(grace_seconds)))
 
@@ -1187,6 +1402,7 @@ async def find_due_pending_navigations(
         else (
             (PendingTopicNavigation.status == NAV_STATUS_AWAITING_GATE)
             & PendingTopicNavigation.gate_prompt_sent_at.is_(None)
+            & PendingTopicNavigation.gate_prompt_send_started_at.is_(None)
         )
     )
 
@@ -1196,6 +1412,7 @@ async def find_due_pending_navigations(
             .where(
                 PendingTopicNavigation.platform == platform,
                 PendingTopicNavigation.claim_token.is_(None),
+                PendingTopicNavigation.id > int(after_id),
                 PendingTopicNavigation.updated_at <= cutoff,
                 or_(
                     PendingTopicNavigation.status.in_((
@@ -1230,7 +1447,10 @@ async def claim_pending_navigation_for_recovery(
             return None
         if row.claim_token is not None and row.lease_until is not None and row.lease_until > now:
             return None
-        if row.status == NAV_STATUS_AWAITING_GATE and row.gate_prompt_sent_at is not None and not allow_prompted_gate:
+        is_prompted_gate = row.status == NAV_STATUS_AWAITING_GATE and (
+            row.gate_prompt_sent_at is not None or row.gate_prompt_send_started_at is not None
+        )
+        if is_prompted_gate and not allow_prompted_gate:
             return None
 
         if row.status == NAV_STATUS_INTENT_SAVED:
@@ -1242,6 +1462,7 @@ async def claim_pending_navigation_for_recovery(
                 row.updated_at = now
                 row.completed_at = now
                 await session.flush()
+                mark_navigation_locally_superseded((int(row.id),))
                 return None
         else:
             entry_snap = entry_snapshot_of(row)
@@ -1253,10 +1474,11 @@ async def claim_pending_navigation_for_recovery(
                 row.updated_at = now
                 row.completed_at = now
                 await session.flush()
+                mark_navigation_locally_superseded((int(row.id),))
                 return None
 
-        if row.status == NAV_STATUS_AWAITING_GATE and row.gate_prompt_sent_at is not None:
-            # Prompt already delivered; return snapshot without taking a worker lease unless caller resolves gate
+        if is_prompted_gate:
+            # Prompt already delivered / started before crash; return snapshot without taking a worker lease
             return to_navigation_snapshot(row)
 
         token = uuid.uuid4().hex

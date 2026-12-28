@@ -379,6 +379,7 @@ class PendingTopicNavigation(Base):
     # 'kickoff_queued', 'kickoff_running', 'completed', 'superseded', 'uncertain', 'failed'
     status = Column(String(32), default='intent_saved', nullable=False)
     gate_kind = Column(String(32), nullable=True)
+    gate_prompt_send_started_at = Column(DateTime, nullable=True)
     gate_prompt_sent_at = Column(DateTime, nullable=True)
     welcome_send_started_at = Column(DateTime, nullable=True)
     kickoff_send_started_at = Column(DateTime, nullable=True)
@@ -1734,7 +1735,14 @@ def _migrate_certificate_followup(sync_conn):
 
 
 def _migrate_pending_topic_navigations(sync_conn):
+    from sqlalchemy import inspect
+
     PendingTopicNavigation.__table__.create(sync_conn, checkfirst=True)
+    existing_cols = {c['name'] for c in inspect(sync_conn).get_columns('pending_topic_navigations')}
+    if 'gate_prompt_send_started_at' not in existing_cols:
+        sync_conn.execute(
+            text('ALTER TABLE pending_topic_navigations ADD COLUMN gate_prompt_send_started_at TIMESTAMP')
+        )
     sync_conn.execute(
         text(
             'CREATE INDEX IF NOT EXISTS idx_pending_topic_nav_user_status '

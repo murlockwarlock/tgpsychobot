@@ -343,7 +343,10 @@ class MaxBotApplication:
             reconcile_stuck_receipts,
         )
         from topic_navigation_recovery import (
+            NAV_STATUS_AWAITING_GATE,
+            claim_pending_navigation_for_recovery,
             find_due_pending_navigations,
+            find_prompted_gate_navigations_batch,
             reconcile_stuck_pending_navigations,
         )
 
@@ -397,36 +400,79 @@ class MaxBotApplication:
                     item.user_id,
                 )
 
-        try:
-            due_navs = await find_due_pending_navigations(
-                async_session_maker,
-                platform="max",
-                grace_seconds=eff_grace,
-                include_prompted_gates=False,
-                limit=limit,
-            )
-        except Exception:
-            max_log.exception("Failed to query due MAX pending topic navigations")
-            due_navs = []
-
-        for nav_item in due_navs:
-            lease = single_flight.try_claim("max", nav_item.user_id)
-            if lease is None:
-                continue
+        if startup:
             try:
-                self.spawn_ai_user_task(
-                    nav_item.user_id,
-                    common.recover_max_pending_navigation(self.client, nav_item, self.states),
-                    lease,
-                )
-                scheduled += 1
+                gate_cursor_id = 0
+                gate_batch_size = max(1, int(limit))
+                while True:
+                    prompted_gates = await find_prompted_gate_navigations_batch(
+                        async_session_maker,
+                        platform="max",
+                        after_id=gate_cursor_id,
+                        batch_size=gate_batch_size,
+                    )
+                    if not prompted_gates:
+                        break
+                    gate_cursor_id = prompted_gates[-1].id
+                    for g_nav in prompted_gates:
+                        if g_nav.status == NAV_STATUS_AWAITING_GATE and g_nav.is_gate_prompted:
+                            verified = await claim_pending_navigation_for_recovery(
+                                async_session_maker,
+                                g_nav.id,
+                                user_id=g_nav.user_id,
+                                allow_prompted_gate=True,
+                            )
+                            if verified is not None:
+                                await common.rehydrate_max_gate_state_if_missing(self.states, verified)
+                            else:
+                                snap_st = await self.states.get(g_nav.user_id)
+                                if snap_st and snap_st.data.get("pending_navigation_id") == g_nav.id:
+                                    await self.states.clear(g_nav.user_id)
+                    if len(prompted_gates) < gate_batch_size:
+                        break
             except Exception:
-                single_flight.release(lease)
-                max_log.exception(
-                    "Failed to schedule MAX pending navigation recovery nav_id=%s user_id=%s",
-                    nav_item.id,
-                    nav_item.user_id,
+                max_log.exception("Failed to reconcile/rehydrate MAX awaiting_gate states on startup")
+
+        due_cursor_id = 0
+        eff_batch_limit = max(1, int(limit))
+        while True:
+            try:
+                due_navs = await find_due_pending_navigations(
+                    async_session_maker,
+                    platform="max",
+                    grace_seconds=eff_grace,
+                    include_prompted_gates=False,
+                    after_id=due_cursor_id,
+                    limit=eff_batch_limit,
                 )
+            except Exception:
+                max_log.exception("Failed to query due MAX pending topic navigations")
+                due_navs = []
+
+            if not due_navs:
+                break
+            due_cursor_id = due_navs[-1].id
+
+            for nav_item in due_navs:
+                lease = single_flight.try_claim("max", nav_item.user_id)
+                if lease is None:
+                    continue
+                try:
+                    self.spawn_ai_user_task(
+                        nav_item.user_id,
+                        common.recover_max_pending_navigation(self.client, nav_item, self.states),
+                        lease,
+                    )
+                    scheduled += 1
+                except Exception:
+                    single_flight.release(lease)
+                    max_log.exception(
+                        "Failed to schedule MAX pending navigation recovery nav_id=%s user_id=%s",
+                        nav_item.id,
+                        nav_item.user_id,
+                    )
+            if not startup or len(due_navs) < eff_batch_limit:
+                break
         return scheduled
 
     async def handle_update(self, update: dict[str, Any]) -> None:
@@ -835,6 +881,14 @@ class MaxBotApplication:
                     initial_prompt=state_data.get("initial_prompt"),
                     resume_data={k: v for k, v in state_data.items() if k != "initial_prompt"},
                 )
+                from topic_navigation_recovery import advance_awaiting_gate_kind_for_user
+
+                await advance_awaiting_gate_kind_for_user(
+                    async_session_maker,
+                    message.sender.user_id,
+                    platform="max",
+                    gate_kind="profile:gender",
+                )
                 return
             if state.state == "awaiting_new_name":
                 await settings_service.process_new_name(self.client, self.states, message.chat_id, message.sender.user_id, text)
@@ -842,7 +896,19 @@ class MaxBotApplication:
             if state.state == "awaiting_age":
                 snapshot = await settings_service.save_age(self.client, self.states, message.chat_id, message.sender.user_id, text)
                 if snapshot and not snapshot.get("is_settings"):
-                    await tests_service.start_test(self.client, message.chat_id, message.sender.user_id, self.states)
+                    if snapshot.get("pending_navigation_id") or snapshot.get("is_onboarding"):
+                        self.spawn_user_task(
+                            message.sender.user_id,
+                            common.resume_pending_ai_turn(
+                                self.client,
+                                message.chat_id,
+                                message.sender.user_id,
+                                snapshot,
+                                self.states,
+                            ),
+                        )
+                    else:
+                        await tests_service.start_test(self.client, message.chat_id, message.sender.user_id, self.states)
                 return
             if state.state == "test_answering":
                 await tests_service.process_text_answer(self.client, self.states, message.chat_id, message.sender.user_id, text)
@@ -3639,6 +3705,7 @@ class MaxBotApplication:
                 )
                 return
             if data == "admin_topics":
+                await self.states.clear(user_id)
                 await admin_topics_service.list_topics(self.client, chat_id)
                 return
             if data == "admin_topics_toggle_enabled":

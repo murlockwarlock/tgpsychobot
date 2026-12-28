@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import re
 import tempfile
 import uuid
@@ -111,14 +112,17 @@ from topic_navigation_recovery import (
     NAV_STATUS_WELCOME_SENT,
     NavigationSnapshot,
     apply_navigation_intent_switch,
+    begin_navigation_gate_prompt_send,
     begin_navigation_welcome_send,
     claim_awaiting_gate_navigation_for_user,
     claim_navigation_kickoff_running,
     claim_pending_navigation_for_recovery,
+    clear_aborted_pre_send_marker,
     complete_navigation_welcome_send,
     create_navigation_intent_in_session,
     enter_navigation_gate,
     finalize_navigation_kickoff_completed,
+    is_navigation_locally_superseded,
     mark_navigation_completed_without_kickoff,
     mark_navigation_failed,
     mark_navigation_gate_prompt_sent,
@@ -1461,6 +1465,34 @@ async def _drive_max_pending_navigation(
                 **chain_resume,
             }
 
+            async def _upsert_max_gate_state_in_tx(
+                tx_session,
+                gate_nav_id: int,
+                state_name: str,
+                payload_dict: dict,
+            ) -> None:
+                if states is None or chat_id is None or is_navigation_locally_superseded(gate_nav_id):
+                    return
+                from ..storage import MaxState
+                from ..time_utils import utc_now
+
+                payload_str = json.dumps(payload_dict, ensure_ascii=False)
+                st_row = await tx_session.get(MaxState, user_id)
+                if st_row is not None:
+                    st_row.chat_id = chat_id
+                    st_row.state = state_name
+                    st_row.payload_json = payload_str
+                    st_row.updated_at = utc_now()
+                else:
+                    tx_session.add(
+                        MaxState(
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            state=state_name,
+                            payload_json=payload_str,
+                        )
+                    )
+
             if current_nav.kickoff_kind == "resume" and current_nav.welcome_needed:
                 if not user.name:
                     gated = await enter_navigation_gate(
@@ -1473,7 +1505,29 @@ async def _drive_max_pending_navigation(
                     if gated is None:
                         return
                     if states is not None and chat_id is not None:
-                        await begin_onboarding(client, states, chat_id, user_id, resume_data=resume_payload)
+                        onb_data = {**resume_payload, "pending_navigation_id": gated.id, "is_onboarding": True}
+
+                        async def _set_mx_resume_name_state(tx_s, _tx_u) -> None:
+                            await _upsert_max_gate_state_in_tx(tx_s, gated.id, "awaiting_name", onb_data)
+
+                        fenced_gate = await begin_navigation_gate_prompt_send(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            on_fenced_in_tx=_set_mx_resume_name_state,
+                        )
+                        if fenced_gate is None:
+                            return
+                        if is_navigation_locally_superseded(gated.id):
+                            await clear_aborted_pre_send_marker(
+                                async_session_maker,
+                                gated.id,
+                                user_id=user_id,
+                                clear_gate_prompt=True,
+                            )
+                            return
+                        await client.send_message(chat_id=chat_id, text="Прежде чем начнём, как мне к вам обращаться?")
                         await mark_navigation_gate_prompt_sent(
                             async_session_maker,
                             gated.id,
@@ -1493,7 +1547,35 @@ async def _drive_max_pending_navigation(
                         )
                         if gated is None:
                             return
-                        await maybe_require_disclaimer(client, states, chat_id, user, resume_data=resume_payload)
+                        disc_text_mx = disclaimer.text_content or "Примите дисклеймер для продолжения."
+                        disc_att_mx = (await get_content_attachments("disclaimer") or []) + disclaimer_keyboard()
+                        disc_data = {**resume_payload, "pending_navigation_id": gated.id}
+
+                        async def _set_mx_resume_disc_state(tx_s, _tx_u) -> None:
+                            await _upsert_max_gate_state_in_tx(tx_s, gated.id, "awaiting_disclaimer_acceptance", disc_data)
+
+                        fenced_gate = await begin_navigation_gate_prompt_send(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            on_fenced_in_tx=_set_mx_resume_disc_state,
+                        )
+                        if fenced_gate is None:
+                            return
+                        if is_navigation_locally_superseded(gated.id):
+                            await clear_aborted_pre_send_marker(
+                                async_session_maker,
+                                gated.id,
+                                user_id=user_id,
+                                clear_gate_prompt=True,
+                            )
+                            return
+                        await client.send_message(
+                            chat_id=chat_id,
+                            text=disc_text_mx,
+                            attachments=disc_att_mx,
+                        )
                         await mark_navigation_gate_prompt_sent(
                             async_session_maker,
                             gated.id,
@@ -1529,9 +1611,34 @@ async def _drive_max_pending_navigation(
                         if r_un and r_un.claim_token == claim_token and r_un.status == NAV_STATUS_AWAITING_GATE:
                             r_un.status = NAV_STATUS_SWITCHED
                             r_un.gate_kind = None
+                            r_un.gate_prompt_send_started_at = None
                             r_un.gate_prompt_sent_at = None
 
                     await run_user_transaction(async_session_maker, user_id, _unpark_max_switched)
+
+                mx_welcome_text: str | None = None
+                mx_welcome_attachments: list[dict] | None = None
+                if current_nav.target_kind == "main":
+                    mx_welcome_text = "✅ Мы вернулись в основной диалог."
+                    mx_welcome_attachments = inline_keyboard([main_menu_row()])
+                elif current_nav.kickoff_kind == "resume" and topic is not None:
+                    mx_welcome_text = f"✅ Продолжаем тему: <b>{html.escape(topic.name)}</b>."
+                elif topic is not None:
+                    cur_mm = current_nav.memory_mode or "reset"
+                    if topic.start_message:
+                        mx_welcome_text = translate_telegram_links_to_max(topic.start_message)
+                    elif cur_mm == "global":
+                        mx_welcome_text = f"✅ Переключились на тему: <b>{html.escape(topic.name)}</b>.\n\nТекущий диалог продолжается. Память сохранена."
+                    elif current_nav.restored:
+                        mx_welcome_text = f"✅ Продолжаем тему: <b>{html.escape(topic.name)}</b>."
+                    else:
+                        mx_welcome_text = f"✅ Переключились на тему: <b>{html.escape(topic.name)}</b>.\n\nПамять диалога очищена."
+                    auto_start = getattr(topic, "auto_start_dialogue", False)
+                    mx_welcome_attachments = (
+                        inline_keyboard([main_menu_row()])
+                        if auto_start
+                        else inline_keyboard([[callback_button("💬 Начать диалог", "topic_start_dialogue")], main_menu_row()])
+                    )
 
                 fenced_welcome = await begin_navigation_welcome_send(
                     async_session_maker,
@@ -1541,39 +1648,20 @@ async def _drive_max_pending_navigation(
                 )
                 if fenced_welcome is None:
                     return
+                if is_navigation_locally_superseded(current_nav.id):
+                    await clear_aborted_pre_send_marker(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        clear_welcome=True,
+                    )
+                    return
                 try:
-                    if current_nav.target_kind == "main":
-                        await client.send_message(
-                            text="✅ Мы вернулись в основной диалог.",
-                            attachments=inline_keyboard([main_menu_row()]),
-                            **send_target,
-                        )
-                    elif current_nav.kickoff_kind == "resume" and topic is not None:
-                        await client.send_message(
-                            text=f"✅ Продолжаем тему: <b>{html.escape(topic.name)}</b>.",
-                            **send_target,
-                        )
-                    elif topic is not None:
-                        cur_mm = current_nav.memory_mode or "reset"
-                        if topic.start_message:
-                            text = translate_telegram_links_to_max(topic.start_message)
-                        elif cur_mm == "global":
-                            text = f"✅ Переключились на тему: <b>{html.escape(topic.name)}</b>.\n\nТекущий диалог продолжается. Память сохранена."
-                        elif current_nav.restored:
-                            text = f"✅ Продолжаем тему: <b>{html.escape(topic.name)}</b>."
-                        else:
-                            text = f"✅ Переключились на тему: <b>{html.escape(topic.name)}</b>.\n\nПамять диалога очищена."
-                        auto_start = getattr(topic, "auto_start_dialogue", False)
-                        attachments = (
-                            inline_keyboard([main_menu_row()])
-                            if auto_start
-                            else inline_keyboard([[callback_button("💬 Начать диалог", "topic_start_dialogue")], main_menu_row()])
-                        )
-                        await client.send_message(
-                            text=text,
-                            attachments=attachments,
-                            **send_target,
-                        )
+                    if mx_welcome_text is not None:
+                        send_kw: dict = {"text": mx_welcome_text, **send_target}
+                        if mx_welcome_attachments is not None:
+                            send_kw["attachments"] = mx_welcome_attachments
+                        await client.send_message(**send_kw)
                 except Exception as send_exc:
                     log.warning(
                         "MAX navigation welcome delivery uncertain nav_id=%s user_id=%s: %s",
@@ -1626,7 +1714,29 @@ async def _drive_max_pending_navigation(
                 if gated is None:
                     return
                 if states is not None and chat_id is not None:
-                    await begin_onboarding(client, states, chat_id, user_id, resume_data=resume_payload)
+                    onb_post_data = {**resume_payload, "pending_navigation_id": gated.id, "is_onboarding": True}
+
+                    async def _set_mx_post_name_state(tx_s, _tx_u) -> None:
+                        await _upsert_max_gate_state_in_tx(tx_s, gated.id, "awaiting_name", onb_post_data)
+
+                    fenced_gate = await begin_navigation_gate_prompt_send(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        on_fenced_in_tx=_set_mx_post_name_state,
+                    )
+                    if fenced_gate is None:
+                        return
+                    if is_navigation_locally_superseded(gated.id):
+                        await clear_aborted_pre_send_marker(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            clear_gate_prompt=True,
+                        )
+                        return
+                    await client.send_message(chat_id=chat_id, text="Прежде чем начнём, как мне к вам обращаться?")
                     await mark_navigation_gate_prompt_sent(
                         async_session_maker,
                         gated.id,
@@ -1646,7 +1756,35 @@ async def _drive_max_pending_navigation(
                     )
                     if gated is None:
                         return
-                    await maybe_require_disclaimer(client, states, chat_id, fresh_user, resume_data=resume_payload)
+                    disc_post_text = disclaimer.text_content or "Примите дисклеймер для продолжения."
+                    disc_post_att = (await get_content_attachments("disclaimer") or []) + disclaimer_keyboard()
+                    disc_post_data = {**resume_payload, "pending_navigation_id": gated.id}
+
+                    async def _set_mx_post_disc_state(tx_s, _tx_u) -> None:
+                        await _upsert_max_gate_state_in_tx(tx_s, gated.id, "awaiting_disclaimer_acceptance", disc_post_data)
+
+                    fenced_gate = await begin_navigation_gate_prompt_send(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        on_fenced_in_tx=_set_mx_post_disc_state,
+                    )
+                    if fenced_gate is None:
+                        return
+                    if is_navigation_locally_superseded(gated.id):
+                        await clear_aborted_pre_send_marker(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            clear_gate_prompt=True,
+                        )
+                        return
+                    await client.send_message(
+                        chat_id=chat_id,
+                        text=disc_post_text,
+                        attachments=disc_post_att,
+                    )
                     await mark_navigation_gate_prompt_sent(
                         async_session_maker,
                         gated.id,
@@ -3967,6 +4105,33 @@ async def maybe_require_disclaimer(client: MaxApiClient, states: StateStore, cha
         await session.execute(update(User).where(User.id == user.id).values(accepted_disclaimer=True))
         await session.commit()
     return False
+
+
+async def rehydrate_max_gate_state_if_missing(states: StateStore, nav: NavigationSnapshot) -> None:
+    """Ensure MAX persistent StateStore matches a verified prompted ``awaiting_gate`` row without clobbering active state."""
+    existing = await states.get(nav.user_id)
+    if existing is not None:
+        return
+    chat_id = nav.chat_id if nav.chat_id is not None else raw_max_user_id(nav.user_id)
+    gate_kind = nav.gate_kind or ""
+    resume_data = {
+        "pending_navigation_id": nav.id,
+        "pending_auto_start_topic_id": (
+            int(nav.target_topic_id)
+            if nav.target_kind == "topic" and nav.target_topic_id is not None
+            else None
+        ),
+        "pending_auto_start_dialogue_id": nav.target_dialogue_id,
+        "pending_auto_start_kind": nav.kickoff_kind or "first_entry",
+        "pending_auto_start_message_id": nav.navigation_message_id,
+        **nav.auto_nav_chain.to_resume_dict(),
+    }
+    if gate_kind.startswith("profile:"):
+        field = gate_kind.split(":", 1)[1]
+        st_name = "awaiting_name" if field == "name" else ("awaiting_gender" if field == "gender" else "awaiting_age")
+        await states.set(nav.user_id, chat_id, st_name, {**resume_data, "is_onboarding": True, "is_settings": False})
+    elif gate_kind == "disclaimer":
+        await states.set(nav.user_id, chat_id, "awaiting_disclaimer_acceptance", resume_data)
 
 
 async def resume_pending_ai_turn(client: MaxApiClient, chat_id: int, user_id: int, data: dict, states: StateStore | None = None) -> None:

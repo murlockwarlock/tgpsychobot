@@ -410,20 +410,25 @@ from topic_navigation_recovery import (
     NavigationSnapshot,
     advance_awaiting_gate_kind_for_user,
     apply_navigation_intent_switch,
+    begin_navigation_gate_prompt_send,
     begin_navigation_welcome_send,
     claim_awaiting_gate_navigation_for_user,
     claim_navigation_kickoff_running,
     claim_pending_navigation_for_recovery,
+    clear_aborted_pre_send_marker,
     complete_navigation_welcome_send,
     create_navigation_intent_in_session,
     enter_navigation_gate,
     finalize_navigation_kickoff_completed,
     find_due_pending_navigations,
+    find_prompted_gate_navigations_batch,
+    is_navigation_locally_superseded,
     mark_navigation_completed_without_kickoff,
     mark_navigation_failed,
     mark_navigation_gate_prompt_sent,
     mark_navigation_kickoff_send_started,
     navigation_lease_heartbeat,
+    peek_current_prompted_gate_for_user,
     reconcile_stuck_pending_navigations,
     stage_navigation_kickoff_queued,
     supersede_active_navigations_in_session,
@@ -3503,19 +3508,10 @@ async def _run_telegram_certificate_continuation(
     return "failed"
 
 
-async def _rehydrate_telegram_gate_fsm(
-    bot: Bot,
-    dispatcher: Any,
+async def _apply_rehydrated_gate_to_fsm(
+    fsm_ctx: FSMContext,
     nav: NavigationSnapshot,
 ) -> None:
-    """Restore Telegram in-memory FSM state on startup for an already-prompted ``awaiting_gate`` navigation."""
-    if dispatcher is None or not hasattr(dispatcher, "fsm"):
-        return
-    chat_id = nav.chat_id if nav.chat_id is not None else nav.user_id
-    try:
-        fsm_ctx: FSMContext = dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=nav.user_id)
-    except Exception:
-        return
     gate_kind = nav.gate_kind or ""
     chain_dict = nav.auto_nav_chain.to_resume_dict()
     if gate_kind.startswith("profile:"):
@@ -3527,8 +3523,11 @@ async def _rehydrate_telegram_gate_fsm(
         )
         await fsm_ctx.set_state(target_state)
         await fsm_ctx.update_data(
+            initial_prompt=None,
             is_onboarding=True,
             profile_flow=True,
+            resume_start=False,
+            resume_test=False,
             pending_navigation_id=nav.id,
             topic_intro_after_onboarding=nav.target_topic_id if nav.target_kind == "topic" else None,
             topic_intro_dialogue_id=nav.target_dialogue_id,
@@ -3548,6 +3547,24 @@ async def _rehydrate_telegram_gate_fsm(
             pending_auto_start_message_id=nav.navigation_message_id,
             **chain_dict,
         )
+
+
+async def _rehydrate_telegram_gate_fsm(
+    bot: Bot,
+    dispatcher: Any,
+    nav: NavigationSnapshot,
+) -> None:
+    """Restore Telegram in-memory FSM state on startup for an already-prompted ``awaiting_gate`` navigation."""
+    if dispatcher is None or not hasattr(dispatcher, "fsm"):
+        return
+    chat_id = nav.chat_id if nav.chat_id is not None else nav.user_id
+    try:
+        fsm_ctx: FSMContext = dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=nav.user_id)
+    except Exception:
+        return
+    if await fsm_ctx.get_state() is not None:
+        return
+    await _apply_rehydrated_gate_to_fsm(fsm_ctx, nav)
 
 
 async def process_pending_telegram_certificate_continuations(
@@ -3643,81 +3660,99 @@ async def process_pending_telegram_certificate_continuations(
 
         if startup and dispatcher is not None:
             try:
-                prompted_gates = await find_due_pending_navigations(
-                    async_session_maker,
-                    platform="telegram",
-                    grace_seconds=0.0,
-                    include_prompted_gates=True,
-                    limit=limit,
-                )
-                for g_nav in prompted_gates:
-                    if g_nav.status == NAV_STATUS_AWAITING_GATE and g_nav.gate_prompt_sent:
-                        verified = await claim_pending_navigation_for_recovery(
-                            async_session_maker,
-                            g_nav.id,
-                            user_id=g_nav.user_id,
-                            allow_prompted_gate=True,
-                        )
-                        if verified is not None:
-                            await _rehydrate_telegram_gate_fsm(bot, dispatcher, verified)
+                gate_cursor_id = 0
+                gate_batch_size = max(1, int(limit))
+                while not _telegram_runtime_is_closing():
+                    prompted_gates = await find_prompted_gate_navigations_batch(
+                        async_session_maker,
+                        platform="telegram",
+                        after_id=gate_cursor_id,
+                        batch_size=gate_batch_size,
+                    )
+                    if not prompted_gates:
+                        break
+                    gate_cursor_id = prompted_gates[-1].id
+                    for g_nav in prompted_gates:
+                        if g_nav.status == NAV_STATUS_AWAITING_GATE and g_nav.is_gate_prompted:
+                            verified = await claim_pending_navigation_for_recovery(
+                                async_session_maker,
+                                g_nav.id,
+                                user_id=g_nav.user_id,
+                                allow_prompted_gate=True,
+                            )
+                            if verified is not None:
+                                await _rehydrate_telegram_gate_fsm(bot, dispatcher, verified)
+                    if len(prompted_gates) < gate_batch_size:
+                        break
             except Exception:
                 log.exception("Failed to rehydrate Telegram awaiting_gate FSM contexts on startup")
 
-        try:
-            due_navs = await find_due_pending_navigations(
-                async_session_maker,
-                platform="telegram",
-                grace_seconds=(0.0 if startup else grace_seconds),
-                include_prompted_gates=False,
-                limit=limit,
-            )
-        except Exception:
-            log.exception("Failed to query due Telegram pending topic navigations")
-            due_navs = []
-
-        for nav_item in due_navs:
-            if _telegram_runtime_is_closing():
-                break
-            active_task = user_processing_tasks.get(nav_item.user_id)
-            if active_task is not None and not active_task.done():
-                continue
-            lease = single_flight.try_claim("telegram", nav_item.user_id)
-            if lease is None:
-                continue
+        due_cursor_id = 0
+        eff_batch_limit = max(1, int(limit))
+        while not _telegram_runtime_is_closing():
             try:
-                claimed_nav = await claim_pending_navigation_for_recovery(
+                due_navs = await find_due_pending_navigations(
                     async_session_maker,
-                    nav_item.id,
-                    user_id=nav_item.user_id,
+                    platform="telegram",
+                    grace_seconds=(0.0 if startup else grace_seconds),
+                    include_prompted_gates=False,
+                    after_id=due_cursor_id,
+                    limit=eff_batch_limit,
                 )
-                if claimed_nav is None:
-                    continue
-                fsm_state = None
-                if dispatcher is not None and hasattr(dispatcher, "fsm"):
-                    try:
-                        fsm_state = dispatcher.fsm.get_context(
-                            bot=bot,
-                            chat_id=claimed_nav.chat_id or claimed_nav.user_id,
-                            user_id=claimed_nav.user_id,
-                        )
-                    except Exception:
-                        fsm_state = None
-                await _drive_telegram_pending_navigation(
-                    claimed_nav,
-                    bot,
-                    state=fsm_state,
-                    dispatcher=dispatcher,
-                    in_ai_turn=True,
-                )
-                processed += 1
             except Exception:
-                log.exception(
-                    "Telegram pending topic navigation recovery failed nav_id=%s user_id=%s",
-                    nav_item.id,
-                    nav_item.user_id,
-                )
-            finally:
-                single_flight.release(lease)
+                log.exception("Failed to query due Telegram pending topic navigations")
+                due_navs = []
+
+            if not due_navs:
+                break
+            due_cursor_id = due_navs[-1].id
+
+            for nav_item in due_navs:
+                if _telegram_runtime_is_closing():
+                    break
+                active_task = user_processing_tasks.get(nav_item.user_id)
+                if active_task is not None and not active_task.done():
+                    continue
+                lease = single_flight.try_claim("telegram", nav_item.user_id)
+                if lease is None:
+                    continue
+                try:
+                    claimed_nav = await claim_pending_navigation_for_recovery(
+                        async_session_maker,
+                        nav_item.id,
+                        user_id=nav_item.user_id,
+                    )
+                    if claimed_nav is None:
+                        continue
+                    fsm_state = None
+                    if dispatcher is not None and hasattr(dispatcher, "fsm"):
+                        try:
+                            fsm_state = dispatcher.fsm.get_context(
+                                bot=bot,
+                                chat_id=claimed_nav.chat_id or claimed_nav.user_id,
+                                user_id=claimed_nav.user_id,
+                            )
+                        except Exception:
+                            fsm_state = None
+                    await _drive_telegram_pending_navigation(
+                        claimed_nav,
+                        bot,
+                        state=fsm_state,
+                        dispatcher=dispatcher,
+                        in_ai_turn=True,
+                    )
+                    processed += 1
+                except Exception:
+                    log.exception(
+                        "Telegram pending topic navigation recovery failed nav_id=%s user_id=%s",
+                        nav_item.id,
+                        nav_item.user_id,
+                    )
+                finally:
+                    single_flight.release(lease)
+
+            if not startup or len(due_navs) < eff_batch_limit:
+                break
 
         return processed
     finally:
@@ -14809,64 +14844,84 @@ async def _drive_telegram_pending_navigation(
                 )
                 return
 
-            context_msg = SimpleNamespace(
-                from_user=SimpleNamespace(id=user_id),
-                chat=SimpleNamespace(id=chat_id),
-                answer=lambda text, **kw: bot.send_message(chat_id, text, **kw),
-            )
             chain_resume = current_nav.auto_nav_chain.to_resume_dict()
 
             # Pre-welcome profile onboarding gate on topic entries
             if current_nav.target_kind == "topic":
                 missing = missing_profile_fields(general_config, user)
                 if missing:
+                    field_kind = missing[0]
                     gated = await enter_navigation_gate(
                         async_session_maker,
                         current_nav.id,
                         user_id=user_id,
                         claim_token=claim_token,
-                        gate_kind=f"profile:{missing[0]}",
+                        gate_kind=f"profile:{field_kind}",
                     )
                     if gated is None:
                         return
-                    if eff_state is not None:
-                        await eff_state.update_data(
-                            initial_prompt=None,
-                            is_onboarding=True,
-                            profile_flow=True,
-                            resume_start=False,
-                            resume_test=False,
-                            pending_navigation_id=gated.id,
-                            topic_intro_after_onboarding=gated.target_topic_id,
-                            topic_intro_dialogue_id=gated.target_dialogue_id,
-                            topic_intro_welcome_needed=gated.welcome_needed,
-                            topic_intro_restored=gated.restored,
-                            topic_intro_memory_mode=gated.memory_mode or MEMORY_MODE_RESET,
-                            topic_intro_navigation_message_id=gated.navigation_message_id,
-                            **chain_resume,
+                    if field_kind == "name":
+                        target_profile_state = UserStates.awaiting_name
+                        profile_prompt_text = translate(
+                            "ui.profile.name_prompt",
+                            locale,
+                            fallback="Прежде чем мы начнем, подскажите, как я могу к вам обращаться?",
                         )
-                        await _send_profile_field_prompt(context_msg, eff_state, missing[0], locale)
+                        profile_prompt_markup = None
+                    elif field_kind == "gender":
+                        target_profile_state = UserStates.awaiting_gender
+                        profile_prompt_text = translate(
+                            "ui.profile.gender_prompt",
+                            locale,
+                            fallback="Укажите ваш пол:",
+                        )
+                        profile_prompt_markup = kb.gender_selection_keyboard(locale=locale)
                     else:
-                        if missing[0] == "name":
-                            await bot.send_message(
-                                chat_id,
-                                translate(
-                                    "ui.profile.name_prompt",
-                                    locale,
-                                    fallback="Прежде чем мы начнем, подскажите, как я могу к вам обращаться?",
-                                ),
+                        target_profile_state = UserStates.awaiting_age
+                        profile_prompt_text = translate(
+                            "ui.profile.age_prompt",
+                            locale,
+                            fallback="Укажите ваш возраст:",
+                        )
+                        profile_prompt_markup = None
+
+                    async def _apply_tg_profile_fsm(_s: AsyncSession, _u: User) -> None:
+                        if eff_state is not None and not is_navigation_locally_superseded(gated.id):
+                            await eff_state.set_state(target_profile_state)
+                            await eff_state.update_data(
+                                initial_prompt=None,
+                                is_onboarding=True,
+                                profile_flow=True,
+                                resume_start=False,
+                                resume_test=False,
+                                pending_navigation_id=gated.id,
+                                topic_intro_after_onboarding=gated.target_topic_id,
+                                topic_intro_dialogue_id=gated.target_dialogue_id,
+                                topic_intro_welcome_needed=gated.welcome_needed,
+                                topic_intro_restored=gated.restored,
+                                topic_intro_memory_mode=gated.memory_mode or MEMORY_MODE_RESET,
+                                topic_intro_navigation_message_id=gated.navigation_message_id,
+                                **chain_resume,
                             )
-                        elif missing[0] == "gender":
-                            await bot.send_message(
-                                chat_id,
-                                translate("ui.profile.gender_prompt", locale, fallback="Укажите ваш пол:"),
-                                reply_markup=kb.gender_selection_keyboard(locale=locale),
-                            )
-                        else:
-                            await bot.send_message(
-                                chat_id,
-                                translate("ui.profile.age_prompt", locale, fallback="Укажите ваш возраст:"),
-                            )
+
+                    fenced_gate = await begin_navigation_gate_prompt_send(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        on_fenced_in_tx=_apply_tg_profile_fsm,
+                    )
+                    if fenced_gate is None:
+                        return
+                    if is_navigation_locally_superseded(gated.id):
+                        await clear_aborted_pre_send_marker(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            clear_gate_prompt=True,
+                        )
+                        return
+                    await bot.send_message(chat_id, profile_prompt_text, reply_markup=profile_prompt_markup)
                     await mark_navigation_gate_prompt_sent(
                         async_session_maker,
                         gated.id,
@@ -14889,20 +14944,42 @@ async def _drive_telegram_pending_navigation(
                         )
                         if gated is None:
                             return
-                        if eff_state is not None:
-                            await eff_state.set_state(UserStates.awaiting_disclaimer_acceptance)
-                            await eff_state.update_data(
-                                pending_navigation_id=gated.id,
-                                pending_auto_start_topic_id=int(gated.target_topic_id),
-                                pending_auto_start_dialogue_id=gated.target_dialogue_id,
-                                pending_auto_start_kind="resume",
-                                pending_auto_start_message_id=gated.navigation_message_id,
-                                **chain_resume,
+                        disc_text = _localized_disclaimer_text(disclaimer_content, locale)
+                        disc_markup = kb.confirm_disclaimer_keyboard(locale)
+
+                        async def _apply_tg_resume_disc_fsm(_s: AsyncSession, _u: User) -> None:
+                            if eff_state is not None and not is_navigation_locally_superseded(gated.id):
+                                await eff_state.set_state(UserStates.awaiting_disclaimer_acceptance)
+                                await eff_state.update_data(
+                                    pending_navigation_id=gated.id,
+                                    pending_auto_start_topic_id=int(gated.target_topic_id),
+                                    pending_auto_start_dialogue_id=gated.target_dialogue_id,
+                                    pending_auto_start_kind="resume",
+                                    pending_auto_start_message_id=gated.navigation_message_id,
+                                    **chain_resume,
+                                )
+
+                        fenced_gate = await begin_navigation_gate_prompt_send(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            on_fenced_in_tx=_apply_tg_resume_disc_fsm,
+                        )
+                        if fenced_gate is None:
+                            return
+                        if is_navigation_locally_superseded(gated.id):
+                            await clear_aborted_pre_send_marker(
+                                async_session_maker,
+                                gated.id,
+                                user_id=user_id,
+                                clear_gate_prompt=True,
                             )
+                            return
                         await bot.send_message(
                             chat_id,
-                            _localized_disclaimer_text(disclaimer_content, locale),
-                            reply_markup=kb.confirm_disclaimer_keyboard(locale),
+                            disc_text,
+                            reply_markup=disc_markup,
                         )
                         await mark_navigation_gate_prompt_sent(
                             async_session_maker,
@@ -14931,7 +15008,7 @@ async def _drive_telegram_pending_navigation(
                         )
                         return
 
-            # Fenced welcome / resume / main-return notice
+            # Fenced welcome / resume / main-return notice (pre-resolve payload BEFORE DB fence so zero awaits precede HTTP!)
             if current_nav.welcome_needed:
                 if current_nav.status == NAV_STATUS_AWAITING_GATE:
                     # Transition back to switched before beginning welcome send
@@ -14942,9 +15019,65 @@ async def _drive_telegram_pending_navigation(
                         if r_un and r_un.claim_token == claim_token and r_un.status == NAV_STATUS_AWAITING_GATE:
                             r_un.status = NAV_STATUS_SWITCHED
                             r_un.gate_kind = None
+                            r_un.gate_prompt_send_started_at = None
                             r_un.gate_prompt_sent_at = None
 
                     await run_user_transaction(async_session_maker, user_id, _unpark_to_switched)
+
+                welcome_text: str | None = None
+                welcome_parse_mode: str | None = "HTML"
+                welcome_reply_markup = None
+                if current_nav.target_kind == "main":
+                    welcome_text = await _resolve_user_system_text(
+                        user_id,
+                        "ui.navigation.main_resume",
+                        locale,
+                        fallback="✅ Мы вернулись в основной диалог.",
+                    )
+                elif current_nav.kickoff_kind == "resume" and topic is not None:
+                    translated_topic_name = translate(
+                        f"topic.{topic.id}.name",
+                        locale,
+                        fallback=topic.name,
+                        source=topic.name,
+                    )
+                    welcome_text = translate(
+                        "ui.topics.resume",
+                        locale,
+                        fallback="✅ Продолжаем тему: «{topic_name}».",
+                    ).format(topic_name=html.escape(translated_topic_name))
+                elif topic is not None:
+                    t_name_loc = translate(
+                        f"topic.{topic.id}.name",
+                        locale,
+                        fallback=topic.name,
+                        source=topic.name,
+                    )
+                    t_start_loc = translate(
+                        f"topic.{topic.id}.start_message",
+                        locale,
+                        fallback=topic.start_message,
+                        source=topic.start_message or "",
+                    )
+                    if t_start_loc:
+                        welcome_text = t_start_loc
+                        welcome_parse_mode = "HTML"
+                    else:
+                        welcome_text = _topic_switch_message(
+                            t_name_loc,
+                            current_nav.restored,
+                            current_nav.memory_mode or MEMORY_MODE_RESET,
+                            locale,
+                        )
+                        welcome_parse_mode = "Markdown"
+                    t_btn_loc = translate(
+                        f"topic.{topic.id}.start_button_text",
+                        locale,
+                        fallback=topic.start_button_text,
+                        source=topic.start_button_text or "",
+                    )
+                    if topic.start_button_payload and t_btn_loc:
+                        welcome_reply_markup = kb.action_button_keyboard(t_btn_loc, "topic_action")
 
                 fenced_welcome = await begin_navigation_welcome_send(
                     async_session_maker,
@@ -14954,39 +15087,21 @@ async def _drive_telegram_pending_navigation(
                 )
                 if fenced_welcome is None:
                     return
+                if is_navigation_locally_superseded(current_nav.id):
+                    await clear_aborted_pre_send_marker(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        clear_welcome=True,
+                    )
+                    return
                 try:
-                    if current_nav.target_kind == "main":
+                    if welcome_text is not None:
                         await bot.send_message(
                             chat_id,
-                            await _resolve_user_system_text(
-                                user_id,
-                                "ui.navigation.main_resume",
-                                locale,
-                                fallback="✅ Мы вернулись в основной диалог.",
-                            ),
-                        )
-                    elif current_nav.kickoff_kind == "resume" and topic is not None:
-                        translated_topic_name = translate(
-                            f"topic.{topic.id}.name",
-                            locale,
-                            fallback=topic.name,
-                            source=topic.name,
-                        )
-                        await bot.send_message(
-                            chat_id,
-                            translate(
-                                "ui.topics.resume",
-                                locale,
-                                fallback="✅ Продолжаем тему: «{topic_name}».",
-                            ).format(topic_name=html.escape(translated_topic_name)),
-                        )
-                    elif topic is not None:
-                        await _send_topic_intro(
-                            bot,
-                            chat_id,
-                            topic,
-                            current_nav.restored,
-                            current_nav.memory_mode or MEMORY_MODE_RESET,
+                            welcome_text,
+                            parse_mode=welcome_parse_mode,
+                            reply_markup=welcome_reply_markup,
                         )
                 except TelegramBadRequest as br_exc:
                     await mark_navigation_failed(
@@ -15052,24 +15167,46 @@ async def _drive_telegram_pending_navigation(
                     )
                     if gated is None:
                         return
-                    if eff_state is not None:
-                        await eff_state.set_state(UserStates.awaiting_disclaimer_acceptance)
-                        await eff_state.update_data(
-                            pending_navigation_id=gated.id,
-                            pending_auto_start_topic_id=(
-                                int(gated.target_topic_id)
-                                if gated.target_kind == "topic" and gated.target_topic_id is not None
-                                else None
-                            ),
-                            pending_auto_start_dialogue_id=gated.target_dialogue_id,
-                            pending_auto_start_kind=gated.kickoff_kind or "first_entry",
-                            pending_auto_start_message_id=gated.navigation_message_id,
-                            **chain_resume,
+                    disc_text_post = _localized_disclaimer_text(disclaimer_content, locale)
+                    disc_markup_post = kb.confirm_disclaimer_keyboard(locale)
+
+                    async def _apply_tg_post_disc_fsm(_s: AsyncSession, _u: User) -> None:
+                        if eff_state is not None and not is_navigation_locally_superseded(gated.id):
+                            await eff_state.set_state(UserStates.awaiting_disclaimer_acceptance)
+                            await eff_state.update_data(
+                                pending_navigation_id=gated.id,
+                                pending_auto_start_topic_id=(
+                                    int(gated.target_topic_id)
+                                    if gated.target_kind == "topic" and gated.target_topic_id is not None
+                                    else None
+                                ),
+                                pending_auto_start_dialogue_id=gated.target_dialogue_id,
+                                pending_auto_start_kind=gated.kickoff_kind or "first_entry",
+                                pending_auto_start_message_id=gated.navigation_message_id,
+                                **chain_resume,
+                            )
+
+                    fenced_gate = await begin_navigation_gate_prompt_send(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        on_fenced_in_tx=_apply_tg_post_disc_fsm,
+                    )
+                    if fenced_gate is None:
+                        return
+                    if is_navigation_locally_superseded(gated.id):
+                        await clear_aborted_pre_send_marker(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            clear_gate_prompt=True,
                         )
+                        return
                     await bot.send_message(
                         chat_id,
-                        _localized_disclaimer_text(disclaimer_content, locale),
-                        reply_markup=kb.confirm_disclaimer_keyboard(locale),
+                        disc_text_post,
+                        reply_markup=disc_markup_post,
                     )
                     await mark_navigation_gate_prompt_sent(
                         async_session_maker,
@@ -24944,6 +25081,21 @@ async def process_cancel_test(callback: CallbackQuery, state: FSMContext, bot: B
         pass
 
 
+@router.callback_query(StateFilter(None), F.data.startswith("gender_"))
+async def recover_gender_gate_after_restart(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    """Defense-in-depth DB recovery if a gender callback arrives while MemoryStorage state is empty."""
+    nav = await peek_current_prompted_gate_for_user(
+        async_session_maker,
+        callback.from_user.id,
+        platform="telegram",
+    )
+    if nav is None or nav.gate_kind != "profile:gender":
+        await callback.answer()
+        return
+    await _apply_rehydrated_gate_to_fsm(state, nav)
+    await process_test_gender(callback, state, bot)
+
+
 @router.callback_query(UserStates.awaiting_gender, F.data.startswith("gender_"))
 async def process_test_gender(callback: CallbackQuery, state: FSMContext, bot: Bot):
     gender_code = callback.data.split("_")[-1]
@@ -30556,10 +30708,36 @@ async def _restore_test_state_from_db(message: Message, state: FSMContext, bot: 
     return True
 
 
+async def _restore_navigation_gate_from_db(message: Message, state: FSMContext, bot: Bot) -> bool:
+    """Defense-in-depth DB recovery if a text message arrives while MemoryStorage state is empty."""
+    current_state = state.get_state()
+    if inspect.isawaitable(current_state):
+        current_state = await current_state
+    if current_state is not None:
+        return False
+    nav = await peek_current_prompted_gate_for_user(
+        async_session_maker,
+        message.from_user.id,
+        platform="telegram",
+    )
+    if nav is None or not (nav.gate_kind or "").startswith("profile:"):
+        return False
+    await _apply_rehydrated_gate_to_fsm(state, nav)
+    if nav.gate_kind == "profile:name":
+        await process_user_name(message, state, bot)
+        return True
+    if nav.gate_kind == "profile:age":
+        await process_test_age(message, state, bot)
+        return True
+    return False
+
+
 @router.message(F.text, StateFilter(None))
 async def handle_ai_chat(message: Message, state: FSMContext, bot: Bot):
     user_id = message.from_user.id
     if await _restore_test_state_from_db(message, state, bot):
+        return
+    if await _restore_navigation_gate_from_db(message, state, bot):
         return
     locale = await _get_user_locale(user_id)
 

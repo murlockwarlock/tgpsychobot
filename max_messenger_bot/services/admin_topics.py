@@ -8,7 +8,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from ..api import MaxApiClient
-from ..keyboards import admin_topic_editor_keyboard, admin_topic_prompt_input_keyboard, admin_topic_prompt_keyboard, admin_topics_list_keyboard
+from ..keyboards import (
+    admin_topic_editor_keyboard,
+    admin_topic_prompt_input_keyboard,
+    admin_topic_prompt_keyboard,
+    admin_topics_list_keyboard,
+    callback_button,
+    inline_keyboard,
+)
 from ..legacy import SubscriptionConfig, Topic, async_session_maker
 from ..storage import StateStore
 from topic_management import delete_topic_with_dependencies
@@ -99,7 +106,11 @@ async def show_topic_prompt(client: MaxApiClient, chat_id: int, topic_id: int) -
 
 async def start_create_topic(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int) -> None:
     await states.set(user_id, chat_id, "admin_create_topic_name", {})
-    await client.send_message(chat_id=chat_id, text="Введите название новой темы.")
+    await client.send_message(
+        chat_id=chat_id,
+        text="Введите название новой темы.",
+        attachments=inline_keyboard([[callback_button("⬅️ Отмена", "admin_topics")]]),
+    )
 
 
 async def create_topic(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, text: str) -> None:
@@ -143,7 +154,11 @@ async def toggle_topics_position(client: MaxApiClient, chat_id: int) -> None:
 
 async def start_edit_topics_button_name(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int) -> None:
     await states.set(user_id, chat_id, "admin_topics_button_name", {})
-    await client.send_message(chat_id=chat_id, text="Введите новое название кнопки тем.")
+    await client.send_message(
+        chat_id=chat_id,
+        text="Введите новое название кнопки тем.",
+        attachments=inline_keyboard([[callback_button("⬅️ Отмена", "admin_topics")]]),
+    )
 
 
 async def save_topics_button_name(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, text: str) -> None:
@@ -165,7 +180,11 @@ async def save_topics_button_name(client: MaxApiClient, states: StateStore, chat
 
 async def start_edit_name(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, topic_id: int) -> None:
     await states.set(user_id, chat_id, "admin_edit_topic_name", {"topic_id": topic_id})
-    await client.send_message(chat_id=chat_id, text="Введите новое название темы.")
+    await client.send_message(
+        chat_id=chat_id,
+        text="Введите новое название темы.",
+        attachments=inline_keyboard([[callback_button("⬅️ Отмена", f"admin_edit_topic_{topic_id}")]]),
+    )
 
 
 async def save_name(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, text: str) -> None:
@@ -256,7 +275,11 @@ async def cancel_prompt_input(client: MaxApiClient, states: StateStore, chat_id:
 
 async def start_edit_intro(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, topic_id: int) -> None:
     await states.set(user_id, chat_id, "admin_edit_topic_intro", {"topic_id": topic_id})
-    await client.send_message(chat_id=chat_id, text="Отправьте новое приветственное сообщение темы.")
+    await client.send_message(
+        chat_id=chat_id,
+        text="Отправьте новое приветственное сообщение темы.",
+        attachments=inline_keyboard([[callback_button("⬅️ Отмена", f"admin_edit_topic_{topic_id}")]]),
+    )
 
 
 async def save_intro(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, text: str) -> None:

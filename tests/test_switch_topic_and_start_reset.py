@@ -121,6 +121,7 @@ from response_buttons import (
     extract_topic_switch_directive,
 )
 from result_history import SYSTEM_EVENT_ROLE, select_ai_history_messages
+from system_events import AITurnScopeSnapshot
 from tests.test_media_templates import source_png
 from topic_management import delete_topic_with_dependencies
 from translation_service import refresh_translation_cache
@@ -366,6 +367,9 @@ def _all_message_contents(req: dict[str, Any]) -> str:
 
 
 def _reset_global_runtime_state() -> None:
+    from topic_navigation_recovery import clear_local_superseded_navigations
+
+    clear_local_superseded_navigations()
     single_flight.clear()
     _user_tx_locks.clear()
     handlers.user_message_buffers.clear()
@@ -509,6 +513,14 @@ async def runtime_env(tmp_path, monkeypatch):
     max_client = MaxApiClient(token="max-test-token", base_url="http://max.local")
     max_client.bot_name = "psychobot_max"
     max_client._request = _fake_max_request
+    max_uploaded_files: list[tuple[str, str]] = []
+
+    async def _fake_max_upload_file(media_type: str, file_path: str) -> dict[str, Any]:
+        content_str = Path(file_path).read_text(encoding="utf-8")
+        max_uploaded_files.append((media_type, content_str))
+        return {"token": f"max-file-tok-{len(max_uploaded_files)}"}
+
+    max_client.upload_file = _fake_max_upload_file
     max_bot_app = MaxBotApplication(client=max_client)
 
     update_counter = 1000
@@ -3586,9 +3598,12 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     """
     sessions = runtime_env["sessions"]
     llm: FakeOpenRouterTransport = runtime_env["llm"]
+    dp: Dispatcher = runtime_env["dp"]
     bot: Bot = runtime_env["bot"]
+    tg_session: ValidatingTelegramSession = runtime_env["tg_session"]
     tg_send_text = runtime_env["tg_send_text"]
     tg_click = runtime_env["tg_click"]
+    max_app: MaxBotApplication = runtime_env["max_app"]
     max_send_text = runtime_env["max_send_text"]
     max_click = runtime_env["max_click"]
 
@@ -3599,9 +3614,14 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     max_admin_uid = MAX_ID_OFFSET + max_admin_raw
     max_user_uid = MAX_ID_OFFSET + max_user_raw
 
+    from database import KnowledgeBase
+    from aiogram.types import Document
+
     async with sessions() as session:
         cfg = await session.get(AIConfig, 1)
         cfg.memory_mode = MEMORY_MODE_RESET
+        gcfg_init = await session.get(BotGeneralConfig, 1)
+        gcfg_init.telegram_enabled_languages = json.dumps(["ru"])
         session.add_all([
             User(id=tg_admin, first_name="TgAdm", name="TgAdm", is_admin=True, accepted_disclaimer=True),
             User(id=tg_user, first_name="TgUsr", name="TgUsr", gender="male", accepted_disclaimer=True),
@@ -3620,7 +3640,10 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
                 is_active=True,
             ),
         ])
-        total_topics = handlers.PAGE_SIZE + 2
+        for kb_i in range(1, 13):
+            session.add(KnowledgeBase(id=900 + kb_i, filename=f"ui_kb_{kb_i:02d}.txt", indexed_content=f"KB_{kb_i}"))
+        # Seed `2 * PAGE_SIZE + 1` topics (31 topics -> 3 pages: 15 + 15 + 1) to test 3-page pagination boundaries & last-page clamp!
+        total_topics = 2 * handlers.PAGE_SIZE + 1
         for idx in range(total_topics):
             tid = 801 + idx
             session.add(
@@ -3635,7 +3658,8 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
                 )
             )
         await session.commit()
-    target_tid = 801 + handlers.PAGE_SIZE  # Guaranteed on Page 2 in Telegram!
+    target_tid = 801 + handlers.PAGE_SIZE  # Guaranteed on Page 2 (`Стр. 2/3` -> `Стр. 2/2`)!
+    page3_sole_tid = 801 + 2 * handlers.PAGE_SIZE  # Sole topic on Page 3 (`Стр. 3/3`)!
 
     def _tg_screen(calls: list[TelegramMethod[Any]]):
         return next(c for c in reversed(calls) if isinstance(c, (EditMessageText, SendMessage)) and getattr(c, "reply_markup", None))
@@ -3722,8 +3746,19 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(coll_scr, "Назад").callback_data, first_name="TgAdm"))
     assert {b.callback_data for b in _tg_buttons([gen_scr])} == expected_tg_general_cbs
 
-    # Subscreen: Языки -> Back to Общие настройки
+    # Subscreen: Языки -> enable multilingual -> Back -> toggle `Язык:` ON & OFF (verifying DB!) -> disable multilingual -> Back
     lang_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Языки").callback_data, first_name="TgAdm"))
+    lang_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(lang_scr, "Мультиязычность").callback_data, first_name="TgAdm"))
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(lang_scr, "⬅️ Назад").callback_data, first_name="TgAdm"))
+    assert {b.callback_data for b in _tg_buttons([gen_scr])} == expected_tg_general_cbs
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Язык:").callback_data, first_name="TgAdm"))
+    async with sessions() as session:
+        assert bool((await session.get(BotGeneralConfig, 1)).telegram_language_selection_enabled) is True
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Язык:").callback_data, first_name="TgAdm"))
+    async with sessions() as session:
+        assert bool((await session.get(BotGeneralConfig, 1)).telegram_language_selection_enabled) is False
+    lang_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Языки").callback_data, first_name="TgAdm"))
+    lang_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(lang_scr, "Мультиязычность").callback_data, first_name="TgAdm"))
     gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(lang_scr, "⬅️ Назад").callback_data, first_name="TgAdm"))
     assert {b.callback_data for b in _tg_buttons([gen_scr])} == expected_tg_general_cbs
 
@@ -3735,11 +3770,31 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     assert "Возврат в основной диалог по /start: <b>ВКЛ</b>" in (gen_scr.text or "")
     adm_root = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "В админ-панель").callback_data, first_name="TgAdm"))
 
-    # 2. Telegram Topics List Pagination -> Topic Editor -> Prompt Editor (Cancel & Save) -> Page-preserving Back
+    # 2. Telegram 3-page Topics List pagination boundaries (`1/3 -> 2/3 -> 3/3`), destructive delete clamping `3/3 -> 2/2`,
+    #    Topic Editor, Prompt Download bytes, `.txt` upload, `🗑️ Сбросить промпт` DB + runtime fallback AI prompt proof!
     topics_p1 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(adm_root, "Темы").callback_data, first_name="TgAdm"))
-    assert "Стр. 1/2" in (topics_p1.text or "")
+    assert "Стр. 1/3" in (topics_p1.text or "")
+    assert not any("⬅️ Назад" == (b.text or "") for b in _tg_buttons([topics_p1]))
+    assert any("Далее ➡️" == (b.text or "") for b in _tg_buttons([topics_p1]))
+
     topics_p2 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p1, "Далее ➡️").callback_data, first_name="TgAdm"))
+    assert "Стр. 2/3" in (topics_p2.text or "")
+    assert any("⬅️ Назад" == (b.text or "") for b in _tg_buttons([topics_p2]))
+    assert any("Далее ➡️" == (b.text or "") for b in _tg_buttons([topics_p2]))
+
+    topics_p3 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p2, "Далее ➡️").callback_data, first_name="TgAdm"))
+    assert "Стр. 3/3" in (topics_p3.text or "")
+    assert any("⬅️ Назад" == (b.text or "") for b in _tg_buttons([topics_p3]))
+    assert not any("Далее ➡️" == (b.text or "") for b in _tg_buttons([topics_p3]))
+
+    # Open sole topic on Page 3 -> destructive delete -> clamps cleanly to `Стр. 2/2`!
+    ed_p3 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p3, f"UI Тема {page3_sole_tid}").callback_data, first_name="TgAdm"))
+    del_confirm_p3 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(ed_p3, "🗑️ Удалить тему").callback_data, first_name="TgAdm"))
+    topics_p2 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(del_confirm_p3, "✅ Да, удалить тему").callback_data, first_name="TgAdm"))
     assert "Стр. 2/2" in (topics_p2.text or "")
+    async with sessions() as session:
+        assert await session.get(Topic, page3_sole_tid) is None
+
     topics_p1_back = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p2, "⬅️ Назад").callback_data, first_name="TgAdm"))
     assert "Стр. 1/2" in (topics_p1_back.text or "")
     topics_p2 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p1_back, "Далее ➡️").callback_data, first_name="TgAdm"))
@@ -3773,29 +3828,79 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     }
     assert {b.text for b in _tg_buttons([ed_scr])} == expected_tg_topic_editor_labels
 
-    # Open Topic Prompt Editor -> assert exact visible buttons -> Cancel (`⬅️ Назад`) -> reopen -> Save new prompt -> verify!
+    # Open Topic Prompt Editor -> assert exact visible buttons -> Cancel (`⬅️ Назад`) -> FSM cleared!
     pr_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(ed_scr, "Системный промпт").callback_data, first_name="TgAdm"))
     assert {b.text for b in _tg_buttons([pr_scr])} == {"📥 Скачать промпт", "🗑️ Сбросить промпт", "⬅️ Назад"}
 
-    # Click `⬅️ Назад` (Cancel FSM prompt edit) -> returns directly to Topic Editor!
     ed_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(pr_scr, "⬅️ Назад").callback_data, first_name="TgAdm"))
     assert f"<b>ID темы:</b> <code>{target_tid}</code>" in (ed_scr.text or "")
+    tg_admin_fsm = dp.fsm.get_context(bot=bot, chat_id=tg_admin, user_id=tg_admin)
+    assert await tg_admin_fsm.get_state() is None
 
-    # Re-enter Topic Prompt Editor -> Download -> Save updated prompt text!
+    # Re-enter Topic Prompt Editor -> verify `📥 Скачать промпт` SendDocument bytes -> upload `.txt` Document -> verify DB!
     pr_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(ed_scr, "Системный промпт").callback_data, first_name="TgAdm"))
-    await tg_click(tg_admin, anchor, _tg_btn_by_text(pr_scr, "Скачать промпт").callback_data, first_name="TgAdm")
+    dl_calls = await tg_click(tg_admin, anchor, _tg_btn_by_text(pr_scr, "Скачать промпт").callback_data, first_name="TgAdm")
+    sent_doc = next(c for c in dl_calls if isinstance(c, SendDocument))
+    assert sent_doc.document.data.decode("utf-8") == f"ORIG_UI_PROMPT_{target_tid}"
+    assert f"topic_{target_tid}_" in (sent_doc.document.filename or "")
+
+    tg_session.file_contents["prompt_upload_doc_1"] = f"UPLOADED_DOC_PROMPT_{target_tid}".encode("utf-8")
+    before_doc_up = len(tg_session.calls)
+    await dp.feed_update(
+        bot,
+        Update(
+            update_id=9851,
+            message=Message(
+                message_id=9851,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=tg_admin, type=ChatType.PRIVATE),
+                from_user=TgUser(id=tg_admin, is_bot=False, first_name="TgAdm"),
+                document=Document(file_id="prompt_upload_doc_1", file_unique_id="pud_1", file_name="prompt.txt"),
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    ed_after_doc = _tg_screen(tg_session.calls[before_doc_up:])
+    anchor_after_doc = _tg_anchor(ed_after_doc, tg_admin)
     dl_dir = Path("downloaded_files")
-    dl_file = dl_dir / f"topic_{target_tid}_prompt.txt"
-    if dl_file.exists():
-        dl_file.unlink()
-    if dl_dir.exists() and not any(dl_dir.iterdir()):
+    if dl_dir.exists():
+        for f in dl_dir.iterdir():
+            f.unlink()
         dl_dir.rmdir()
+    async with sessions() as session:
+        assert (await session.get(Topic, target_tid)).system_prompt == f"UPLOADED_DOC_PROMPT_{target_tid}"
+
+    # Re-enter Topic Prompt Editor -> click `🗑️ Сбросить промпт` -> prove DB=None, FSM=None, download alerts, and AI uses fallback general prompt!
+    pr_scr = _tg_screen(await tg_click(tg_admin, anchor_after_doc, _tg_btn_by_text(ed_after_doc, "Системный промпт").callback_data, first_name="TgAdm"))
+    reset_calls = await tg_click(tg_admin, anchor_after_doc, _tg_btn_by_text(pr_scr, "🗑️ Сбросить промпт").callback_data, first_name="TgAdm")
+    assert any(isinstance(c, AnswerCallbackQuery) and c.show_alert and "сброшен" in (c.text or "").lower() for c in reset_calls)
+    assert await tg_admin_fsm.get_state() is None
+    ed_after_reset = _tg_screen(reset_calls)
+    assert _tg_btn_by_text(ed_after_reset, "К списку тем").callback_data == "admin_topics_page_1"
+    async with sessions() as session:
+        t_reset = await session.get(Topic, target_tid)
+        assert t_reset.system_prompt is None and t_reset.system_prompt_updated_at is None
+
+    # Clicking `📥 Скачать промпт` when prompt is None returns alert without SendDocument!
+    pr_scr_empty = _tg_screen(await tg_click(tg_admin, anchor_after_doc, _tg_btn_by_text(ed_after_reset, "Системный промпт").callback_data, first_name="TgAdm"))
+    empty_dl_calls = await tg_click(tg_admin, anchor_after_doc, _tg_btn_by_text(pr_scr_empty, "Скачать промпт").callback_data, first_name="TgAdm")
+    assert any(isinstance(c, AnswerCallbackQuery) and c.show_alert and "нет собственного промпта" in (c.text or "") for c in empty_dl_calls)
+    assert not any(isinstance(c, SendDocument) for c in empty_dl_calls)
+
+    # Real user enters topic while prompt is reset (`None`) -> real AI request falls back to `AIConfig.system_prompt`!
+    await tg_send_text(tg_user, f"/start topic_{target_tid}")
+    llm.requests.clear()
+    llm.queue("Ответ по общему промпту после сброса промпта темы!")
+    await tg_send_text(tg_user, "Вопрос в тему со сброшенным промптом")
+    assert "MAIN_DISPATCHER_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+    assert f"UPLOADED_DOC_PROMPT_{target_tid}" not in _system_prompt_of(llm.requests[-1])
+
+    # Now save new custom prompt text in Topic Prompt Editor -> preserves Page 2 (`Стр. 2/2`) -> return to Admin Panel!
     save_calls = await tg_send_text(tg_admin, f"SAVED_TG_UI_PROMPT_{target_tid} с возвратом [SWITCH_TOPIC: MAIN]", is_admin=True, first_name="TgAdm")
     ed_after_save = _tg_screen(save_calls)
     anchor_after_save = _tg_anchor(ed_after_save, tg_admin)
     assert f"<b>ID темы:</b> <code>{target_tid}</code>" in (ed_after_save.text or "")
 
-    # Return to Topics List -> preserves Page 2 (`Стр. 2/2`) -> return to Admin Panel!
     list_p2_again = _tg_screen(await tg_click(tg_admin, anchor_after_save, _tg_btn_by_text(ed_after_save, "К списку тем").callback_data, first_name="TgAdm"))
     assert "Стр. 2/2" in (list_p2_again.text or "")
     adm_root = _tg_screen(await tg_click(tg_admin, anchor_after_save, _tg_btn_by_text(list_p2_again, "В админ-панель").callback_data, first_name="TgAdm"))
@@ -3837,8 +3942,46 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     assert "Возврат в основной диалог по /start: <b>ВКЛ</b>" in (mx_gen.get("text") or "")
     mx_adm_root = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Назад")["payload"]))
 
-    # 4) MAX Admin Panel -> Topics List -> Topic Editor -> Both Prompt Editor flows (Cancel & Save preserving exact parent!)
+    # 4) MAX Admin Panel -> Topics List (execute ALL list buttons!) -> Topic Editor (execute ALL 14 buttons!) -> Prompt Card (execute ALL 3 buttons!)
     mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_adm_root, "Темы")["payload"]))
+
+    # Execute MAX Topics List controls: toggle enabled, toggle position, rename button (Cancel + Save), create topic (Cancel + Save -> Delete)!
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "Темы диалогов:")["payload"]))
+    async with sessions() as session:
+        assert bool((await session.get(SubscriptionConfig, 1)).topics_enabled) is False
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "Темы диалогов:")["payload"]))
+    async with sessions() as session:
+        assert bool((await session.get(SubscriptionConfig, 1)).topics_enabled) is True
+
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "Кнопка тем:")["payload"]))
+    async with sessions() as session:
+        assert bool((await session.get(SubscriptionConfig, 1)).topics_btn_on_top) is True
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "Кнопка тем:")["payload"]))
+    async with sessions() as session:
+        assert bool((await session.get(SubscriptionConfig, 1)).topics_btn_on_top) is False
+
+    mx_btn_name_in = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "Название:")["payload"]))
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_btn_name_in, "⬅️ Отмена")["payload"]))
+    assert await max_app.states.get(max_admin_uid) is None
+    await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "Название:")["payload"])
+    mx_topics_list = _max_last_msg(await max_send_text(max_admin_raw, "Темы MAX"))
+    async with sessions() as session:
+        assert (await session.get(SubscriptionConfig, 1)).topics_btn_name == "Темы MAX"
+
+    mx_create_in = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "➕ Создать тему")["payload"]))
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_create_in, "⬅️ Отмена")["payload"]))
+    assert await max_app.states.get(max_admin_uid) is None
+    await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "➕ Создать тему")["payload"])
+    mx_temp_ed = _max_last_msg(await max_send_text(max_admin_raw, "MAX Временная Тема"))
+    async with sessions() as session:
+        temp_topic = await session.scalar(select(Topic).where(Topic.name == "MAX Временная Тема"))
+        assert temp_topic is not None
+        temp_tid = temp_topic.id
+    # Destructive action on MAX Topic Editor: `🗑️ Удалить тему` deletes from DB and returns to Topics List!
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_temp_ed, "🗑️ Удалить тему")["payload"]))
+    async with sessions() as session:
+        assert await session.get(Topic, temp_tid) is None
+
     mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, f"UI Тема {target_tid}")["payload"]))
     assert f"<b>ID темы:</b> <code>{target_tid}</code>" in (mx_ed.get("text") or "")
     assert f"<code>[SWITCH_TOPIC: {target_tid}]</code>" in (mx_ed.get("text") or "")
@@ -3861,20 +4004,70 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
         "⬅️ К темам",
     }
     assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
+    mx_link_btn = _max_btn_by_text(mx_ed, "🔗 Открыть тему")
+    assert mx_link_btn.get("type") == "link" and mx_link_btn.get("url") == f"https://max.ru/psychobot_max?start=topic_{target_tid}"
+
+    executed_mx_editor_payloads: set[str] = {f"admin_topic_delete_{target_tid}"}  # Destructive delete verified above on `temp_tid`
+
+    async def _press_mx_ed(needle: str) -> dict[str, Any]:
+        btn = _max_btn_by_text(mx_ed, needle)
+        executed_mx_editor_payloads.add(btn["payload"])
+        return _max_last_msg(await max_click(max_admin_raw, btn["payload"]))
+
+    # Name: Cancel + Save
+    mx_name_in = await _press_mx_ed("✏️ Название")
+    mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_name_in, "⬅️ Отмена")["payload"]))
+    assert await max_app.states.get(max_admin_uid) is None
+    await _press_mx_ed("✏️ Название")
+    mx_ed = _max_last_msg(await max_send_text(max_admin_raw, f"UI Тема {target_tid} MAX"))
+    async with sessions() as session:
+        assert (await session.get(Topic, target_tid)).name == f"UI Тема {target_tid} MAX"
+
+    # Intro: Cancel + Save
+    mx_intro_in = await _press_mx_ed("💬 Приветственное сообщение")
+    mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_intro_in, "⬅️ Отмена")["payload"]))
+    assert await max_app.states.get(max_admin_uid) is None
+    await _press_mx_ed("💬 Приветственное сообщение")
+    mx_ed = _max_last_msg(await max_send_text(max_admin_raw, f"Приветствие MAX {target_tid}"))
+    async with sessions() as session:
+        assert (await session.get(Topic, target_tid)).start_message == f"Приветствие MAX {target_tid}"
+
+    # All 5 toggles on MAX Topic Editor (mutate DB & toggle back to active/accessible state!)
+    for toggle_needle, attr_name, flipped_val in (
+        ("Сделать неактивной", "is_active", False),
+        ("Только для админов:", "admin_only", True),
+        ("Показать в меню", "show_in_main_menu", True),
+        ("Убрать из списка", "show_in_list", False),
+        ("Начинать диалог сразу:", "auto_start_dialogue", True),
+    ):
+        mx_ed = await _press_mx_ed(toggle_needle)
+        async with sessions() as session:
+            assert bool(getattr(await session.get(Topic, target_tid), attr_name)) is flipped_val
+    for restore_needle in ("Сделать активной", "Только для админов:", "Убрать из меню", "Показать в списке", "Начинать диалог сразу:"):
+        mx_ed = await _press_mx_ed(restore_needle)
+
+    # KB assignment subscreen with pagination (`1/2 -> ➡️ 2/2 -> ⬅️ 1/2`), toggle KB file, Back to Topic Editor!
+    mx_kb_p1 = await _press_mx_ed("📚 База знаний темы")
+    mx_kb_p2 = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p1, "➡️")["payload"]))
+    mx_kb_p1 = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p2, "⬅️")["payload"]))
+    mx_kb_p1 = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p1, "ui_kb_01.txt")["payload"]))
+    mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_kb_p1, "К теме")["payload"]))
+
+    # Media library subscreen -> Back to Topic Editor!
+    mx_media = await _press_mx_ed("🖼️ Медиатека")
+    mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_media, "К теме")["payload"]))
 
     # Flow A: Topic Editor -> `✏️ Изменить системный промпт` -> `⬅️ Отмена` returns directly to Topic Editor!
-    mx_pr_in_a = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "✏️ Изменить системный промпт")["payload"]))
+    mx_pr_in_a = await _press_mx_ed("✏️ Изменить системный промпт")
     assert [b.get("text") for b in _max_btns_of(mx_pr_in_a)] == ["⬅️ Отмена"]
     mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_pr_in_a, "⬅️ Отмена")["payload"]))
-    assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
 
     # Flow A Save: Topic Editor -> `✏️ Изменить системный промпт` -> send text -> returns to Topic Editor!
-    await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "✏️ Изменить системный промпт")["payload"])
+    await _press_mx_ed("✏️ Изменить системный промпт")
     mx_ed = _max_last_msg(await max_send_text(max_admin_raw, f"MAX_EDITOR_SAVED_PROMPT_{target_tid}"))
-    assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
 
     # Flow B: Topic Editor -> `📝 Системный промпт` -> assert exact 3 buttons -> `✏️ Изменить` -> `⬅️ Отмена` returns to Prompt Card!
-    mx_pr_card = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "📝 Системный промпт")["payload"]))
+    mx_pr_card = await _press_mx_ed("📝 Системный промпт")
     assert {b.get("text") for b in _max_btns_of(mx_pr_card)} == {"✏️ Изменить", "📥 Скачать", "⬅️ Назад"}
     assert f"MAX_EDITOR_SAVED_PROMPT_{target_tid}" in (mx_pr_card.get("text") or "")
 
@@ -3882,16 +4075,21 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     mx_pr_card = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_pr_in_b, "⬅️ Отмена")["payload"]))
     assert {b.get("text") for b in _max_btns_of(mx_pr_card)} == {"✏️ Изменить", "📥 Скачать", "⬅️ Назад"}
 
-    # Flow B Save: Prompt Card -> `✏️ Изменить` -> send text -> returns to Prompt Card -> `📥 Скачать` -> `⬅️ Назад` -> `⬅️ К темам` -> `⬅️ В админ-панель`!
+    # Flow B Save: Prompt Card -> `✏️ Изменить` -> send text -> returns to Prompt Card -> `📥 Скачать` (verify bytes!) -> `⬅️ Назад` -> `⬅️ К темам` -> `⬅️ В админ-панель`!
     await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "✏️ Изменить")["payload"])
     mx_pr_card = _max_last_msg(await max_send_text(max_admin_raw, f"FINAL_SHARED_UI_PROMPT_{target_tid}"))
     assert {b.get("text") for b in _max_btns_of(mx_pr_card)} == {"✏️ Изменить", "📥 Скачать", "⬅️ Назад"}
     assert f"FINAL_SHARED_UI_PROMPT_{target_tid}" in (mx_pr_card.get("text") or "")
 
-    await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "📥 Скачать")["payload"])
+    dl_mx_calls = await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "📥 Скачать")["payload"])
+    assert any(f"topic_{target_tid}_system_prompt.txt" in str(c.get("body")) for c in dl_mx_calls)
+
     mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "⬅️ Назад")["payload"]))
-    assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
-    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "⬅️ К темам")["payload"]))
+    mx_topics_list = await _press_mx_ed("⬅️ К темам")
+    expected_all_mx_ed_cb_payloads = {b["payload"] for b in _max_btns_of(mx_ed) if b.get("type") == "callback"}
+    assert executed_mx_editor_payloads == expected_all_mx_ed_cb_payloads, (
+        f"Unexecuted MAX Topic Editor buttons: {expected_all_mx_ed_cb_payloads - executed_mx_editor_payloads}"
+    )
     mx_adm_root = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "⬅️ В админ-панель")["payload"]))
     assert "админ-панель MAX" in (mx_adm_root.get("text") or "")
 
@@ -3949,3 +4147,949 @@ async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_en
     llm.queue("Остаёмся в теме MAX при ВЫКЛ.")
     await max_send_text(max_user_raw, "Проверка ВЫКЛ MAX")
     assert f"FINAL_SHARED_UI_PROMPT_{target_tid}" in _system_prompt_of(llm.requests[-1])
+
+
+@pytest.mark.asyncio
+async def test_mass_awaiting_gate_recovery_0_1_20_21_100_mixed_cold_restart_tg_and_max(runtime_env):
+    """Final Pre-Acceptance Item 1 proof:
+    - Verifies 0, 1, 20, 21, and 100 waiting `awaiting_gate` users under default `limit=20` (no arbitrary huge limit).
+    - Mixes 100 Telegram `awaiting_gate` users (across `profile:name`, `profile:age`, `profile:gender`, `disclaimer`),
+      25 MAX `awaiting_gate` users (including wiped `MaxState` recovery + persistent `StateStore`),
+      22 non-gate unfinished navigations (`intent_saved`, `switched`, `welcome_sent`, `kickoff_queued` > 20!),
+      and 6 superseded `awaiting_gate` users.
+    - Cold restart with fresh `MemoryStorage()` / `Dispatcher` & fresh `MaxBotApplication`:
+      * Rehydrates 100/100 Telegram waiting users and 25/25 MAX waiting users;
+      * Does NOT rehydrate any of the 6 superseded users (marks them `superseded` and clears stale `MaxState`);
+      * Recovers all 22 non-gate unfinished operations past `limit=20`;
+      * Emits ZERO duplicate prompts and ZERO duplicate welcomes for already-prompted gate users;
+      * Real post-restart user responses for `name` (#21), `age` (#46), `gender` (#71), and `disclaimer` (#100)
+        complete the original navigation and execute the target topic's system prompt!
+    """
+    import topic_navigation_recovery as tnr
+    from database import PendingTopicNavigation
+    from handlers import UserStates
+    from result_history import record_topic_welcome_shown
+    from system_events import record_navigation_system_event
+
+    sessions = runtime_env["sessions"]
+    llm: FakeOpenRouterTransport = runtime_env["llm"]
+    bot: Bot = runtime_env["bot"]
+    tg_session: ValidatingTelegramSession = runtime_env["tg_session"]
+    max_client: MaxApiClient = runtime_env["max_client"]
+    max_captured: list[dict[str, Any]] = runtime_env["max_captured"]
+
+    async with sessions() as session:
+        disc = await session.get(Content, "disclaimer")
+        disc.is_visible = True
+        disc.text_content = "МАССОВЫЙ ДИСКЛЕЙМЕР ТЕСТА"
+        gcfg = await session.get(BotGeneralConfig, 1)
+        gcfg.profile_collect_name = True
+        gcfg.profile_collect_gender = True
+        gcfg.profile_collect_age = True
+        session.add_all([
+            Topic(
+                id=911,
+                name="Массовая АвтоТема 911",
+                system_prompt="MASS_TOPIC_911_PROMPT_MARKER",
+                start_message="ПРИВЕТСТВИЕ_МАССОВОЙ_911",
+                is_active=True,
+                auto_start_dialogue=True,
+            ),
+            Topic(
+                id=912,
+                name="Ручная Тема 912",
+                system_prompt="MANUAL_TOPIC_912_PROMPT",
+                start_message="ПРИВЕТСТВИЕ_912",
+                is_active=True,
+                auto_start_dialogue=False,
+            ),
+        ])
+        await session.commit()
+
+    async def _seed_prompted_tg_gate_batch(base_uid: int, count: int) -> list[tuple[int, str]]:
+        created: list[tuple[int, str]] = []
+        gate_cycle = ("profile:name", "profile:age", "profile:gender", "disclaimer")
+        now = datetime.utcnow()
+        async with sessions() as session:
+            for idx in range(count):
+                uid = base_uid + idx
+                g_kind = gate_cycle[idx % 4]
+                u = User(
+                    id=uid,
+                    first_name=f"U{uid}",
+                    name=(None if g_kind == "profile:name" else f"Name{uid}"),
+                    gender=(None if g_kind == "profile:gender" else "female"),
+                    age=(None if g_kind == "profile:age" else "30"),
+                    accepted_disclaimer=(g_kind != "disclaimer"),
+                    current_dialogue_id=2,
+                    current_topic_id=911,
+                )
+                session.add(u)
+                await session.flush()
+                nav_ev = await record_navigation_system_event(
+                    session,
+                    user_id=uid,
+                    dialogue_id=2,
+                    topic_id=911,
+                    text='[СИСТЕМНОЕ СООБЩЕНИЕ: Пользователь выбрал тему "Массовая АвтоТема 911"]',
+                )
+                welcome_needed = g_kind != "disclaimer"
+                if not welcome_needed:
+                    await record_topic_welcome_shown(session, uid, 2, 911)
+                nav_row = PendingTopicNavigation(
+                    user_id=uid,
+                    platform="telegram",
+                    chat_id=uid,
+                    origin="ai_turn",
+                    target_kind="topic",
+                    target_topic_id=911,
+                    source_dialogue_id=1,
+                    source_topic_id=None,
+                    source_system_event_id=0,
+                    target_dialogue_id=2,
+                    navigation_message_id=nav_ev.id,
+                    synthetic_prompt="[СИСТЕМНОЕ СООБЩЕНИЕ: Пользователь вошел в тему]",
+                    memory_mode="topic",
+                    restored=False,
+                    welcome_needed=welcome_needed,
+                    kickoff_needed=True,
+                    kickoff_kind="first_entry",
+                    auto_nav_chain_json=tnr.serialize_auto_nav_chain(AutoNavigationChain.from_user_turn(None)),
+                    status=tnr.NAV_STATUS_AWAITING_GATE,
+                    gate_kind=g_kind,
+                    gate_prompt_send_started_at=now,
+                    gate_prompt_sent_at=now,
+                    welcome_send_started_at=(None if welcome_needed else now),
+                )
+                session.add(nav_row)
+                created.append((uid, g_kind))
+            await session.commit()
+        return created
+
+    expected_state_map = {
+        "profile:name": UserStates.awaiting_name.state,
+        "profile:age": UserStates.awaiting_age.state,
+        "profile:gender": UserStates.awaiting_gender.state,
+        "disclaimer": UserStates.awaiting_disclaimer_acceptance.state,
+    }
+
+    # --- 1. Exact boundary counts: 0, 1, 20, 21 waiting users with default `limit=20` ---
+    for step_idx, count in enumerate((0, 1, 20, 21)):
+        async with sessions() as session:
+            await session.execute(PendingTopicNavigation.__table__.delete())
+            await session.commit()
+        seeded = await _seed_prompted_tg_gate_batch(20_000 + step_idx * 500, count)
+        _reset_global_runtime_state()
+        fresh_dp = _boot_fresh_telegram_dispatcher()
+        before_calls = len(tg_session.calls)
+        await handlers.process_pending_telegram_certificate_continuations(
+            bot,
+            dispatcher=fresh_dp,
+            grace_seconds=0.0,
+            limit=20,  # Explicit default limit=20!
+            startup=True,
+        )
+        assert _tg_visible_texts(tg_session.calls[before_calls:]) == []
+        for uid, g_kind in seeded:
+            ctx = fresh_dp.fsm.get_context(bot=bot, chat_id=uid, user_id=uid)
+            assert await ctx.get_state() == expected_state_map[g_kind], f"Failed at count={count}, uid={uid}, gate={g_kind}"
+
+    # --- 2. 100 TG gate users + 25 MAX gate users + 22 active non-gate operations + 6 superseded gate users ---
+    async with sessions() as session:
+        await session.execute(PendingTopicNavigation.__table__.delete())
+        await session.commit()
+
+    # Interleave active non-gate rows BEFORE, BETWEEN, and AFTER the 100 gate rows!
+    seeded_100_tg: list[tuple[int, str]] = []
+    seeded_100_tg.extend(await _seed_prompted_tg_gate_batch(30_000, 15))
+
+    # Seed 22 active `kickoff_queued` rows (> 20!) so non-gate recovery ALSO crosses `limit=20`!
+    active_due_uids: list[int] = []
+    now = datetime.utcnow()
+    async with sessions() as session:
+        for d_idx in range(22):
+            duid = 40_000 + d_idx
+            active_due_uids.append(duid)
+            session.add(
+                User(
+                    id=duid,
+                    first_name=f"Due{duid}",
+                    name=f"Due{duid}",
+                    gender="male",
+                    age="35",
+                    accepted_disclaimer=True,
+                    current_dialogue_id=2,
+                    current_topic_id=911,
+                )
+            )
+            await session.flush()
+            d_ev = await record_navigation_system_event(
+                session,
+                user_id=duid,
+                dialogue_id=2,
+                topic_id=911,
+                text="[СИСТЕМНОЕ СООБЩЕНИЕ: Вход]",
+            )
+            await record_topic_welcome_shown(session, duid, 2, 911)
+            session.add(
+                PendingTopicNavigation(
+                    user_id=duid,
+                    platform="telegram",
+                    chat_id=duid,
+                    origin="ai_turn",
+                    target_kind="topic",
+                    target_topic_id=911,
+                    source_dialogue_id=1,
+                    source_topic_id=None,
+                    source_system_event_id=0,
+                    target_dialogue_id=2,
+                    navigation_message_id=d_ev.id,
+                    synthetic_prompt="[СИСТЕМНОЕ СООБЩЕНИЕ: Автостарт]",
+                    memory_mode="topic",
+                    restored=False,
+                    welcome_needed=False,
+                    kickoff_needed=True,
+                    kickoff_kind="first_entry",
+                    auto_nav_chain_json=tnr.serialize_auto_nav_chain(AutoNavigationChain.from_user_turn(None)),
+                    status=tnr.NAV_STATUS_KICKOFF_QUEUED,
+                    welcome_send_started_at=now,
+                )
+            )
+        await session.commit()
+
+    # Seed 6 superseded gate rows (user already moved to Topic 912 after gate row was created!)
+    superseded_tg_uids: list[int] = []
+    superseded_mx_uids: list[int] = []
+    temp_sup_tg = await _seed_prompted_tg_gate_batch(50_000, 4)
+    async with sessions() as session:
+        for sup_uid, _ in temp_sup_tg:
+            superseded_tg_uids.append(sup_uid)
+            u_sup = await session.get(User, sup_uid)
+            u_sup.current_topic_id = 912
+            await record_navigation_system_event(
+                session,
+                user_id=sup_uid,
+                dialogue_id=2,
+                topic_id=912,
+                text="[СИСТЕМНОЕ СООБЩЕНИЕ: Ручной уход в 912]",
+            )
+        await session.commit()
+
+    # Remaining 85 TG gate rows -> total 100 valid TG gate rows!
+    seeded_100_tg.extend(await _seed_prompted_tg_gate_batch(30_015, 85))
+    assert len(seeded_100_tg) == 100
+
+    # Seed 25 MAX `awaiting_gate` users (> 20!) + 2 superseded MAX `awaiting_gate` users!
+    seeded_25_mx: list[tuple[int, int, str]] = []
+    pending_mx_states_to_seed: list[tuple[int, int, str, dict[str, Any]]] = []
+    mx_state_store = MaxBotApplication(client=max_client).states
+    async with sessions() as session:
+        for m_idx in range(27):
+            m_raw = 60_000 + m_idx
+            m_uid = MAX_ID_OFFSET + m_raw
+            is_sup = m_idx >= 25
+            m_gate = ("profile:name", "profile:gender", "disclaimer")[m_idx % 3]
+            session.add(
+                User(
+                    id=m_uid,
+                    first_name=f"Mx{m_raw}",
+                    name=(None if m_gate == "profile:name" else f"MxName{m_raw}"),
+                    gender=(None if m_gate == "profile:gender" else "male"),
+                    accepted_disclaimer=(m_gate != "disclaimer"),
+                    current_dialogue_id=2,
+                    current_topic_id=(912 if is_sup else 911),
+                )
+            )
+            await session.flush()
+            m_ev = await record_navigation_system_event(
+                session,
+                user_id=m_uid,
+                dialogue_id=2,
+                topic_id=911,
+                text="[СИСТЕМНОЕ СООБЩЕНИЕ: MAX вход 911]",
+            )
+            m_welcome_needed = m_gate != "disclaimer"
+            if not m_welcome_needed:
+                await record_topic_welcome_shown(session, m_uid, 2, 911)
+            m_nav = PendingTopicNavigation(
+                user_id=m_uid,
+                platform="max",
+                chat_id=m_raw,
+                origin="ai_turn",
+                target_kind="topic",
+                target_topic_id=911,
+                source_dialogue_id=1,
+                source_topic_id=None,
+                source_system_event_id=0,
+                target_dialogue_id=2,
+                navigation_message_id=m_ev.id,
+                synthetic_prompt="[СИСТЕМНОЕ СООБЩЕНИЕ: MAX Автостарт]",
+                memory_mode="topic",
+                restored=False,
+                welcome_needed=m_welcome_needed,
+                kickoff_needed=True,
+                kickoff_kind="first_entry",
+                auto_nav_chain_json=tnr.serialize_auto_nav_chain(AutoNavigationChain.from_user_turn(None)),
+                status=tnr.NAV_STATUS_AWAITING_GATE,
+                gate_kind=m_gate,
+                gate_prompt_send_started_at=now,
+                gate_prompt_sent_at=now,
+                welcome_send_started_at=(None if m_welcome_needed else now),
+            )
+            session.add(m_nav)
+            await session.flush()
+            if is_sup:
+                await record_navigation_system_event(
+                    session,
+                    user_id=m_uid,
+                    dialogue_id=2,
+                    topic_id=912,
+                    text="[СИСТЕМНОЕ СООБЩЕНИЕ: MAX уход в 912]",
+                )
+                superseded_mx_uids.append(m_uid)
+                # Pre-populate a stale MaxState pointing to `m_nav.id` to prove startup cleans it up!
+                pending_mx_states_to_seed.append(
+                    (m_uid, m_raw, "awaiting_disclaimer_acceptance", {"pending_navigation_id": m_nav.id})
+                )
+            else:
+                seeded_25_mx.append((m_raw, m_uid, m_gate))
+                # Persist StateStore for half, leave half missing to prove both StateStore persistence AND startup rehydration!
+                if m_idx % 2 == 0:
+                    st_n = "awaiting_name" if m_gate == "profile:name" else ("awaiting_gender" if m_gate == "profile:gender" else "awaiting_disclaimer_acceptance")
+                    pending_mx_states_to_seed.append(
+                        (m_uid, m_raw, st_n, {"pending_navigation_id": m_nav.id, "is_onboarding": m_gate != "disclaimer"})
+                    )
+        await session.commit()
+    for st_uid, st_raw, st_name, st_payload in pending_mx_states_to_seed:
+        await mx_state_store.set(st_uid, st_raw, st_name, st_payload)
+
+    # Queue 22 LLM responses for the 22 active `kickoff_queued` users!
+    llm.requests.clear()
+    for d_idx in range(22):
+        llm.queue(f"Восстановленный автостарт #{d_idx}")
+
+    # COLD RESTART with fresh `MemoryStorage()` & fresh `MaxBotApplication` using default `limit=20`!
+    _reset_global_runtime_state()
+    fresh_dp = _boot_fresh_telegram_dispatcher()
+    fresh_max_app = MaxBotApplication(client=max_client)
+
+    before_tg_rec = len(tg_session.calls)
+    before_mx_rec = len(max_captured)
+    await handlers.process_pending_telegram_certificate_continuations(
+        bot,
+        dispatcher=fresh_dp,
+        grace_seconds=0.0,
+        limit=20,
+        startup=True,
+    )
+    await _drain_all_telegram_tasks()
+    await fresh_max_app.process_pending_certificate_continuations(
+        grace_seconds=0.0,
+        limit=20,
+        startup=True,
+    )
+    await _drain_all_max_tasks(fresh_max_app)
+
+    # All 22 active non-gate operations recovered (1 LLM call each, 0 extra calls for the 100+25 gate users!)
+    assert len(llm.requests) == 22
+    # Zero duplicate prompts or welcomes sent to any of the 100 TG or 25 MAX gate users!
+    tg_rec_calls = [
+        c for c in tg_session.calls[before_tg_rec:]
+        if isinstance(c, SendMessage) and int(c.chat_id) not in set(active_due_uids)
+    ]
+    assert tg_rec_calls == []
+    assert _max_visible_texts(max_captured[before_mx_rec:]) == []
+
+    # Verify ALL 100 TG waiting users have their exact FSM restored in the fresh MemoryStorage!
+    for uid, g_kind in seeded_100_tg:
+        ctx = fresh_dp.fsm.get_context(bot=bot, chat_id=uid, user_id=uid)
+        assert await ctx.get_state() == expected_state_map[g_kind], f"100-user batch missed uid={uid} gate={g_kind}"
+
+    # Verify ALL 25 MAX waiting users have their exact persistent StateStore state!
+    expected_mx_state_map = {
+        "profile:name": "awaiting_name",
+        "profile:gender": "awaiting_gender",
+        "disclaimer": "awaiting_disclaimer_acceptance",
+    }
+    for _m_raw, m_uid, m_gate in seeded_25_mx:
+        st_snap = await fresh_max_app.states.get(m_uid)
+        assert st_snap is not None and st_snap.state == expected_mx_state_map[m_gate]
+
+    # Verify ALL 6 superseded users (4 TG + 2 MAX) were marked `superseded` and have NO gate FSM!
+    for sup_uid in superseded_tg_uids:
+        ctx = fresh_dp.fsm.get_context(bot=bot, chat_id=sup_uid, user_id=sup_uid)
+        assert await ctx.get_state() is None
+    for sup_mx_uid in superseded_mx_uids:
+        assert await fresh_max_app.states.get(sup_mx_uid) is None
+    async with sessions() as session:
+        for sup_uid in superseded_tg_uids + superseded_mx_uids:
+            nav_sup = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == sup_uid))
+            assert nav_sup.status == tnr.NAV_STATUS_SUPERSEDED
+
+    # --- 3. Real user responses AFTER cold restart for users past index 20 across ALL 4 gate kinds (TG & MAX)! ---
+    # Pick indices >= 20 from `seeded_100_tg`:
+    uid_name_21 = next(u for idx, (u, gk) in enumerate(seeded_100_tg) if idx >= 20 and gk == "profile:name")
+    uid_age_46 = next(u for idx, (u, gk) in enumerate(seeded_100_tg) if idx >= 45 and gk == "profile:age")
+    uid_gender_71 = next(u for idx, (u, gk) in enumerate(seeded_100_tg) if idx >= 70 and gk == "profile:gender")
+    uid_disc_100 = next(u for idx, (u, gk) in enumerate(reversed(seeded_100_tg)) if gk == "disclaimer")
+
+    # (a) User past #20 responds to `name` -> welcome sent once + auto-start uses MASS_TOPIC_911_PROMPT_MARKER!
+    llm.requests.clear()
+    llm.queue("Автостарт 911 после имени (#21+)!")
+    b_n = len(tg_session.calls)
+    await fresh_dp.feed_update(
+        bot,
+        Update(
+            update_id=12001,
+            message=Message(
+                message_id=12001,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=uid_name_21, type=ChatType.PRIVATE),
+                from_user=TgUser(id=uid_name_21, is_bot=False, first_name="N21"),
+                text="Мария",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    t_n = _tg_visible_texts(tg_session.calls[b_n:])
+    assert sum("ПРИВЕТСТВИЕ_МАССОВОЙ_911" in t for t in t_n) == 1
+    assert any("Автостарт 911 после имени (#21+)!" in t for t in t_n)
+    assert len(llm.requests) == 1 and "MASS_TOPIC_911_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+
+    # (b) User past #45 responds to `age` -> welcome sent once + auto-start uses MASS_TOPIC_911_PROMPT_MARKER!
+    llm.requests.clear()
+    llm.queue("Автостарт 911 после возраста (#46+)!")
+    b_a = len(tg_session.calls)
+    await fresh_dp.feed_update(
+        bot,
+        Update(
+            update_id=12002,
+            message=Message(
+                message_id=12002,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=uid_age_46, type=ChatType.PRIVATE),
+                from_user=TgUser(id=uid_age_46, is_bot=False, first_name="A46"),
+                text="29",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    t_a = _tg_visible_texts(tg_session.calls[b_a:])
+    assert sum("ПРИВЕТСТВИЕ_МАССОВОЙ_911" in t for t in t_a) == 1
+    assert any("Автостарт 911 после возраста (#46+)!" in t for t in t_a)
+    assert len(llm.requests) == 1 and "MASS_TOPIC_911_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+
+    # (c) User past #70 clicks `gender_female` -> welcome sent once + auto-start uses MASS_TOPIC_911_PROMPT_MARKER!
+    llm.requests.clear()
+    llm.queue("Автостарт 911 после пола (#71+)!")
+    b_g = len(tg_session.calls)
+    await fresh_dp.feed_update(
+        bot,
+        Update(
+            update_id=12003,
+            callback_query=CallbackQuery(
+                id="cb-mass-g71",
+                from_user=TgUser(id=uid_gender_71, is_bot=False, first_name="G71"),
+                chat_instance="ci-g71",
+                message=Message(
+                    message_id=12003,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=uid_gender_71, type=ChatType.PRIVATE),
+                    text="Укажите ваш пол:",
+                ).as_(bot),
+                data="gender_female",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    t_g = _tg_visible_texts(tg_session.calls[b_g:])
+    assert sum("ПРИВЕТСТВИЕ_МАССОВОЙ_911" in t for t in t_g) == 1
+    assert any("Автостарт 911 после пола (#71+)!" in t for t in t_g)
+    assert len(llm.requests) == 1 and "MASS_TOPIC_911_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+
+    # (d) User #100 (`disclaimer`, `welcome_needed=False`) clicks `disclaimer_accepted` -> ZERO duplicate welcomes + 1 auto-start!
+    llm.requests.clear()
+    llm.queue("Автостарт 911 после дисклеймера (#100)!")
+    b_d = len(tg_session.calls)
+    await fresh_dp.feed_update(
+        bot,
+        Update(
+            update_id=12004,
+            callback_query=CallbackQuery(
+                id="cb-mass-d100",
+                from_user=TgUser(id=uid_disc_100, is_bot=False, first_name="D100"),
+                chat_instance="ci-d100",
+                message=Message(
+                    message_id=12004,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=uid_disc_100, type=ChatType.PRIVATE),
+                    text="МАССОВЫЙ ДИСКЛЕЙМЕР ТЕСТА",
+                ).as_(bot),
+                data="disclaimer_accepted",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    t_d = _tg_visible_texts(tg_session.calls[b_d:])
+    assert sum("ПРИВЕТСТВИЕ_МАССОВОЙ_911" in t for t in t_d) == 0  # Welcome was already shown before gate!
+    assert any("Автостарт 911 после дисклеймера (#100)!" in t for t in t_d)
+    assert len(llm.requests) == 1 and "MASS_TOPIC_911_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+
+    # (e) MAX users past index 20 (`profile:name` -> `gender_male` and `disclaimer_accepted` with `welcome_needed=False`)!
+    mx_raw_name_21, mx_uid_name_21, _ = next(it for idx, it in enumerate(seeded_25_mx) if idx >= 20 and it[2] == "profile:name")
+    mx_raw_disc_23, mx_uid_disc_23, _ = next(it for idx, it in enumerate(seeded_25_mx) if idx >= 20 and it[2] == "disclaimer")
+
+    llm.requests.clear()
+    llm.queue("MAX Автостарт 911 после имени и пола (#21+)!")
+    b_mx_n = len(max_captured)
+    await fresh_max_app.handle_update({
+        "update_type": "message_created",
+        "update_id": "mx-mass-name-21",
+        "message": {
+            "sender": {"user_id": mx_raw_name_21, "name": "Mx21"},
+            "recipient": {"chat_id": mx_raw_name_21},
+            "body": {"mid": "m-mn21", "text": "Максим"},
+        },
+    })
+    await fresh_max_app.handle_update({
+        "update_type": "message_callback",
+        "update_id": "mx-mass-gender-21",
+        "callback": {
+            "callback_id": "cb-mx-g21",
+            "payload": "gender_male",
+            "sender": {"user_id": mx_raw_name_21, "name": "Mx21"},
+        },
+        "message": {"mid": "m-mg21", "recipient": {"chat_id": mx_raw_name_21}, "body": {}},
+    })
+    await _drain_all_max_tasks(fresh_max_app)
+    mx_t_n = _max_visible_texts(max_captured[b_mx_n:])
+    assert sum("ПРИВЕТСТВИЕ_МАССОВОЙ_911" in t for t in mx_t_n) == 1
+    assert any("MAX Автостарт 911 после имени и пола (#21+)!" in t for t in mx_t_n)
+    assert len(llm.requests) == 1 and "MASS_TOPIC_911_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+
+    llm.requests.clear()
+    llm.queue("MAX Автостарт 911 после дисклеймера (#23+)!")
+    b_mx_d = len(max_captured)
+    await fresh_max_app.handle_update({
+        "update_type": "message_callback",
+        "update_id": "mx-mass-disc-23",
+        "callback": {
+            "callback_id": "cb-mx-d23",
+            "payload": "disclaimer_accepted",
+            "sender": {"user_id": mx_raw_disc_23, "name": "Mx23"},
+        },
+        "message": {"mid": "m-md23", "recipient": {"chat_id": mx_raw_disc_23}, "body": {}},
+    })
+    await _drain_all_max_tasks(fresh_max_app)
+    mx_t_d = _max_visible_texts(max_captured[b_mx_d:])
+    assert sum("ПРИВЕТСТВИЕ_МАССОВОЙ_911" in t for t in mx_t_d) == 0
+    assert any("MAX Автостарт 911 после дисклеймера (#23+)!" in t for t in mx_t_d)
+    assert len(llm.requests) == 1 and "MASS_TOPIC_911_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+    async with sessions() as session:
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == mx_uid_name_21))).status == tnr.NAV_STATUS_COMPLETED
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == mx_uid_disc_23))).status == tnr.NAV_STATUS_COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_post_fence_pre_send_race_preserves_active_fsm_and_gate_prompt_crash_before_mark_sent(
+    runtime_env,
+    monkeypatch,
+):
+    """Final Pre-Acceptance Item 3 proof (deterministic asyncio.Event barriers, zero sleep):
+    1) Race IMMEDIATELY AFTER `enter_navigation_gate()` succeeds, BEFORE FSM/`MaxState` mutation and outbound HTTP send:
+       manual switch + new active FSM state MUST NOT be overwritten by the stale transition, and 0 stale prompts sent.
+    2) Race IMMEDIATELY AFTER `begin_navigation_welcome_send()` succeeds, BEFORE outbound HTTP send (preventable pre-send race)
+       vs failure AFTER outbound HTTP send has started (technically inevitable ambiguity -> reconciled to `uncertain` with 0 blind retries).
+    3) Crash AFTER delivering onboarding/disclaimer prompt over HTTP, BEFORE `mark_navigation_gate_prompt_sent()`:
+       cold restart sends ZERO duplicate prompts, rehydrates FSM/`MaxState`, and user's answer completes navigation + target AI kickoff!
+    """
+    import topic_navigation_recovery as tnr
+    from database import PendingTopicNavigation
+
+    sessions = runtime_env["sessions"]
+    llm: FakeOpenRouterTransport = runtime_env["llm"]
+    dp: Dispatcher = runtime_env["dp"]
+    bot: Bot = runtime_env["bot"]
+    tg_session: ValidatingTelegramSession = runtime_env["tg_session"]
+    tg_send_text = runtime_env["tg_send_text"]
+    max_app: MaxBotApplication = runtime_env["max_app"]
+    max_client: MaxApiClient = runtime_env["max_client"]
+    max_captured: list[dict[str, Any]] = runtime_env["max_captured"]
+    max_send_text = runtime_env["max_send_text"]
+
+    tg_gate_race_uid = 9901
+    mx_gate_race_raw = 8901
+    mx_gate_race_uid = MAX_ID_OFFSET + mx_gate_race_raw
+
+    tg_wel_race_uid = 9902
+    mx_wel_race_raw = 8902
+    mx_wel_race_uid = MAX_ID_OFFSET + mx_wel_race_raw
+
+    tg_ambig_uid = 9903
+    tg_crash_gate_uid = 9904
+    mx_crash_gate_raw = 8904
+    mx_crash_gate_uid = MAX_ID_OFFSET + mx_crash_gate_raw
+    tg_crash_onb_uid = 9905
+
+    async with sessions() as session:
+        disc = await session.get(Content, "disclaimer")
+        disc.is_visible = False
+        disc.text_content = "ДИСКЛЕЙМЕР ITEM 3"
+        gcfg = await session.get(BotGeneralConfig, 1)
+        gcfg.profile_collect_name = False
+        session.add_all([
+            User(id=tg_gate_race_uid, first_name="G1", name=None, gender="female", accepted_disclaimer=False),
+            User(id=mx_gate_race_uid, first_name="G1M", name=None, gender="female", accepted_disclaimer=False),
+            User(id=tg_wel_race_uid, first_name="W1", name="W1", gender="male", accepted_disclaimer=True),
+            User(id=mx_wel_race_uid, first_name="W1M", name="W1M", gender="male", accepted_disclaimer=True),
+            User(id=tg_ambig_uid, first_name="Amb", name="Amb", gender="male", accepted_disclaimer=True),
+            User(id=tg_crash_gate_uid, first_name="CG", name="CG", gender="female", accepted_disclaimer=True),
+            User(id=mx_crash_gate_uid, first_name="CGM", name="CGM", gender="female", accepted_disclaimer=True),
+            User(id=tg_crash_onb_uid, first_name="CO", name="CO", gender="female", accepted_disclaimer=True),
+            Topic(id=931, name="Старая АвтоТема 931", system_prompt="OLD_931_PROMPT", start_message="СТАРОЕ_ПРИВЕТСТВИЕ_931", is_active=True, auto_start_dialogue=True),
+            Topic(id=932, name="Актуальная Тема 932", system_prompt="FRESH_932_PROMPT", start_message="АКТУАЛЬНОЕ_ПРИВЕТСТВИЕ_932", is_active=True, auto_start_dialogue=False),
+        ])
+        await session.commit()
+
+    # =========================================================================
+    # 1. Race IMMEDIATELY AFTER `enter_navigation_gate()` succeeds (TG & MAX)
+    # =========================================================================
+    tg_commit_g = await handlers._commit_telegram_turn_and_prepare_switch(
+        user_id=tg_gate_race_uid,
+        turn_snapshot=AITurnScopeSnapshot(dialogue_id=1, topic_id=None, last_system_event_id=0),
+        pending_user_message=("Старт", "Старт"),
+        assistant_content="Переход в 931",
+        assistant_ai_context="Переход в 931",
+        drawn_cards_info=None,
+        directive=TopicSwitchDirective("topic", 931, "[SWITCH_TOPIC: 931]"),
+        auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+        chat_id=tg_gate_race_uid,
+    )
+    mx_commit_g = await max_common._commit_max_ai_turn_and_prepare_switch(
+        user_id=mx_gate_race_uid,
+        turn_snapshot=AITurnScopeSnapshot(dialogue_id=1, topic_id=None, last_system_event_id=0),
+        assistant_text="Переход в 931 MAX",
+        directive=TopicSwitchDirective("topic", 931, "[SWITCH_TOPIC: 931]"),
+        auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+        chat_id=mx_gate_race_raw,
+    )
+    async with sessions() as session:
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = True
+        await session.commit()
+
+    orig_enter_gate = tnr.enter_navigation_gate
+    tg_after_enter = asyncio.Event()
+    tg_release_enter = asyncio.Event()
+    mx_after_enter = asyncio.Event()
+    mx_release_enter = asyncio.Event()
+
+    async def _barrier_after_enter_tg(*args, **kwargs):
+        gated = await orig_enter_gate(*args, **kwargs)
+        if kwargs.get("user_id") == tg_gate_race_uid and gated is not None:
+            tg_after_enter.set()
+            await tg_release_enter.wait()
+        return gated
+
+    async def _barrier_after_enter_mx(*args, **kwargs):
+        gated = await orig_enter_gate(*args, **kwargs)
+        if kwargs.get("user_id") == mx_gate_race_uid and gated is not None:
+            mx_after_enter.set()
+            await mx_release_enter.wait()
+        return gated
+
+    monkeypatch.setattr(handlers, "enter_navigation_gate", _barrier_after_enter_tg)
+    monkeypatch.setattr(max_common, "enter_navigation_gate", _barrier_after_enter_mx)
+
+    tg_fsm_g = dp.fsm.get_context(bot=bot, chat_id=tg_gate_race_uid, user_id=tg_gate_race_uid)
+    t_drive_tg_g = asyncio.create_task(
+        handlers._drive_telegram_pending_navigation(tg_commit_g.pending_navigation, bot, state=tg_fsm_g, in_ai_turn=True)
+    )
+    t_drive_mx_g = asyncio.create_task(
+        max_common._drive_max_pending_navigation(mx_commit_g.pending_navigation, max_client, states=max_app.states)
+    )
+    await tg_after_enter.wait()
+    await mx_after_enter.wait()
+
+    # Right AFTER `enter_navigation_gate()` succeeded, users manually switch to 932 and enter active FSM states!
+    await handlers._perform_telegram_topic_switch(tg_gate_race_uid, 932)
+    await tg_fsm_g.set_state("custom:keep_active_tg_932")
+    await tg_fsm_g.update_data(active_draft="must_not_be_overwritten_tg")
+
+    await max_topics.select_topic(max_client, mx_gate_race_raw, mx_gate_race_uid, 932, states=max_app.states)
+    await max_app.states.set(mx_gate_race_uid, mx_gate_race_raw, "custom_active_max_932", {"active_draft": "must_not_be_overwritten_mx"})
+
+    tg_calls_before_rel_g = len(tg_session.calls)
+    mx_calls_before_rel_g = len(max_captured)
+    tg_release_enter.set()
+    mx_release_enter.set()
+    await asyncio.gather(t_drive_tg_g, t_drive_mx_g)
+    monkeypatch.setattr(handlers, "enter_navigation_gate", orig_enter_gate)
+    monkeypatch.setattr(max_common, "enter_navigation_gate", orig_enter_gate)
+
+    # Active FSM & MaxState MUST be 100% intact, ZERO stale prompts sent, and `gate_prompt_send_started_at IS NULL`!
+    assert await tg_fsm_g.get_state() == "custom:keep_active_tg_932"
+    assert (await tg_fsm_g.get_data()) == {"active_draft": "must_not_be_overwritten_tg"}
+    mx_st_after_g = await max_app.states.get(mx_gate_race_uid)
+    assert mx_st_after_g is not None and mx_st_after_g.state == "custom_active_max_932"
+    assert mx_st_after_g.data == {"active_draft": "must_not_be_overwritten_mx"}
+    assert tg_session.calls[tg_calls_before_rel_g:] == []
+    assert max_captured[mx_calls_before_rel_g:] == []
+    async with sessions() as session:
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = False
+        r_tg_g = await session.get(PendingTopicNavigation, tg_commit_g.pending_navigation.id)
+        r_mx_g = await session.get(PendingTopicNavigation, mx_commit_g.pending_navigation.id)
+        assert r_tg_g.status == tnr.NAV_STATUS_SUPERSEDED and r_tg_g.gate_prompt_send_started_at is None
+        assert r_mx_g.status == tnr.NAV_STATUS_SUPERSEDED and r_mx_g.gate_prompt_send_started_at is None
+        await session.commit()
+
+    # =========================================================================
+    # 2. Race IMMEDIATELY AFTER `begin_navigation_welcome_send()` succeeds (preventable pre-HTTP)
+    #    vs mid-flight HTTP drop AFTER `bot.send_message` started (inevitable external ambiguity)
+    # =========================================================================
+    tg_commit_w = await handlers._commit_telegram_turn_and_prepare_switch(
+        user_id=tg_wel_race_uid,
+        turn_snapshot=AITurnScopeSnapshot(dialogue_id=1, topic_id=None, last_system_event_id=0),
+        pending_user_message=("Старт W", "Старт W"),
+        assistant_content="Переход в 931 W",
+        assistant_ai_context="Переход в 931 W",
+        drawn_cards_info=None,
+        directive=TopicSwitchDirective("topic", 931, "[SWITCH_TOPIC: 931]"),
+        auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+        chat_id=tg_wel_race_uid,
+    )
+    mx_commit_w = await max_common._commit_max_ai_turn_and_prepare_switch(
+        user_id=mx_wel_race_uid,
+        turn_snapshot=AITurnScopeSnapshot(dialogue_id=1, topic_id=None, last_system_event_id=0),
+        assistant_text="Переход в 931 MAX W",
+        directive=TopicSwitchDirective("topic", 931, "[SWITCH_TOPIC: 931]"),
+        auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+        chat_id=mx_wel_race_raw,
+    )
+
+    orig_begin_welcome = tnr.begin_navigation_welcome_send
+    tg_after_wel = asyncio.Event()
+    tg_rel_wel = asyncio.Event()
+    mx_after_wel = asyncio.Event()
+    mx_rel_wel = asyncio.Event()
+
+    async def _barrier_after_welcome_tg(*args, **kwargs):
+        fenced = await orig_begin_welcome(*args, **kwargs)
+        if kwargs.get("user_id") == tg_wel_race_uid and fenced is not None:
+            tg_after_wel.set()
+            await tg_rel_wel.wait()
+        return fenced
+
+    async def _barrier_after_welcome_mx(*args, **kwargs):
+        fenced = await orig_begin_welcome(*args, **kwargs)
+        if kwargs.get("user_id") == mx_wel_race_uid and fenced is not None:
+            mx_after_wel.set()
+            await mx_rel_wel.wait()
+        return fenced
+
+    monkeypatch.setattr(handlers, "begin_navigation_welcome_send", _barrier_after_welcome_tg)
+    monkeypatch.setattr(max_common, "begin_navigation_welcome_send", _barrier_after_welcome_mx)
+
+    tg_fsm_w = dp.fsm.get_context(bot=bot, chat_id=tg_wel_race_uid, user_id=tg_wel_race_uid)
+    t_drive_tg_w = asyncio.create_task(
+        handlers._drive_telegram_pending_navigation(tg_commit_w.pending_navigation, bot, state=tg_fsm_w, in_ai_turn=True)
+    )
+    t_drive_mx_w = asyncio.create_task(
+        max_common._drive_max_pending_navigation(mx_commit_w.pending_navigation, max_client, states=max_app.states)
+    )
+    await tg_after_wel.wait()
+    await mx_after_wel.wait()
+
+    # Preventable race before outbound HTTP call is invoked: users manually switch to 932!
+    await handlers._perform_telegram_topic_switch(tg_wel_race_uid, 932)
+    await tg_fsm_w.set_state("custom:keep_after_welcome_fence_tg")
+    await max_topics.select_topic(max_client, mx_wel_race_raw, mx_wel_race_uid, 932, states=max_app.states)
+    await max_app.states.set(mx_wel_race_uid, mx_wel_race_raw, "custom_keep_after_welcome_fence_mx", {"ok": True})
+
+    llm.requests.clear()
+    tg_calls_before_rel_w = len(tg_session.calls)
+    mx_calls_before_rel_w = len(max_captured)
+    tg_rel_wel.set()
+    mx_rel_wel.set()
+    await asyncio.gather(t_drive_tg_w, t_drive_mx_w)
+    monkeypatch.setattr(handlers, "begin_navigation_welcome_send", orig_begin_welcome)
+    monkeypatch.setattr(max_common, "begin_navigation_welcome_send", orig_begin_welcome)
+
+    # ZERO stale welcomes, ZERO kickoff AI calls, active FSM untouched, and `welcome_send_started_at` cleared to `None`!
+    assert tg_session.calls[tg_calls_before_rel_w:] == []
+    assert max_captured[mx_calls_before_rel_w:] == []
+    assert llm.requests == []
+    assert await tg_fsm_w.get_state() == "custom:keep_after_welcome_fence_tg"
+    assert (await max_app.states.get(mx_wel_race_uid)).state == "custom_keep_after_welcome_fence_mx"
+    async with sessions() as session:
+        r_tg_w = await session.get(PendingTopicNavigation, tg_commit_w.pending_navigation.id)
+        r_mx_w = await session.get(PendingTopicNavigation, mx_commit_w.pending_navigation.id)
+        assert r_tg_w.status == tnr.NAV_STATUS_SUPERSEDED and r_tg_w.welcome_send_started_at is None
+        assert r_mx_w.status == tnr.NAV_STATUS_SUPERSEDED and r_mx_w.welcome_send_started_at is None
+
+    # Contrast with already-started HTTP send failure (Topic 932 has `auto_start=False`):
+    tg_session.fail_next_send_matching = "АКТУАЛЬНОЕ_ПРИВЕТСТВИЕ_932"
+    llm.queue("Переход в 932 с обрывом сети во время HTTP.\n[SWITCH_TOPIC: 932]")
+    await tg_send_text(tg_ambig_uid, "Проверка обрыва уже начатого HTTP")
+    async with sessions() as session:
+        r_amb = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == tg_ambig_uid))
+        assert r_amb.welcome_send_started_at is not None
+        assert r_amb.status == tnr.NAV_STATUS_UNCERTAIN
+
+    # =========================================================================
+    # 3. Crash AFTER delivering onboarding/disclaimer prompt over HTTP,
+    #    BEFORE `mark_navigation_gate_prompt_sent()` (TG & MAX)
+    # =========================================================================
+    orig_mark_gate_sent = tnr.mark_navigation_gate_prompt_sent
+
+    async def _crash_before_mark_gate_sent(*args, **kwargs):
+        raise SimulatedProcessCrash("Crash after prompt HTTP delivery, before mark_navigation_gate_prompt_sent")
+
+    monkeypatch.setattr(handlers, "mark_navigation_gate_prompt_sent", _crash_before_mark_gate_sent)
+    monkeypatch.setattr(max_common, "mark_navigation_gate_prompt_sent", _crash_before_mark_gate_sent)
+
+    async def _enable_disc_for_crash_tg(_body):
+        async with sessions() as s_c:
+            (await s_c.get(Content, "disclaimer")).is_visible = True
+            (await s_c.get(User, tg_crash_gate_uid)).accepted_disclaimer = False
+            await s_c.commit()
+        await refresh_translation_cache(sessions)
+        return "Переход в 931 с крашем до mark_navigation_gate_prompt_sent.\n[SWITCH_TOPIC: 931]"
+
+    async def _enable_disc_for_crash_mx(_body):
+        async with sessions() as s_c:
+            (await s_c.get(Content, "disclaimer")).is_visible = True
+            (await s_c.get(User, mx_crash_gate_uid)).accepted_disclaimer = False
+            await s_c.commit()
+        await refresh_translation_cache(sessions)
+        return "Переход в 931 с крашем до mark_navigation_gate_prompt_sent.\n[SWITCH_TOPIC: 931]"
+
+    async def _enable_onb_for_crash_tg(_body):
+        async with sessions() as s_c:
+            (await s_c.get(Content, "disclaimer")).is_visible = False
+            (await s_c.get(BotGeneralConfig, 1)).profile_collect_name = True
+            (await s_c.get(User, tg_crash_onb_uid)).name = None
+            await s_c.commit()
+        await refresh_translation_cache(sessions)
+        return "Переход в 931 с крашем onboarding до mark_sent.\n[SWITCH_TOPIC: 931]"
+
+    llm.queue(_enable_disc_for_crash_tg)
+    tg_pre_crash_calls = await tg_send_text(tg_crash_gate_uid, "Старт краша до mark_sent TG")
+    assert sum("ДИСКЛЕЙМЕР ITEM 3" in t for t in _tg_visible_texts(tg_pre_crash_calls)) == 1
+
+    async with sessions() as session:
+        (await session.get(Content, "disclaimer")).is_visible = False
+        await session.commit()
+    await refresh_translation_cache(sessions)
+
+    llm.queue(_enable_disc_for_crash_mx)
+    mx_pre_crash_calls = await max_send_text(mx_crash_gate_raw, "Старт краша до mark_sent MAX")
+    assert sum("ДИСКЛЕЙМЕР ITEM 3" in t for t in _max_visible_texts(mx_pre_crash_calls)) == 1
+
+    llm.queue(_enable_onb_for_crash_tg)
+    tg_onb_pre_crash_calls = await tg_send_text(tg_crash_onb_uid, "Старт краша onboarding до mark_sent TG")
+    assert sum("обращаться" in t for t in _tg_visible_texts(tg_onb_pre_crash_calls)) == 1
+
+    async with sessions() as session:
+        (await session.get(Content, "disclaimer")).is_visible = True
+        await session.commit()
+    await refresh_translation_cache(sessions)
+
+    monkeypatch.setattr(handlers, "mark_navigation_gate_prompt_sent", orig_mark_gate_sent)
+    monkeypatch.setattr(max_common, "mark_navigation_gate_prompt_sent", orig_mark_gate_sent)
+
+    # Verify DB state right at crash: `gate_prompt_send_started_at IS NOT NULL`, `gate_prompt_sent_at IS NULL`, `claim_token IS NOT NULL`!
+    async with sessions() as session:
+        nav_tg_c = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == tg_crash_gate_uid))
+        nav_mx_c = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == mx_crash_gate_uid))
+        nav_onb_c = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == tg_crash_onb_uid))
+        assert nav_tg_c.status == tnr.NAV_STATUS_AWAITING_GATE
+        assert nav_tg_c.gate_prompt_send_started_at is not None and nav_tg_c.gate_prompt_sent_at is None and nav_tg_c.claim_token is not None
+        assert nav_mx_c.status == tnr.NAV_STATUS_AWAITING_GATE
+        assert nav_mx_c.gate_prompt_send_started_at is not None and nav_mx_c.gate_prompt_sent_at is None and nav_mx_c.claim_token is not None
+        assert nav_onb_c.status == tnr.NAV_STATUS_AWAITING_GATE and nav_onb_c.gate_kind == "profile:name"
+        assert nav_onb_c.gate_prompt_send_started_at is not None and nav_onb_c.gate_prompt_sent_at is None and nav_onb_c.claim_token is not None
+
+    # Cold restart on fresh MemoryStorage() & fresh MaxBotApplication: ZERO duplicate disclaimer prompts re-sent!
+    _reset_global_runtime_state()
+    fresh_dp_c = _boot_fresh_telegram_dispatcher()
+    fresh_max_c = MaxBotApplication(client=max_client)
+    b_tg_c = len(tg_session.calls)
+    b_mx_c = len(max_captured)
+    await handlers.process_pending_telegram_certificate_continuations(bot, dispatcher=fresh_dp_c, grace_seconds=0.0, startup=True)
+    await _drain_all_telegram_tasks()
+    await fresh_max_c.process_pending_certificate_continuations(grace_seconds=0.0, startup=True)
+    await _drain_all_max_tasks(fresh_max_c)
+
+    assert _tg_visible_texts(tg_session.calls[b_tg_c:]) == []
+    assert _max_visible_texts(max_captured[b_mx_c:]) == []
+
+    # Users click `disclaimer_accepted` on the already-delivered prompt -> navigation completes & runs 931 auto-start!
+    llm.requests.clear()
+    llm.queue("TG Автостарт 931 после краша до mark_sent!")
+    b_acc_tg = len(tg_session.calls)
+    await fresh_dp_c.feed_update(
+        bot,
+        Update(
+            update_id=13001,
+            callback_query=CallbackQuery(
+                id="cb-crash-mark-tg",
+                from_user=TgUser(id=tg_crash_gate_uid, is_bot=False, first_name="CG"),
+                chat_instance="ci-cg",
+                message=Message(
+                    message_id=13001,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=tg_crash_gate_uid, type=ChatType.PRIVATE),
+                    text="ДИСКЛЕЙМЕР ITEM 3",
+                ).as_(bot),
+                data="disclaimer_accepted",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    assert any("TG Автостарт 931 после краша до mark_sent!" in t for t in _tg_visible_texts(tg_session.calls[b_acc_tg:]))
+    assert "OLD_931_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+    llm.requests.clear()
+    llm.queue("MAX Автостарт 931 после краша до mark_sent!")
+    b_acc_mx = len(max_captured)
+    await fresh_max_c.handle_update({
+        "update_type": "message_callback",
+        "update_id": "mx-crash-mark-acc",
+        "callback": {
+            "callback_id": "cb-crash-mark-mx",
+            "payload": "disclaimer_accepted",
+            "sender": {"user_id": mx_crash_gate_raw, "name": "CGM"},
+        },
+        "message": {"mid": "m-cgm", "recipient": {"chat_id": mx_crash_gate_raw}, "body": {}},
+    })
+    await _drain_all_max_tasks(fresh_max_c)
+    assert any("MAX Автостарт 931 после краша до mark_sent!" in t for t in _max_visible_texts(max_captured[b_acc_mx:]))
+    assert "OLD_931_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+    # Onboarding `profile:name` user replies with name after cold restart -> welcome + 931 auto-start!
+    llm.requests.clear()
+    llm.queue("TG Автостарт 931 после onboarding краша до mark_sent!")
+    b_onb_tg = len(tg_session.calls)
+    await fresh_dp_c.feed_update(
+        bot,
+        Update(
+            update_id=13002,
+            message=Message(
+                message_id=13002,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=tg_crash_onb_uid, type=ChatType.PRIVATE),
+                from_user=TgUser(id=tg_crash_onb_uid, is_bot=False, first_name="CO"),
+                text="ИмяПослеКраша",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    onb_texts = _tg_visible_texts(tg_session.calls[b_onb_tg:])
+    assert any("СТАРОЕ_ПРИВЕТСТВИЕ_931" in t for t in onb_texts)
+    assert any("TG Автостарт 931 после onboarding краша до mark_sent!" in t for t in onb_texts)
+    assert "OLD_931_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+    async with sessions() as session:
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == tg_crash_gate_uid))).status == tnr.NAV_STATUS_COMPLETED
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == mx_crash_gate_uid))).status == tnr.NAV_STATUS_COMPLETED
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == tg_crash_onb_uid))).status == tnr.NAV_STATUS_COMPLETED
