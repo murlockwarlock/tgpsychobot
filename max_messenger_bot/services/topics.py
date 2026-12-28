@@ -9,9 +9,12 @@ from ..api import MaxApiClient
 from ..keyboards import callback_button, inline_keyboard, main_menu_row, topics_keyboard
 from ..legacy import AIConfig, Topic, User, async_session_maker
 from ..storage import StateStore
+from event_service import run_user_transaction
 from memory_mode import apply_memory_mode_topic_switch, normalize_memory_mode
 from response_buttons import AutoNavigationChain
 from result_history import record_topic_welcome_shown, resolve_topic_entry_state
+from system_events import AITurnScopeSnapshot, ScopeVerificationError, is_ai_turn_scope_current
+from topic_navigation_recovery import supersede_active_navigations_in_session
 
 
 def is_max_topic_accessible(topic: Topic | None, user: User | None) -> bool:
@@ -117,6 +120,32 @@ async def transition_max_user_to_main_in_session(
     return dialogue_id, nav_msg.id, synthetic_text
 
 
+async def _is_max_manual_entry_epoch_current(
+    user_id: int,
+    expected_dialogue_id: int,
+    expected_topic_id: int | None,
+    navigation_message_id: int | None,
+) -> bool:
+    """Fenced check under ``run_user_transaction`` that no newer navigation superseded a manual MAX entry."""
+    async def _check(session, user: User) -> bool:
+        if navigation_message_id is None:
+            return (
+                user.current_dialogue_id == expected_dialogue_id
+                and user.current_topic_id == expected_topic_id
+            )
+        snap = AITurnScopeSnapshot(
+            dialogue_id=int(expected_dialogue_id),
+            topic_id=int(expected_topic_id) if expected_topic_id is not None else None,
+            last_system_event_id=int(navigation_message_id),
+        )
+        return await is_ai_turn_scope_current(session, user_id, snap, user=user)
+
+    try:
+        return await run_user_transaction(async_session_maker, user_id, _check)
+    except (ValueError, ScopeVerificationError):
+        return False
+
+
 async def complete_max_topic_entry(
     client: MaxApiClient,
     chat_id: int | None,
@@ -157,6 +186,17 @@ async def complete_max_topic_entry(
     restored = switch_res.restored
     chain_resume = auto_nav_chain.to_resume_dict() if auto_nav_chain is not None else {}
 
+    async def _entry_is_current() -> bool:
+        return await _is_max_manual_entry_epoch_current(
+            user_id,
+            dialogue_id,
+            topic_id,
+            navigation_message_id,
+        )
+
+    if not await _entry_is_current():
+        return
+
     from ..identity import raw_max_user_id
 
     send_target: dict = {"chat_id": chat_id} if chat_id is not None else {"user_id": raw_max_user_id(user_id)}
@@ -181,12 +221,16 @@ async def complete_max_topic_entry(
                 callback_button("💬 Начать диалог", "topic_start_dialogue"),
             ], main_menu_row()])
 
+        if not await _entry_is_current():
+            return
         await client.send_message(
             text=text,
             attachments=attachments,
             **send_target,
         )
 
+        if not await _entry_is_current():
+            return
         async with async_session_maker() as s_mark:
             await record_topic_welcome_shown(s_mark, user_id, dialogue_id, topic_id)
             await s_mark.commit()
@@ -205,7 +249,7 @@ async def complete_max_topic_entry(
                 **chain_resume,
             }
             if fresh_user and not fresh_user.name:
-                if states is not None and chat_id is not None:
+                if states is not None and chat_id is not None and await _entry_is_current():
                     await common.begin_onboarding(
                         client,
                         states,
@@ -216,6 +260,8 @@ async def complete_max_topic_entry(
                 return
 
             if fresh_user and states is not None and chat_id is not None:
+                if not await _entry_is_current():
+                    return
                 if await common.maybe_require_disclaimer(
                     client,
                     states,
@@ -225,9 +271,13 @@ async def complete_max_topic_entry(
                 ):
                     return
 
+            if not await _entry_is_current():
+                return
             if fresh_user and chat_id is not None and not await common.ensure_access_before_chat(client, chat_id, fresh_user):
                 return
 
+            if not await _entry_is_current():
+                return
             await common.run_hidden_ai_kickoff(
                 client,
                 chat_id,
@@ -253,7 +303,7 @@ async def complete_max_topic_entry(
             **chain_resume,
         }
         if fresh_user and not fresh_user.name:
-            if states is not None and chat_id is not None:
+            if states is not None and chat_id is not None and await _entry_is_current():
                 await common.begin_onboarding(
                     client,
                     states,
@@ -264,6 +314,8 @@ async def complete_max_topic_entry(
             return
 
         if fresh_user and states is not None and chat_id is not None:
+            if not await _entry_is_current():
+                return
             if await common.maybe_require_disclaimer(
                 client,
                 states,
@@ -273,14 +325,20 @@ async def complete_max_topic_entry(
             ):
                 return
 
+        if not await _entry_is_current():
+            return
         if fresh_user and chat_id is not None and not await common.ensure_access_before_chat(client, chat_id, fresh_user):
             return
 
+        if not await _entry_is_current():
+            return
         await client.send_message(
             text=f"✅ Продолжаем тему: <b>{html.escape(topic.name)}</b>.",
             **send_target,
         )
 
+        if not await _entry_is_current():
+            return
         await common.run_hidden_ai_kickoff(
             client,
             chat_id,
@@ -308,6 +366,17 @@ async def complete_max_main_continuation(
     """Complete canonical MAX return-to-main continuation (notice, gates, hidden kickoff)."""
     from ..identity import raw_max_user_id
 
+    async def _entry_is_current() -> bool:
+        return await _is_max_manual_entry_epoch_current(
+            user_id,
+            dialogue_id,
+            None,
+            navigation_message_id,
+        )
+
+    if not await _entry_is_current():
+        return
+
     send_target: dict = {"chat_id": chat_id} if chat_id is not None else {"user_id": raw_max_user_id(user_id)}
     chain_resume = auto_nav_chain.to_resume_dict() if auto_nav_chain is not None else {}
 
@@ -330,7 +399,7 @@ async def complete_max_main_continuation(
         **chain_resume,
     }
     if fresh_user and not fresh_user.name:
-        if states is not None and chat_id is not None:
+        if states is not None and chat_id is not None and await _entry_is_current():
             await common.begin_onboarding(
                 client,
                 states,
@@ -341,6 +410,8 @@ async def complete_max_main_continuation(
         return
 
     if fresh_user and states is not None and chat_id is not None:
+        if not await _entry_is_current():
+            return
         if await common.maybe_require_disclaimer(
             client,
             states,
@@ -350,9 +421,13 @@ async def complete_max_main_continuation(
         ):
             return
 
+    if not await _entry_is_current():
+        return
     if fresh_user and chat_id is not None and not await common.ensure_access_before_chat(client, chat_id, fresh_user):
         return
 
+    if not await _entry_is_current():
+        return
     await common.run_hidden_ai_kickoff(
         client,
         chat_id,
@@ -391,11 +466,22 @@ async def show_topics(client: MaxApiClient, chat_id: int, user_id: int) -> None:
 
 
 async def select_topic(client: MaxApiClient, chat_id: int, user_id: int, topic_id: int, states: StateStore | None = None) -> None:
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        switch_res = await perform_max_topic_switch_in_session(session, user, topic_id)
-        if switch_res.status == "switched":
-            await session.commit()
+    async def _tx(session, user: User) -> MaxTopicSwitchResult:
+        res = await perform_max_topic_switch_in_session(session, user, topic_id)
+        if res.status == "switched":
+            await supersede_active_navigations_in_session(
+                session,
+                user_id,
+                reason="max_manual_select_topic",
+            )
+        return res
+
+    try:
+        switch_res = await run_user_transaction(async_session_maker, user_id, _tx)
+    except ValueError:
+        async with async_session_maker() as session:
+            user = await session.get(User, user_id)
+            switch_res = await perform_max_topic_switch_in_session(session, user, topic_id)
 
     await complete_max_topic_entry(
         client,
@@ -408,15 +494,26 @@ async def select_topic(client: MaxApiClient, chat_id: int, user_id: int, topic_i
 
 
 async def reset_topic(client: MaxApiClient, chat_id: int, user_id: int, states: StateStore | None = None) -> None:
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        if not user or user.current_topic_id is None:
-            return
-        dialogue_id, navigation_message_id, synthetic_text = await transition_max_user_to_main_in_session(
+    async def _reset_tx(session, user: User) -> tuple[int | None, int | None, str]:
+        if user.current_topic_id is None:
+            return None, None, ""
+        await supersede_active_navigations_in_session(
             session,
-            user,
+            user_id,
+            reason="max_manual_reset_topic",
         )
-        await session.commit()
+        return await transition_max_user_to_main_in_session(session, user)
+
+    try:
+        dialogue_id, navigation_message_id, synthetic_text = await run_user_transaction(
+            async_session_maker,
+            user_id,
+            _reset_tx,
+        )
+    except ValueError:
+        return
+    if dialogue_id is None:
+        return
 
     await complete_max_main_continuation(
         client,

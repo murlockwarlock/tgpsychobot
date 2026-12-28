@@ -6,7 +6,7 @@ import re
 import tempfile
 import uuid
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -94,8 +94,40 @@ from response_buttons import (
     filter_url_buttons_only,
     has_conflicting_navigation_buttons,
 )
+from event_service import run_user_transaction
 from result_history import is_topic_welcome_shown, record_topic_welcome_shown
-from system_events import AITurnScopeSnapshot, capture_ai_turn_scope_snapshot, is_ai_turn_scope_current
+from system_events import (
+    AITurnScopeSnapshot,
+    is_ai_turn_scope_current,
+    try_capture_ai_turn_scope_snapshot,
+)
+from topic_navigation_recovery import (
+    AppliedSwitchPayload,
+    DEFAULT_NAV_LEASE_SECONDS,
+    NAV_STATUS_AWAITING_GATE,
+    NAV_STATUS_INTENT_SAVED,
+    NAV_STATUS_KICKOFF_QUEUED,
+    NAV_STATUS_SWITCHED,
+    NAV_STATUS_WELCOME_SENT,
+    NavigationSnapshot,
+    apply_navigation_intent_switch,
+    begin_navigation_welcome_send,
+    claim_awaiting_gate_navigation_for_user,
+    claim_navigation_kickoff_running,
+    claim_pending_navigation_for_recovery,
+    complete_navigation_welcome_send,
+    create_navigation_intent_in_session,
+    enter_navigation_gate,
+    finalize_navigation_kickoff_completed,
+    mark_navigation_completed_without_kickoff,
+    mark_navigation_failed,
+    mark_navigation_gate_prompt_sent,
+    mark_navigation_kickoff_send_started,
+    navigation_lease_heartbeat,
+    stage_navigation_kickoff_queued,
+    supersede_active_navigations_in_session,
+    verify_navigation_entry_current,
+)
 from telegram_client import create_telegram_bot
 from telegram_start_service import grant_subscription_days
 from kie_image_inputs import ImageGeometryError
@@ -740,10 +772,24 @@ async def show_start_screen(client: MaxApiClient, chat_id: int, user_id: int, st
         if not skip_content and not (start_payload or "").strip():
             general_config = await session.get(BotGeneralConfig, 1)
             if bool(getattr(general_config, "reset_topic_on_start", False)) and user.current_topic_id is not None:
-                from .topics import transition_max_user_to_main_in_session
-
-                await transition_max_user_to_main_in_session(session, user)
                 await session.commit()
+
+                async def _max_start_reset_tx(tx_session, locked_user: User) -> None:
+                    g_cfg = await tx_session.get(BotGeneralConfig, 1)
+                    if bool(getattr(g_cfg, "reset_topic_on_start", False)) and locked_user.current_topic_id is not None:
+                        from .topics import transition_max_user_to_main_in_session
+
+                        await supersede_active_navigations_in_session(
+                            tx_session,
+                            user_id,
+                            reason="max_plain_start_reset",
+                        )
+                        await transition_max_user_to_main_in_session(tx_session, locked_user)
+
+                try:
+                    await run_user_transaction(async_session_maker, user_id, _max_start_reset_tx)
+                except ValueError:
+                    pass
 
     if referrer_notification:
         referrer_id, bonus_days = referrer_notification
@@ -793,24 +839,31 @@ async def show_start_screen(client: MaxApiClient, chat_id: int, user_id: int, st
 
 
 async def reset_dialogue(client: MaxApiClient, chat_id: int, user_id: int) -> None:
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        if user:
-            config = await session.get(AIConfig, 1)
-            await start_new_dialogue_scope(
-                session,
-                user,
-                user.current_topic_id or 0,
-                normalize_memory_mode(config),
-                configured_metadata_reset_mode(config),
+    async def _reset_dlg_tx(session, user: User) -> None:
+        await supersede_active_navigations_in_session(
+            session,
+            user_id,
+            reason="max_reset_dialogue",
+        )
+        config = await session.get(AIConfig, 1)
+        await start_new_dialogue_scope(
+            session,
+            user,
+            user.current_topic_id or 0,
+            normalize_memory_mode(config),
+            configured_metadata_reset_mode(config),
+        )
+        await session.execute(
+            delete(DBMessage).where(
+                DBMessage.user_id == user_id,
+                DBMessage.dialogue_id == user.current_dialogue_id - 1,
             )
-            await session.execute(
-                delete(DBMessage).where(
-                    DBMessage.user_id == user_id,
-                    DBMessage.dialogue_id == user.current_dialogue_id - 1,
-                )
-            )
-            await session.commit()
+        )
+
+    try:
+        await run_user_transaction(async_session_maker, user_id, _reset_dlg_tx)
+    except ValueError:
+        pass
     await client.send_message(chat_id=chat_id, text="✅ Память очищена.", attachments=inline_keyboard([main_menu_row()]))
 
 
@@ -876,16 +929,19 @@ async def execute_dialogue_reset(
     topic = None
     topic_id = None
     new_dialogue_id = 1
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id, options=[selectinload(User.current_topic)])
-        if not user:
-            return
+    navigation_message_id = None
+    synthetic_text = None
+
+    async def _exec_reset_tx(session, user: User):
         current_d_id = user.current_dialogue_id or 1
         current_t_id = user.current_topic_id or 0
         if current_d_id != expected_dialogue_id or current_t_id != expected_topic_id:
-            await client.send_message(chat_id=chat_id, text="Состояние диалога изменилось. Действие отменено.")
-            return
-
+            return ("mismatch", None, None, 1, None, None)
+        await supersede_active_navigations_in_session(
+            session,
+            user_id,
+            reason="max_execute_dialogue_reset",
+        )
         config = await session.get(AIConfig, 1)
         await start_new_dialogue_scope(
             session,
@@ -894,29 +950,43 @@ async def execute_dialogue_reset(
             normalize_memory_mode(config),
             configured_metadata_reset_mode(config),
         )
-        new_dialogue_id = user.current_dialogue_id
-        topic = user.current_topic
-        topic_id = user.current_topic_id
+        n_d_id = user.current_dialogue_id
+        t_id = user.current_topic_id
+        t_obj = await session.get(Topic, t_id) if t_id is not None else None
         await session.execute(
             delete(DBMessage).where(
                 DBMessage.user_id == user_id,
                 DBMessage.dialogue_id == user.current_dialogue_id - 1,
             )
         )
-        navigation_message_id = None
-        synthetic_text = None
-        if topic and topic_id:
+        nav_id = None
+        synth = None
+        if t_obj and t_id:
             from system_events import build_topic_auto_start_system_message, record_navigation_system_event
-            synthetic_text = build_topic_auto_start_system_message(topic.name)
+            synth = build_topic_auto_start_system_message(t_obj.name)
             nav_msg = await record_navigation_system_event(
                 session,
                 user_id=user_id,
-                dialogue_id=new_dialogue_id,
-                topic_id=topic_id,
-                text=synthetic_text,
+                dialogue_id=n_d_id,
+                topic_id=t_id,
+                text=synth,
             )
-            navigation_message_id = nav_msg.id
-        await session.commit()
+            nav_id = nav_msg.id
+        return ("ok", t_obj, t_id, n_d_id, nav_id, synth)
+
+    try:
+        reset_status, topic, topic_id, new_dialogue_id, navigation_message_id, synthetic_text = await run_user_transaction(
+            async_session_maker,
+            user_id,
+            _exec_reset_tx,
+        )
+    except ValueError:
+        return
+    if reset_status == "missing":
+        return
+    if reset_status == "mismatch":
+        await client.send_message(chat_id=chat_id, text="Состояние диалога изменилось. Действие отменено.")
+        return
 
     if topic and topic_id:
         from ..formatting import translate_telegram_links_to_max
@@ -1136,17 +1206,19 @@ class MaxKickoffOutcome:
     pending_topic_switch: TopicSwitchDirective | None = None
     pending_turn_snapshot: AITurnScopeSnapshot | None = None
     pending_auto_nav_chain: AutoNavigationChain | None = None
+    assistant_text: str | None = None
 
 
 @dataclass(frozen=True)
 class _MaxTurnCommitOutcome:
     scope_current: bool
-    switch_action: str = "none"  # 'none', 'switched_to_topic', 'switched_to_main', 'inaccessible', 'noop'
+    switch_action: str = "none"  # 'none', 'intent_saved', 'switched_to_topic', 'switched_to_main', 'inaccessible', 'noop'
     topic_switch_result: object = None
     main_dialogue_id: int | None = None
     main_navigation_message_id: int | None = None
     main_synthetic_text: str | None = None
     next_chain: AutoNavigationChain | None = None
+    pending_navigation: NavigationSnapshot | None = None
 
 
 async def _can_execute_max_ai_topic_switch(
@@ -1179,43 +1251,53 @@ async def _commit_max_ai_turn_and_prepare_switch(
     assistant_text: str | None,
     directive: TopicSwitchDirective | None,
     auto_nav_chain: AutoNavigationChain,
+    chat_id: int | None = None,
 ) -> _MaxTurnCommitOutcome:
-    """Atomically verify ABA turn freshness, persist assistant history in source scope, and commit topic switch."""
-    from .topics import perform_max_topic_switch_in_session, transition_max_user_to_main_in_session
-
+    """Atomically verify fail-closed ABA freshness, persist assistant history, and save durable switch intent."""
     cleaned_assistant = (assistant_text or "").strip()
     if directive is None:
-        if turn_snapshot is not None:
-            async with async_session_maker() as session:
-                if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
-                    return _MaxTurnCommitOutcome(scope_current=False)
-        if cleaned_assistant:
-            await save_ai_message(
-                user_id,
-                cleaned_assistant,
-                dialogue_id=turn_snapshot.dialogue_id if turn_snapshot is not None else None,
-                topic_id=turn_snapshot.topic_id if turn_snapshot is not None else None,
-                require_current_scope=bool(turn_snapshot is not None),
-            )
-        return _MaxTurnCommitOutcome(scope_current=True)
+        if turn_snapshot is None:
+            if cleaned_assistant:
+                await save_ai_message(
+                    user_id,
+                    cleaned_assistant,
+                    dialogue_id=None,
+                    topic_id=None,
+                    require_current_scope=False,
+                )
+            return _MaxTurnCommitOutcome(scope_current=True)
 
-    async with async_session_maker() as session:
-        user = await session.get(User, user_id)
-        if not user:
+        async def _plain_commit_tx(session, user: User) -> _MaxTurnCommitOutcome:
+            if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
+                return _MaxTurnCommitOutcome(scope_current=False)
+            if cleaned_assistant:
+                session.add(
+                    DBMessage(
+                        user_id=user_id,
+                        role="assistant",
+                        content=cleaned_assistant,
+                        dialogue_id=turn_snapshot.dialogue_id,
+                        topic_id=turn_snapshot.topic_id,
+                    )
+                )
+                await session.flush()
+            return _MaxTurnCommitOutcome(scope_current=True)
+
+        try:
+            return await run_user_transaction(async_session_maker, user_id, _plain_commit_tx)
+        except ValueError:
             return _MaxTurnCommitOutcome(scope_current=False)
+
+    if turn_snapshot is None:
+        log.warning(
+            "Fail-closed: refusing MAX SWITCH_TOPIC without verified turn_snapshot user_id=%s",
+            user_id,
+        )
+        return _MaxTurnCommitOutcome(scope_current=False)
+
+    async def _switch_intent_tx(session, user: User) -> _MaxTurnCommitOutcome:
         if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
             return _MaxTurnCommitOutcome(scope_current=False)
-
-        source_dialogue_id = (
-            turn_snapshot.dialogue_id
-            if turn_snapshot is not None and turn_snapshot.dialogue_id is not None
-            else user.current_dialogue_id
-        )
-        source_topic_id = (
-            turn_snapshot.topic_id
-            if turn_snapshot is not None
-            else user.current_topic_id
-        )
 
         if cleaned_assistant:
             session.add(
@@ -1223,64 +1305,535 @@ async def _commit_max_ai_turn_and_prepare_switch(
                     user_id=user_id,
                     role="assistant",
                     content=cleaned_assistant,
-                    dialogue_id=source_dialogue_id,
-                    topic_id=source_topic_id,
+                    dialogue_id=turn_snapshot.dialogue_id,
+                    topic_id=turn_snapshot.topic_id,
                 )
             )
             await session.flush()
 
-        transition_status = auto_nav_chain.check_transition(source_topic_id, directive)
-        if transition_status != "allowed":
-            if transition_status in ("cycle_detected", "resource_limit_exceeded"):
-                log.warning(
-                    "Suppressed MAX AI SWITCH_TOPIC (%s) user_id=%s target=%s chain=%s",
-                    transition_status,
-                    user_id,
-                    directive.raw_directive,
-                    auto_nav_chain,
-                )
-            await session.commit()
+        nav_snap = await create_navigation_intent_in_session(
+            session,
+            user=user,
+            platform="max",
+            chat_id=chat_id,
+            turn_snapshot=turn_snapshot,
+            directive=directive,
+            auto_nav_chain=auto_nav_chain,
+            origin="ai_turn",
+        )
+        if nav_snap is None:
             return _MaxTurnCommitOutcome(scope_current=True, switch_action="noop")
-
-        next_chain = auto_nav_chain.advance(source_topic_id, directive)
-        if directive.target_kind == "main":
-            if user.current_topic_id is None:
-                await session.commit()
-                return _MaxTurnCommitOutcome(scope_current=True, switch_action="noop")
-            main_d_id, main_nav_id, main_synth = await transition_max_user_to_main_in_session(session, user)
-            await session.commit()
-            return _MaxTurnCommitOutcome(
-                scope_current=True,
-                switch_action="switched_to_main",
-                main_dialogue_id=main_d_id,
-                main_navigation_message_id=main_nav_id,
-                main_synthetic_text=main_synth,
-                next_chain=next_chain,
-            )
-
-        assert directive.topic_id is not None
-        switch_res = await perform_max_topic_switch_in_session(session, user, directive.topic_id)
-        if switch_res.status != "switched":
-            if switch_res.status == "inaccessible":
-                log.warning(
-                    "Ignored MAX AI SWITCH_TOPIC to inaccessible topic_id=%s for user_id=%s",
-                    directive.topic_id,
-                    user_id,
-                )
-            await session.commit()
-            return _MaxTurnCommitOutcome(
-                scope_current=True,
-                switch_action=switch_res.status,
-                topic_switch_result=switch_res,
-            )
-
-        await session.commit()
         return _MaxTurnCommitOutcome(
             scope_current=True,
-            switch_action="switched_to_topic",
-            topic_switch_result=switch_res,
-            next_chain=next_chain,
+            switch_action="intent_saved",
+            pending_navigation=nav_snap,
         )
+
+    try:
+        return await run_user_transaction(async_session_maker, user_id, _switch_intent_tx)
+    except ValueError:
+        return _MaxTurnCommitOutcome(scope_current=False)
+
+
+async def _drive_max_pending_navigation(
+    initial_nav: NavigationSnapshot,
+    client: MaxApiClient,
+    states: StateStore | None = None,
+    *,
+    lease_seconds: float = DEFAULT_NAV_LEASE_SECONDS,
+) -> None:
+    """Drive a durable MAX ``PendingTopicNavigation`` through switch, welcome, gates, and auto-start kickoff."""
+    from .topics import perform_max_topic_switch_in_session, transition_max_user_to_main_in_session
+    from ..formatting import translate_telegram_links_to_max
+
+    current_nav: NavigationSnapshot | None = initial_nav
+    while current_nav is not None:
+        user_id = current_nav.user_id
+        claim_token = current_nav.claim_token
+        if not claim_token:
+            return
+        chat_id = await _resolve_max_delivery_chat_id(user_id, current_nav.chat_id)
+
+        # Phase 1: intent_saved -> switched
+        if current_nav.status == NAV_STATUS_INTENT_SAVED:
+            async def _apply_max_switch(session, user: User, snap: NavigationSnapshot) -> AppliedSwitchPayload:
+                if snap.target_kind == "main":
+                    if user.current_topic_id is None:
+                        return AppliedSwitchPayload(outcome_status="noop")
+                    main_d_id, main_nav_id, main_synth = await transition_max_user_to_main_in_session(session, user)
+                    return AppliedSwitchPayload(
+                        outcome_status="switched",
+                        target_dialogue_id=main_d_id,
+                        navigation_message_id=main_nav_id,
+                        synthetic_prompt=main_synth,
+                        welcome_needed=True,
+                        kickoff_needed=True,
+                        kickoff_kind="main_resume",
+                    )
+
+                assert snap.target_topic_id is not None
+                res = await perform_max_topic_switch_in_session(session, user, int(snap.target_topic_id))
+                if res.status != "switched":
+                    if res.status == "inaccessible":
+                        log.warning(
+                            "Ignored MAX AI SWITCH_TOPIC to inaccessible topic_id=%s for user_id=%s",
+                            snap.target_topic_id,
+                            user_id,
+                        )
+                    return AppliedSwitchPayload(outcome_status=res.status)
+
+                first_entry = not res.welcome_shown
+                kickoff_needed = (
+                    bool(res.topic and getattr(res.topic, "auto_start_dialogue", False))
+                    if first_entry
+                    else True
+                )
+                return AppliedSwitchPayload(
+                    outcome_status="switched",
+                    target_dialogue_id=res.dialogue_id,
+                    navigation_message_id=res.navigation_message_id,
+                    synthetic_prompt=res.synthetic_text,
+                    memory_mode=res.memory_mode,
+                    restored=res.restored,
+                    welcome_needed=True,
+                    kickoff_needed=kickoff_needed,
+                    kickoff_kind="first_entry" if first_entry else "resume",
+                )
+
+            current_nav, _ = await apply_navigation_intent_switch(
+                async_session_maker,
+                current_nav.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                switch_applier=_apply_max_switch,
+                lease_seconds=lease_seconds,
+            )
+            if current_nav is None or current_nav.status != NAV_STATUS_SWITCHED:
+                return
+            claim_token = current_nav.claim_token or claim_token
+
+        # Phase 2: switched / awaiting_gate (unprompted) / welcome_sent -> gates & welcome
+        if current_nav.status in (NAV_STATUS_SWITCHED, NAV_STATUS_AWAITING_GATE, NAV_STATUS_WELCOME_SENT):
+            verified_nav = await verify_navigation_entry_current(
+                async_session_maker,
+                current_nav.id,
+                user_id=user_id,
+                claim_token=claim_token,
+            )
+            if verified_nav is None:
+                return
+            current_nav = verified_nav
+
+            async with async_session_maker() as session:
+                user = await session.get(User, user_id, options=[selectinload(User.subscription)])
+                topic = (
+                    await session.get(Topic, int(current_nav.target_topic_id))
+                    if current_nav.target_kind == "topic" and current_nav.target_topic_id is not None
+                    else None
+                )
+            if user is None:
+                return
+            if current_nav.target_kind == "topic":
+                from .topics import is_max_topic_accessible
+
+                if not is_max_topic_accessible(topic, user):
+                    await mark_navigation_failed(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        reason="target_topic_inaccessible",
+                    )
+                    return
+
+            send_target: dict = {"chat_id": chat_id} if chat_id is not None else {"user_id": raw_max_user_id(user_id)}
+            chain_resume = current_nav.auto_nav_chain.to_resume_dict()
+            resume_payload = {
+                "pending_navigation_id": current_nav.id,
+                "pending_auto_start_topic_id": (
+                    int(current_nav.target_topic_id)
+                    if current_nav.target_kind == "topic" and current_nav.target_topic_id is not None
+                    else None
+                ),
+                "pending_auto_start_dialogue_id": current_nav.target_dialogue_id,
+                "pending_auto_start_kind": current_nav.kickoff_kind or "first_entry",
+                "pending_auto_start_message_id": current_nav.navigation_message_id,
+                **chain_resume,
+            }
+
+            if current_nav.kickoff_kind == "resume" and current_nav.welcome_needed:
+                if not user.name:
+                    gated = await enter_navigation_gate(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        gate_kind="profile:name",
+                    )
+                    if gated is None:
+                        return
+                    if states is not None and chat_id is not None:
+                        await begin_onboarding(client, states, chat_id, user_id, resume_data=resume_payload)
+                        await mark_navigation_gate_prompt_sent(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                        )
+                    return
+                if not user.accepted_disclaimer and states is not None and chat_id is not None:
+                    disclaimer = await get_content("disclaimer")
+                    if disclaimer and disclaimer.is_visible:
+                        gated = await enter_navigation_gate(
+                            async_session_maker,
+                            current_nav.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            gate_kind="disclaimer",
+                        )
+                        if gated is None:
+                            return
+                        await maybe_require_disclaimer(client, states, chat_id, user, resume_data=resume_payload)
+                        await mark_navigation_gate_prompt_sent(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                        )
+                        return
+                    async with async_session_maker() as s_disc:
+                        await s_disc.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
+                        await s_disc.commit()
+                    user.accepted_disclaimer = True
+
+                if await verify_navigation_entry_current(
+                    async_session_maker, current_nav.id, user_id=user_id, claim_token=claim_token
+                ) is None:
+                    return
+                if chat_id is not None and not await ensure_access_before_chat(client, chat_id, user):
+                    await mark_navigation_completed_without_kickoff(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        note="subscription_required",
+                    )
+                    return
+
+            if current_nav.welcome_needed:
+                if current_nav.status == NAV_STATUS_AWAITING_GATE:
+                    async def _unpark_max_switched(s_un, _u_un: User) -> None:
+                        from database import PendingTopicNavigation as _PTN
+
+                        r_un = await s_un.get(_PTN, current_nav.id)
+                        if r_un and r_un.claim_token == claim_token and r_un.status == NAV_STATUS_AWAITING_GATE:
+                            r_un.status = NAV_STATUS_SWITCHED
+                            r_un.gate_kind = None
+                            r_un.gate_prompt_sent_at = None
+
+                    await run_user_transaction(async_session_maker, user_id, _unpark_max_switched)
+
+                fenced_welcome = await begin_navigation_welcome_send(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                )
+                if fenced_welcome is None:
+                    return
+                try:
+                    if current_nav.target_kind == "main":
+                        await client.send_message(
+                            text="✅ Мы вернулись в основной диалог.",
+                            attachments=inline_keyboard([main_menu_row()]),
+                            **send_target,
+                        )
+                    elif current_nav.kickoff_kind == "resume" and topic is not None:
+                        await client.send_message(
+                            text=f"✅ Продолжаем тему: <b>{html.escape(topic.name)}</b>.",
+                            **send_target,
+                        )
+                    elif topic is not None:
+                        cur_mm = current_nav.memory_mode or "reset"
+                        if topic.start_message:
+                            text = translate_telegram_links_to_max(topic.start_message)
+                        elif cur_mm == "global":
+                            text = f"✅ Переключились на тему: <b>{html.escape(topic.name)}</b>.\n\nТекущий диалог продолжается. Память сохранена."
+                        elif current_nav.restored:
+                            text = f"✅ Продолжаем тему: <b>{html.escape(topic.name)}</b>."
+                        else:
+                            text = f"✅ Переключились на тему: <b>{html.escape(topic.name)}</b>.\n\nПамять диалога очищена."
+                        auto_start = getattr(topic, "auto_start_dialogue", False)
+                        attachments = (
+                            inline_keyboard([main_menu_row()])
+                            if auto_start
+                            else inline_keyboard([[callback_button("💬 Начать диалог", "topic_start_dialogue")], main_menu_row()])
+                        )
+                        await client.send_message(
+                            text=text,
+                            attachments=attachments,
+                            **send_target,
+                        )
+                except Exception as send_exc:
+                    log.warning(
+                        "MAX navigation welcome delivery uncertain nav_id=%s user_id=%s: %s",
+                        current_nav.id,
+                        user_id,
+                        send_exc,
+                    )
+                    if not current_nav.kickoff_needed:
+                        await mark_navigation_failed(
+                            async_session_maker,
+                            current_nav.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            reason=str(send_exc),
+                            uncertain=True,
+                        )
+                    return
+
+                current_nav = await complete_navigation_welcome_send(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                    lease_seconds=lease_seconds,
+                )
+                if current_nav is None or current_nav.status != NAV_STATUS_WELCOME_SENT:
+                    return
+
+            if not current_nav.kickoff_needed:
+                await mark_navigation_completed_without_kickoff(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                )
+                return
+
+            async with async_session_maker() as s_post:
+                fresh_user = await s_post.get(User, user_id, options=[selectinload(User.subscription)])
+            if fresh_user is None:
+                return
+            if not fresh_user.name:
+                gated = await enter_navigation_gate(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                    gate_kind="profile:name",
+                )
+                if gated is None:
+                    return
+                if states is not None and chat_id is not None:
+                    await begin_onboarding(client, states, chat_id, user_id, resume_data=resume_payload)
+                    await mark_navigation_gate_prompt_sent(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                    )
+                return
+            if not fresh_user.accepted_disclaimer and states is not None and chat_id is not None:
+                disclaimer = await get_content("disclaimer")
+                if disclaimer and disclaimer.is_visible:
+                    gated = await enter_navigation_gate(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        gate_kind="disclaimer",
+                    )
+                    if gated is None:
+                        return
+                    await maybe_require_disclaimer(client, states, chat_id, fresh_user, resume_data=resume_payload)
+                    await mark_navigation_gate_prompt_sent(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                    )
+                    return
+                async with async_session_maker() as s_disc:
+                    await s_disc.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
+                    await s_disc.commit()
+
+            if await verify_navigation_entry_current(
+                async_session_maker, current_nav.id, user_id=user_id, claim_token=claim_token
+            ) is None:
+                return
+            if chat_id is not None and not await ensure_access_before_chat(client, chat_id, fresh_user):
+                await mark_navigation_completed_without_kickoff(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                    note="subscription_required",
+                )
+                return
+
+            current_nav = await stage_navigation_kickoff_queued(
+                async_session_maker,
+                current_nav.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                release_lease=False,
+                lease_seconds=lease_seconds,
+            )
+            if current_nav is None:
+                return
+
+        # Phase 3: kickoff_queued -> kickoff_running -> completed (+ optional child hop)
+        if current_nav.status != NAV_STATUS_KICKOFF_QUEUED:
+            return
+
+        running_nav = await claim_navigation_kickoff_running(
+            async_session_maker,
+            current_nav.id,
+            user_id=user_id,
+            existing_claim_token=current_nav.claim_token,
+            lease_seconds=lease_seconds,
+        )
+        if running_nav is None or running_nav.claim_token is None or running_nav.target_dialogue_id is None:
+            return
+
+        expected_dialogue_id = int(running_nav.target_dialogue_id)
+        expected_topic_id = (
+            int(running_nav.target_topic_id)
+            if running_nav.target_kind == "topic" and running_nav.target_topic_id is not None
+            else None
+        )
+        run_claim_token = running_nav.claim_token
+        run_nav_id = running_nav.id
+
+        async def _gate_max_nav_kickoff_send(
+            *,
+            deferred_service_blocks=None,
+            service_scope=None,
+            reason_out=None,
+        ) -> bool:
+            return await mark_navigation_kickoff_send_started(
+                async_session_maker,
+                run_nav_id,
+                user_id=user_id,
+                claim_token=run_claim_token,
+                deferred_service_blocks=deferred_service_blocks,
+                service_scope=service_scope,
+                reason_out=reason_out,
+            )
+
+        from system_events import (
+            build_main_dialogue_resume_system_message,
+            build_topic_auto_start_system_message,
+            build_topic_resume_system_message,
+        )
+
+        synth_text = running_nav.synthetic_prompt
+        if not synth_text:
+            if running_nav.target_kind == "main":
+                synth_text = build_main_dialogue_resume_system_message()
+            else:
+                async with async_session_maker() as s_tp:
+                    tp = await s_tp.get(Topic, expected_topic_id) if expected_topic_id is not None else None
+                t_name = tp.name if tp is not None else ""
+                synth_text = (
+                    build_topic_resume_system_message(t_name)
+                    if running_nav.kickoff_kind == "resume"
+                    else build_topic_auto_start_system_message(t_name)
+                )
+
+        async with navigation_lease_heartbeat(
+            async_session_maker,
+            run_nav_id,
+            run_claim_token,
+            lease_seconds=lease_seconds,
+        ):
+            outcome = await run_hidden_ai_kickoff(
+                client,
+                chat_id,
+                user_id,
+                synth_text,
+                expected_dialogue_id=expected_dialogue_id,
+                expected_topic_id=expected_topic_id,
+                states=states,
+                exclude_message_id=running_nav.navigation_message_id,
+                before_send_hook=_gate_max_nav_kickoff_send,
+                auto_nav_chain=running_nav.auto_nav_chain,
+                defer_topic_switch=True,
+            )
+
+        status = outcome.status if isinstance(outcome, MaxKickoffOutcome) else "failed_uncertain"
+        if status == "delivered":
+            async def _finalize_max_kickoff_hook(session, user: User) -> NavigationSnapshot | None:
+                cleaned_resp = (
+                    (outcome.assistant_text or "").strip()
+                    if isinstance(outcome, MaxKickoffOutcome)
+                    else ""
+                )
+                if cleaned_resp:
+                    session.add(
+                        DBMessage(
+                            user_id=user.id,
+                            role="assistant",
+                            content=cleaned_resp,
+                            dialogue_id=expected_dialogue_id,
+                            topic_id=expected_topic_id,
+                        )
+                    )
+                    await session.flush()
+                if isinstance(outcome, MaxKickoffOutcome) and outcome.pending_topic_switch is not None:
+                    return await create_navigation_intent_in_session(
+                        session,
+                        user=user,
+                        platform="max",
+                        chat_id=chat_id,
+                        turn_snapshot=outcome.pending_turn_snapshot,
+                        directive=outcome.pending_topic_switch,
+                        auto_nav_chain=outcome.pending_auto_nav_chain or running_nav.auto_nav_chain,
+                        origin="ai_kickoff",
+                    )
+                return None
+
+            ok, child_nav = await finalize_navigation_kickoff_completed(
+                async_session_maker,
+                run_nav_id,
+                user_id=user_id,
+                claim_token=run_claim_token,
+                in_tx_hook=_finalize_max_kickoff_hook,
+            )
+            current_nav = child_nav if ok else None
+            continue
+
+        if status == "scope_changed":
+            await verify_navigation_entry_current(async_session_maker, run_nav_id, user_id=user_id)
+            return
+        if status == "lease_lost":
+            return
+        await mark_navigation_failed(
+            async_session_maker,
+            run_nav_id,
+            user_id=user_id,
+            claim_token=run_claim_token,
+            reason=(outcome.error if isinstance(outcome, MaxKickoffOutcome) else None) or status,
+            uncertain=(status == "failed_uncertain"),
+        )
+        return
+
+
+async def recover_max_pending_navigation(
+    client: MaxApiClient,
+    nav_item: NavigationSnapshot,
+    states: StateStore | None = None,
+) -> None:
+    """Claim and recover one unfinished MAX ``PendingTopicNavigation``."""
+    claimed = await claim_pending_navigation_for_recovery(
+        async_session_maker,
+        nav_item.id,
+        user_id=nav_item.user_id,
+    )
+    if claimed is None:
+        return
+    await _drive_max_pending_navigation(claimed, client, states=states)
 
 
 async def _complete_max_prepared_switch(
@@ -1291,6 +1844,14 @@ async def _complete_max_prepared_switch(
     states: StateStore | None = None,
 ) -> None:
     if not outcome.scope_current:
+        return
+    if outcome.pending_navigation is not None:
+        nav_to_drive = (
+            outcome.pending_navigation
+            if outcome.pending_navigation.chat_id is not None
+            else replace(outcome.pending_navigation, chat_id=chat_id)
+        )
+        await _drive_max_pending_navigation(nav_to_drive, client, states=states)
         return
     from .topics import MaxTopicSwitchResult, complete_max_main_continuation, complete_max_topic_entry
 
@@ -1513,6 +2074,7 @@ async def _run_max_certificate_continuation(
                 track_user_activity=False,
                 suppress_error_message=True,
                 before_send_hook=_gate_send,
+                defer_topic_switch=True,
             )
     except Exception as exc:
         log.exception("MAX continuation execution raised user_id=%s receipt_id=%s", user_id, receipt_id)
@@ -1527,27 +2089,52 @@ async def _run_max_certificate_continuation(
     err = outcome.error if isinstance(outcome, MaxKickoffOutcome) else "Unexpected kickoff return"
 
     if status == "delivered":
-        await finalize_receipt_continuation(
+        created_nav_holder: list[NavigationSnapshot] = []
+
+        async def _cert_max_finalize_hook(session, user: User) -> None:
+            cleaned_cont = (
+                (outcome.assistant_text or "").strip()
+                if isinstance(outcome, MaxKickoffOutcome)
+                else ""
+            )
+            if cleaned_cont:
+                session.add(
+                    DBMessage(
+                        user_id=user.id,
+                        role="assistant",
+                        content=cleaned_cont,
+                        dialogue_id=claim.dialogue_id,
+                        topic_id=claim.topic_id,
+                    )
+                )
+                await session.flush()
+            if isinstance(outcome, MaxKickoffOutcome) and outcome.pending_topic_switch is not None:
+                nav_snap = await create_navigation_intent_in_session(
+                    session,
+                    user=user,
+                    platform="max",
+                    chat_id=effective_chat_id,
+                    turn_snapshot=outcome.pending_turn_snapshot,
+                    directive=outcome.pending_topic_switch,
+                    auto_nav_chain=outcome.pending_auto_nav_chain or AutoNavigationChain.from_user_turn(claim.topic_id),
+                    origin=f"cert_receipt:{claim.receipt_id}",
+                )
+                if nav_snap is not None:
+                    created_nav_holder.append(nav_snap)
+
+        finalized_ok = await finalize_receipt_continuation(
             async_session_maker,
             claim.receipt_id,
             user_id=user_id,
             claim_token=claim.claim_token,
             continuation_status=CONT_COMPLETED,
             message_id=msg_id,
+            in_tx_hook=_cert_max_finalize_hook,
         )
-        if isinstance(outcome, MaxKickoffOutcome) and outcome.pending_topic_switch is not None:
-            switch_commit = await _commit_max_ai_turn_and_prepare_switch(
-                user_id=user_id,
-                turn_snapshot=outcome.pending_turn_snapshot,
-                assistant_text=None,
-                directive=outcome.pending_topic_switch,
-                auto_nav_chain=outcome.pending_auto_nav_chain or AutoNavigationChain.from_user_turn(claim.topic_id),
-            )
-            await _complete_max_prepared_switch(
+        if finalized_ok and created_nav_holder:
+            await _drive_max_pending_navigation(
+                created_nav_holder[0],
                 client,
-                effective_chat_id,
-                user_id,
-                switch_commit,
                 states=states,
             )
         return "delivered"
@@ -2038,15 +2625,20 @@ async def _execute_ai_dialogue_turn(
             final_prompt = f"{prompt_text}\n\nКонтекст для ответа: {topic_phrase}"
 
         await _settle_max_pending_receipts(user_id, request_dialogue_id, request_topic_id)
+        snapshot_capture_failed = False
+        turn_snapshot: AITurnScopeSnapshot | None = None
         async with async_session_maker() as session:
             snap_user = await session.get(User, user_id)
-            turn_snapshot = await capture_ai_turn_scope_snapshot(
-                session,
-                snap_user,
-                expected_dialogue_id=request_dialogue_id,
-                expected_topic_id=request_topic_id,
-                use_expected_topic=(snap_user is not None),
-            )
+            if snap_user is not None:
+                turn_snapshot = await try_capture_ai_turn_scope_snapshot(
+                    session,
+                    snap_user,
+                    expected_dialogue_id=request_dialogue_id,
+                    expected_topic_id=request_topic_id,
+                    use_expected_topic=True,
+                )
+                if turn_snapshot is None:
+                    snapshot_capture_failed = True
         auto_nav_chain = AutoNavigationChain.from_user_turn(request_topic_id)
 
         resp_capture = {}
@@ -2059,19 +2651,20 @@ async def _execute_ai_dialogue_turn(
         if not response_text or not response_text.strip():
             raise AIServiceError("ИИ вернул пустой ответ")
 
-        async with async_session_maker() as session:
-            if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
-                log.info("Dropping stale MAX AI response after navigation user_id=%s", user_id)
-                if thinking_message_id:
-                    schedule_max_message_cleanup(
-                        client,
-                        thinking_message_id,
-                        user_id=user_id,
-                        chat_id=chat_id,
-                        context="_execute_ai_dialogue_turn.stale_scope",
-                    )
-                    thinking_message_id = None
-                return
+        if turn_snapshot is not None:
+            async with async_session_maker() as session:
+                if not await is_ai_turn_scope_current(session, user_id, turn_snapshot):
+                    log.info("Dropping stale MAX AI response after navigation user_id=%s", user_id)
+                    if thinking_message_id:
+                        schedule_max_message_cleanup(
+                            client,
+                            thinking_message_id,
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            context="_execute_ai_dialogue_turn.stale_scope",
+                        )
+                        thinking_message_id = None
+                    return
 
         media_delivery = await _deliver_media_edit(
             client,
@@ -2167,11 +2760,22 @@ async def _execute_ai_dialogue_turn(
             log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC in MAX response user_id=%s", user_id)
             effective_switch_directive = None
 
-        will_switch_topic = await _can_execute_max_ai_topic_switch(
-            user_id,
-            request_topic_id,
-            effective_switch_directive,
-            auto_nav_chain,
+        if snapshot_capture_failed and effective_switch_directive is not None:
+            log.warning(
+                "Fail-closed: suppressed MAX SWITCH_TOPIC because turn snapshot capture failed user_id=%s",
+                user_id,
+            )
+            effective_switch_directive = None
+
+        will_switch_topic = (
+            False
+            if (snapshot_capture_failed or turn_snapshot is None)
+            else await _can_execute_max_ai_topic_switch(
+                user_id,
+                request_topic_id,
+                effective_switch_directive,
+                auto_nav_chain,
+            )
         )
         if will_switch_topic:
             response_buttons = filter_url_buttons_only(response_buttons)
@@ -2312,6 +2916,7 @@ async def _execute_ai_dialogue_turn(
             assistant_text=response_without_test_directive,
             directive=effective_switch_directive,
             auto_nav_chain=auto_nav_chain,
+            chat_id=chat_id,
         )
         await _complete_max_prepared_switch(
             client,
@@ -2446,6 +3051,7 @@ async def run_hidden_ai_kickoff(
     suppress_error_message: bool = False,
     before_send_hook: object = None,
     auto_nav_chain: AutoNavigationChain | None = None,
+    defer_topic_switch: bool = False,
 ) -> MaxKickoffOutcome:
     log.info(
         "Hidden AI kickoff requested user_id=%s chat_id=%s expected_d=%s expected_t=%s",
@@ -2493,15 +3099,22 @@ async def run_hidden_ai_kickoff(
         if expected_topic_id is None and user.current_topic_id is not None:
             log.info("Pre-call drop: expected main (None) but user.current_topic_id=%s", user.current_topic_id)
             return MaxKickoffOutcome("scope_changed")
-        turn_snapshot = await capture_ai_turn_scope_snapshot(
+        snapshot_capture_failed = False
+        turn_snapshot = await try_capture_ai_turn_scope_snapshot(
             session,
             user,
+            user_id=user_id,
             expected_dialogue_id=expected_dialogue_id if expected_dialogue_id is not None else user.current_dialogue_id,
             expected_topic_id=expected_topic_id,
             use_expected_topic=True,
             expected_system_event_id=exclude_message_id if not is_continuation_turn else None,
         )
-        if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
+        if turn_snapshot is None:
+            snapshot_capture_failed = True
+            if is_continuation_turn or defer_topic_switch:
+                log.warning("Pre-call fail-closed drop: snapshot capture failed user_id=%s", user_id)
+                return MaxKickoffOutcome("failed_before_send", error="scope_snapshot_capture_failed")
+        elif not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
             log.info("Pre-call drop: ABA navigation epoch changed user_id=%s", user_id)
             return MaxKickoffOutcome("scope_changed")
     effective_chain = (
@@ -2546,7 +3159,16 @@ async def run_hidden_ai_kickoff(
         # Post-call validation (ABA-safe)
         async with async_session_maker() as session:
             db_user = await session.get(User, user_id)
-            if not db_user or not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=db_user):
+            if not db_user:
+                scope_ok = False
+            elif turn_snapshot is not None:
+                scope_ok = await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=db_user)
+            else:
+                scope_ok = (
+                    (expected_dialogue_id is None or db_user.current_dialogue_id == expected_dialogue_id)
+                    and db_user.current_topic_id == expected_topic_id
+                )
+            if not scope_ok:
                 log.info("Post-call drop: scope/ABA mismatch user_id=%s", user_id)
                 if thinking_message_id:
                     schedule_max_message_cleanup(
@@ -2654,11 +3276,15 @@ async def run_hidden_ai_kickoff(
             log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC in MAX kickoff user_id=%s", user_id)
             effective_switch_directive = None
 
-        will_switch_topic = await _can_execute_max_ai_topic_switch(
-            user_id,
-            expected_topic_id,
-            effective_switch_directive,
-            effective_chain,
+        will_switch_topic = (
+            False
+            if (snapshot_capture_failed or turn_snapshot is None)
+            else await _can_execute_max_ai_topic_switch(
+                user_id,
+                expected_topic_id,
+                effective_switch_directive,
+                effective_chain,
+            )
         )
         if will_switch_topic:
             response_buttons = filter_url_buttons_only(response_buttons)
@@ -2840,22 +3466,17 @@ async def run_hidden_ai_kickoff(
                 context="run_hidden_ai_kickoff.remaining_thinking",
             )
             thinking_message_id = None
-        if is_continuation_turn and effective_switch_directive is not None:
-            commit_res = await _commit_max_ai_turn_and_prepare_switch(
-                user_id=user_id,
-                turn_snapshot=turn_snapshot,
-                assistant_text=response_without_test_directive,
-                directive=None,
-                auto_nav_chain=effective_chain,
-            )
-            if not commit_res.scope_current:
-                return MaxKickoffOutcome("scope_changed")
+        if is_continuation_turn or defer_topic_switch:
+            async with async_session_maker() as s_chk:
+                if not await is_ai_turn_scope_current(s_chk, user_id, turn_snapshot):
+                    return MaxKickoffOutcome("scope_changed")
             return MaxKickoffOutcome(
                 "delivered",
                 message_id=used_mid,
                 pending_topic_switch=effective_switch_directive,
                 pending_turn_snapshot=turn_snapshot,
                 pending_auto_nav_chain=effective_chain,
+                assistant_text=response_without_test_directive,
             )
 
         commit_outcome = await _commit_max_ai_turn_and_prepare_switch(
@@ -2864,6 +3485,7 @@ async def run_hidden_ai_kickoff(
             assistant_text=response_without_test_directive,
             directive=effective_switch_directive,
             auto_nav_chain=effective_chain,
+            chat_id=chat_id,
         )
         if not commit_outcome.scope_current:
             return MaxKickoffOutcome("scope_changed")
@@ -2967,16 +3589,21 @@ async def run_ai_dialogue_with_image(
     user_msg_id = getattr(user_msg, "id", None) if user_msg else None
     request_dialogue_id = getattr(user_msg, 'dialogue_id', None)
     request_topic_id = getattr(user_msg, 'topic_id', None)
+    snapshot_capture_failed = False
+    turn_snapshot: AITurnScopeSnapshot | None = None
     try:
         async with async_session_maker() as session:
             snap_user = await session.get(User, user_id)
-            turn_snapshot = await capture_ai_turn_scope_snapshot(
-                session,
-                snap_user,
-                expected_dialogue_id=request_dialogue_id,
-                expected_topic_id=request_topic_id,
-                use_expected_topic=(snap_user is not None),
-            )
+            if snap_user is not None:
+                turn_snapshot = await try_capture_ai_turn_scope_snapshot(
+                    session,
+                    snap_user,
+                    expected_dialogue_id=request_dialogue_id,
+                    expected_topic_id=request_topic_id,
+                    use_expected_topic=True,
+                )
+                if turn_snapshot is None:
+                    snapshot_capture_failed = True
     except OperationalError:
         turn_snapshot = None
     auto_nav_chain = AutoNavigationChain.from_user_turn(request_topic_id)
@@ -3075,11 +3702,15 @@ async def run_ai_dialogue_with_image(
         clean_text, vision_buttons = extract_response_buttons(clean_text)
         if switch_extraction.had_switch_directive and has_conflicting_navigation_buttons(vision_buttons):
             effective_switch_directive = None
-        will_switch_topic = await _can_execute_max_ai_topic_switch(
-            user_id,
-            request_topic_id,
-            effective_switch_directive,
-            auto_nav_chain,
+        will_switch_topic = (
+            False
+            if (snapshot_capture_failed or turn_snapshot is None)
+            else await _can_execute_max_ai_topic_switch(
+                user_id,
+                request_topic_id,
+                effective_switch_directive,
+                auto_nav_chain,
+            )
         )
         if will_switch_topic:
             vision_buttons = filter_url_buttons_only(vision_buttons)
@@ -3199,6 +3830,7 @@ async def run_ai_dialogue_with_image(
             assistant_text=clean_text,
             directive=effective_switch_directive,
             auto_nav_chain=auto_nav_chain,
+            chat_id=chat_id,
         )
         await _complete_max_prepared_switch(
             client,
@@ -3338,6 +3970,16 @@ async def maybe_require_disclaimer(client: MaxApiClient, states: StateStore, cha
 
 
 async def resume_pending_ai_turn(client: MaxApiClient, chat_id: int, user_id: int, data: dict, states: StateStore | None = None) -> None:
+    claimed_nav = await claim_awaiting_gate_navigation_for_user(
+        async_session_maker,
+        user_id,
+        platform="max",
+    )
+    if claimed_nav is not None:
+        nav_with_chat = claimed_nav if claimed_nav.chat_id is not None else replace(claimed_nav, chat_id=chat_id)
+        await _drive_max_pending_navigation(nav_with_chat, client, states=states)
+        return
+
     async with async_session_maker() as session:
         user = await session.get(User, user_id, options=[selectinload(User.subscription)])
     if not user:

@@ -189,18 +189,28 @@ async def save_name(client: MaxApiClient, states: StateStore, chat_id: int, user
     await show_topic_editor(client, chat_id, topic_id)
 
 
-async def start_edit_prompt(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, topic_id: int) -> None:
-    await states.set(user_id, chat_id, "admin_edit_topic_prompt", {"topic_id": topic_id})
+async def start_edit_prompt(
+    client: MaxApiClient,
+    states: StateStore,
+    chat_id: int,
+    user_id: int,
+    topic_id: int,
+    *,
+    origin: str = "editor",
+) -> None:
+    cancel_payload = f"admin_topic_prompt_{topic_id}" if origin == "prompt_card" else f"admin_edit_topic_{topic_id}"
+    await states.set(user_id, chat_id, "admin_edit_topic_prompt", {"topic_id": topic_id, "origin": origin})
     await client.send_message(
         chat_id=chat_id,
         text="Отправьте новый системный промпт темы сообщением или загрузите .txt/.md файл.",
-        attachments=admin_topic_prompt_input_keyboard(topic_id),
+        attachments=admin_topic_prompt_input_keyboard(topic_id, cancel_payload=cancel_payload),
     )
 
 
 async def save_prompt(client: MaxApiClient, states: StateStore, chat_id: int, user_id: int, text: str) -> None:
     snapshot = await states.get(user_id)
     topic_id = snapshot.data.get("topic_id") if snapshot else None
+    origin = snapshot.data.get("origin", "editor") if snapshot else "editor"
     if not topic_id:
         await client.send_message(chat_id=chat_id, text="Состояние темы потеряно.")
         return
@@ -214,7 +224,10 @@ async def save_prompt(client: MaxApiClient, states: StateStore, chat_id: int, us
         topic.system_prompt_updated_at = datetime.utcnow()
         await session.commit()
     await states.clear(user_id)
-    await show_topic_editor(client, chat_id, topic_id)
+    if origin == "prompt_card":
+        await show_topic_prompt(client, chat_id, topic_id)
+    else:
+        await show_topic_editor(client, chat_id, topic_id)
 
 
 async def download_prompt(client: MaxApiClient, chat_id: int, topic_id: int) -> None:

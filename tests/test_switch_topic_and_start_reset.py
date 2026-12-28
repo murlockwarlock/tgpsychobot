@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 import json
 import os
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -1962,6 +1963,8 @@ async def test_photo_vision_isolated_operations_multibot_and_language_picker_sta
                 is_active=True,
                 all_topics=True,
                 include_main_dialogue=True,
+                quiet_start_minute=0,
+                quiet_end_minute=0,
             ),
             FollowupStep(
                 id=1,
@@ -2100,11 +2103,12 @@ async def test_photo_vision_isolated_operations_multibot_and_language_picker_sta
         gcfg.telegram_language_selection_enabled = False
         await session.commit()
 
-    # 4. Atomic DB rollback when SQL commit fails inside `_commit_telegram_turn_and_prepare_switch`:
-    # NEITHER assistant message NOR topic switch may be partially persisted!
+    # 4. Atomic DB rollback when SQL commit fails inside `_commit_telegram_turn_and_prepare_switch`
+    # AND inside `_drive_telegram_pending_navigation`: NEITHER assistant message NOR partial topic switch may persist!
+    from database import PendingTopicNavigation
     from system_events import capture_ai_turn_scope_snapshot
     async with sessions() as session:
-        snap = await capture_ai_turn_scope_snapshot(session, lang_uid)
+        snap = await capture_ai_turn_scope_snapshot(session, user_id=lang_uid)
         msgs_before_fail = len(
             (
                 await session.execute(
@@ -2112,14 +2116,21 @@ async def test_photo_vision_isolated_operations_multibot_and_language_picker_sta
                 )
             ).scalars().all()
         )
+        navs_before_fail = len(
+            (
+                await session.execute(
+                    select(PendingTopicNavigation.id).where(PendingTopicNavigation.user_id == lang_uid)
+                )
+            ).scalars().all()
+        )
 
-    orig_perform_in_session = handlers._perform_telegram_topic_switch_in_session
+    orig_create_intent = handlers.create_navigation_intent_in_session
 
-    async def _boom_after_switch(*args, **kwargs):
-        await orig_perform_in_session(*args, **kwargs)
-        raise RuntimeError("Simulated mid-transaction crash after topic mutation")
+    async def _boom_after_intent(*args, **kwargs):
+        await orig_create_intent(*args, **kwargs)
+        raise RuntimeError("Simulated mid-transaction crash after intent insert")
 
-    monkeypatch.setattr(handlers, "_perform_telegram_topic_switch_in_session", _boom_after_switch)
+    monkeypatch.setattr(handlers, "create_navigation_intent_in_session", _boom_after_intent)
     with pytest.raises(RuntimeError, match="Simulated mid-transaction crash"):
         await handlers._commit_telegram_turn_and_prepare_switch(
             user_id=lang_uid,
@@ -2131,7 +2142,7 @@ async def test_photo_vision_isolated_operations_multibot_and_language_picker_sta
             directive=TopicSwitchDirective("topic", 88, "[SWITCH_TOPIC: 88]"),
             auto_nav_chain=AutoNavigationChain.from_user_turn(None),
         )
-    monkeypatch.setattr(handlers, "_perform_telegram_topic_switch_in_session", orig_perform_in_session)
+    monkeypatch.setattr(handlers, "create_navigation_intent_in_session", orig_create_intent)
 
     async with sessions() as session:
         assert (await session.get(User, lang_uid)).current_topic_id is None
@@ -2142,7 +2153,15 @@ async def test_photo_vision_isolated_operations_multibot_and_language_picker_sta
                 )
             ).scalars().all()
         )
+        navs_after_fail = len(
+            (
+                await session.execute(
+                    select(PendingTopicNavigation.id).where(PendingTopicNavigation.user_id == lang_uid)
+                )
+            ).scalars().all()
+        )
         assert msgs_after_fail == msgs_before_fail
+        assert navs_after_fail == navs_before_fail
 
     # 5. Distinct bot configuration (Journey 12): custom main prompt + custom topic ID 909 + global memory
     async with sessions() as session:
@@ -2166,3 +2185,1767 @@ async def test_photo_vision_isolated_operations_multibot_and_language_picker_sta
     assert "INSTANCE_B_CUSTOM_MAIN_PROMPT" in _system_prompt_of(llm.requests[-1])
     await tg_send_text(lang_uid, "Продолжаем в 909")
     assert "INSTANCE_B_TOPIC_909_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+
+# ==============================================================================
+# 5. PR #113 FINAL ACCEPTANCE HARDENING TESTS:
+#    - Fail-closed ABA protection (0 events vs DB errors, TG & MAX)
+#    - 6-point persistent navigation fault-injection & fresh-runtime startup recovery
+#    - 3-stage certificate continuation SWITCH_TOPIC crash recovery (TG & MAX)
+#    - Deterministic barrier concurrency & stale entry fencing (SQLite + PostgreSQL)
+#    - Exhaustive visible-button A -> Я -> A Admin UI journeys (TG & MAX)
+# ==============================================================================
+
+
+class SimulatedProcessCrash(BaseException):
+    """Simulates instantaneous worker death (SIGKILL / crash) without triggering runtime except Exception handlers."""
+
+
+def _boot_fresh_telegram_dispatcher() -> Dispatcher:
+    """Create a brand-new Dispatcher with empty MemoryStorage() to simulate a cold process restart."""
+    routers = [
+        handlers.router,
+        automation_admin.router,
+        admin_content_authoring.router,
+        event_admin_telegram.router,
+    ]
+    for r in routers:
+        r._parent_router = None
+    fresh_dp = Dispatcher(storage=MemoryStorage())
+    for r in routers:
+        fresh_dp.include_router(r)
+    return fresh_dp
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_aba_contract_zero_events_errors_epochs_tg_and_max(runtime_env, monkeypatch):
+    """Section 1 proof across Telegram & MAX:
+    1) Absence of prior system_events returns integer 0 (distinct from error) and allows valid SWITCH_TOPIC.
+    2) Snapshot capture DB failure blocks SWITCH_TOPIC fail-closed (no state change, no leaked directive).
+    3) Snapshot re-check DB failure blocks SWITCH_TOPIC fail-closed (no state change).
+    4) Direct unit invariants: None snapshot -> False, broken mock session -> ScopeVerificationError (never None/True).
+    5) Navigation epoch change & ABA (A -> B -> A) in both `topic` and `global` modes, across manual switch & restart.
+    """
+    import system_events as se
+    from database import PendingTopicNavigation
+
+    sessions = runtime_env["sessions"]
+    llm: FakeOpenRouterTransport = runtime_env["llm"]
+    tg_send_text = runtime_env["tg_send_text"]
+    max_send_text = runtime_env["max_send_text"]
+    bot: Bot = runtime_env["bot"]
+    max_client: MaxApiClient = runtime_env["max_client"]
+
+    tg_uid = 9401
+    max_raw = 8401
+    max_uid = MAX_ID_OFFSET + max_raw
+
+    async with sessions() as session:
+        session.add_all([
+            User(id=tg_uid, first_name="AbaTG", name="AbaTG", gender="male", accepted_disclaimer=True),
+            User(id=max_uid, first_name="AbaMAX", name="AbaMAX", gender="male", accepted_disclaimer=True),
+            Topic(id=401, name="Тема 401", system_prompt="PROMPT_401_MARKER", is_active=True, auto_start_dialogue=False),
+            Topic(id=402, name="Тема 402", system_prompt="PROMPT_402_MARKER", is_active=True, auto_start_dialogue=False),
+        ])
+        await session.commit()
+
+    # --- 1. Direct contract invariants: 0 prior system_events vs broken/mocked DB ---
+    async with sessions() as session:
+        epoch_tg = await se.get_latest_user_system_event_id(session, tg_uid)
+        epoch_max = await se.get_latest_user_system_event_id(session, max_uid)
+        assert epoch_tg == 0 and isinstance(epoch_tg, int)
+        assert epoch_max == 0 and isinstance(epoch_max, int)
+        snap0 = await se.capture_ai_turn_scope_snapshot(session, user_id=tg_uid)
+        assert snap0 == se.AITurnScopeSnapshot(dialogue_id=1, topic_id=None, last_system_event_id=0)
+        assert await se.is_ai_turn_scope_current(session, tg_uid, snap0) is True
+        assert await se.is_ai_turn_scope_current(session, tg_uid, None) is False
+
+    with pytest.raises(se.ScopeVerificationError):
+        se.AITurnScopeSnapshot(dialogue_id=1, topic_id=None, last_system_event_id=None)  # type: ignore[arg-type]
+
+    broken_session = SimpleNamespace(scalar=AsyncMock(return_value=None), get=AsyncMock(return_value=SimpleNamespace(id=tg_uid, current_dialogue_id=1, current_topic_id=None)))
+    with pytest.raises(se.ScopeVerificationError):
+        await se.get_latest_user_system_event_id(broken_session, tg_uid)
+    assert await se.is_ai_turn_scope_current(broken_session, tg_uid, snap0) is False
+
+    exploding_session = SimpleNamespace(
+        scalar=AsyncMock(side_effect=RuntimeError("DB connection lost")),
+        get=AsyncMock(return_value=SimpleNamespace(id=tg_uid, current_dialogue_id=1, current_topic_id=None)),
+    )
+    assert await se.try_capture_ai_turn_scope_snapshot(exploding_session, user_id=tg_uid) is None
+    assert await se.is_ai_turn_scope_current(exploding_session, tg_uid, snap0) is False
+
+    # --- 2. Snapshot CAPTURE error blocks SWITCH_TOPIC fail-closed in Telegram & MAX ---
+    orig_get_latest = se.get_latest_user_system_event_id
+
+    async def _fail_capture_always(_session, _uid):
+        raise se.ScopeVerificationError("Simulated DB failure on snapshot capture")
+
+    monkeypatch.setattr(se, "get_latest_user_system_event_id", _fail_capture_always)
+    monkeypatch.setattr(handlers, "get_latest_user_system_event_id", _fail_capture_always)
+
+    llm.queue("Попытка перехода при сбое захвата snapshot TG.\n[SWITCH_TOPIC: 401]")
+    tg_cap_err_calls = await tg_send_text(tg_uid, "Проверка сбоя snapshot capture TG")
+    assert not any("SWITCH_TOPIC" in t for t in _tg_visible_texts(tg_cap_err_calls))
+    assert not any("SWITCH_TOPIC" in (b.text or "") for b in _tg_buttons(tg_cap_err_calls))
+
+    llm.queue("Попытка перехода при сбое захвата snapshot MAX.\n[SWITCH_TOPIC: 401]")
+    max_cap_err_calls = await max_send_text(max_raw, "Проверка сбоя snapshot capture MAX")
+    assert not any("SWITCH_TOPIC" in t for t in _max_visible_texts(max_cap_err_calls))
+
+    monkeypatch.setattr(se, "get_latest_user_system_event_id", orig_get_latest)
+    monkeypatch.setattr(handlers, "get_latest_user_system_event_id", orig_get_latest)
+
+    async with sessions() as session:
+        assert (await session.get(User, tg_uid)).current_topic_id is None
+        assert (await session.get(User, max_uid)).current_topic_id is None
+        nav_rows = (await session.scalars(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id.in_([tg_uid, max_uid])))).all()
+        assert nav_rows == []
+
+    # --- 3. Valid switch with 0 prior system_events succeeds in Telegram & MAX ---
+    llm.queue("Переход при 0 системных событий TG.\n[SWITCH_TOPIC: 401]")
+    await tg_send_text(tg_uid, "Переведи в 401")
+    llm.queue("Переход при 0 системных событий MAX.\n[SWITCH_TOPIC: 401]")
+    await max_send_text(max_raw, "Переведи в 401")
+    async with sessions() as session:
+        assert (await session.get(User, tg_uid)).current_topic_id == 401
+        assert (await session.get(User, max_uid)).current_topic_id == 401
+        assert await se.get_latest_user_system_event_id(session, tg_uid) > 0
+        assert await se.get_latest_user_system_event_id(session, max_uid) > 0
+
+    # --- 4. Snapshot RE-CHECK error (capture succeeds, verification raises) blocks SWITCH_TOPIC fail-closed ---
+    call_counts: dict[int, int] = {}
+
+    async def _fail_on_recheck(session, uid: int) -> int:
+        cnt = call_counts.get(uid, 0) + 1
+        call_counts[uid] = cnt
+        if cnt == 1:
+            return await orig_get_latest(session, uid)
+        raise se.ScopeVerificationError("Simulated DB failure on snapshot recheck")
+
+    monkeypatch.setattr(se, "get_latest_user_system_event_id", _fail_on_recheck)
+    monkeypatch.setattr(handlers, "get_latest_user_system_event_id", _fail_on_recheck)
+
+    llm.queue("Попытка перехода при сбое повторной проверки TG.\n[SWITCH_TOPIC: 402]")
+    await tg_send_text(tg_uid, "Проверка сбоя recheck TG")
+    llm.queue("Попытка перехода при сбое повторной проверки MAX.\n[SWITCH_TOPIC: 402]")
+    await max_send_text(max_raw, "Проверка сбоя recheck MAX")
+
+    monkeypatch.setattr(se, "get_latest_user_system_event_id", orig_get_latest)
+    monkeypatch.setattr(handlers, "get_latest_user_system_event_id", orig_get_latest)
+
+    async with sessions() as session:
+        assert (await session.get(User, tg_uid)).current_topic_id == 401
+        assert (await session.get(User, max_uid)).current_topic_id == 401
+
+    # --- 5. ABA (401 -> 402 -> 401) in `topic` AND `global` modes + manual switch + restart ---
+    for mode in (MEMORY_MODE_TOPIC, MEMORY_MODE_GLOBAL):
+        async with sessions() as session:
+            cfg = await session.get(AIConfig, 1)
+            cfg.memory_mode = mode
+            await session.commit()
+
+        # Telegram ABA: capture snapshot in 401, manually switch 401 -> 402 -> 401, simulate restart, try stale commit
+        async with sessions() as session:
+            tg_snap_before = await se.capture_ai_turn_scope_snapshot(session, user_id=tg_uid)
+            max_snap_before = await se.capture_ai_turn_scope_snapshot(session, user_id=max_uid)
+
+        res_402 = await handlers._perform_telegram_topic_switch(tg_uid, 402)
+        await handlers._complete_telegram_topic_entry(tg_uid, tg_uid, res_402, bot, None)
+        res_401 = await handlers._perform_telegram_topic_switch(tg_uid, 401)
+        await handlers._complete_telegram_topic_entry(tg_uid, tg_uid, res_401, bot, None)
+
+        await max_topics.select_topic(max_client, max_raw, max_uid, 402)
+        await max_topics.select_topic(max_client, max_raw, max_uid, 401)
+
+        _reset_global_runtime_state()  # simulate restart wiping in-memory state
+
+        # Verify `(dialogue_id, topic_id)` returned to exact original pair in topic/global modes,
+        # YET navigation epoch (`last_system_event_id`) advanced and blocks stale SWITCH_TOPIC!
+        async with sessions() as session:
+            u_tg_now = await session.get(User, tg_uid)
+            u_max_now = await session.get(User, max_uid)
+            assert (u_tg_now.current_dialogue_id, u_tg_now.current_topic_id) == (
+                tg_snap_before.dialogue_id,
+                tg_snap_before.topic_id,
+            )
+            assert (u_max_now.current_dialogue_id, u_max_now.current_topic_id) == (
+                max_snap_before.dialogue_id,
+                max_snap_before.topic_id,
+            )
+            assert await se.get_latest_user_system_event_id(session, tg_uid) > tg_snap_before.last_system_event_id
+            assert await se.get_latest_user_system_event_id(session, max_uid) > max_snap_before.last_system_event_id
+
+        tg_stale = await handlers._commit_telegram_turn_and_prepare_switch(
+            user_id=tg_uid,
+            turn_snapshot=tg_snap_before,
+            pending_user_message=None,
+            assistant_content="Устаревший ответ после ABA",
+            assistant_ai_context="Устаревший ответ после ABA",
+            drawn_cards_info=None,
+            directive=TopicSwitchDirective("topic", 402, "[SWITCH_TOPIC: 402]"),
+            auto_nav_chain=AutoNavigationChain.from_user_turn(401),
+        )
+        assert tg_stale.scope_current is False
+
+        max_stale = await max_common._commit_max_ai_turn_and_prepare_switch(
+            user_id=max_uid,
+            turn_snapshot=max_snap_before,
+            assistant_text="Устаревший MAX ответ после ABA",
+            directive=TopicSwitchDirective("topic", 402, "[SWITCH_TOPIC: 402]"),
+            auto_nav_chain=AutoNavigationChain.from_user_turn(401),
+            chat_id=max_raw,
+        )
+        assert max_stale.scope_current is False
+
+        async with sessions() as session:
+            assert (await session.get(User, tg_uid)).current_topic_id == 401
+            assert (await session.get(User, max_uid)).current_topic_id == 401
+
+
+@pytest.mark.asyncio
+async def test_persistent_navigation_fault_injection_and_startup_recovery_all_6_points_tg_and_max(
+    runtime_env,
+    monkeypatch,
+):
+    """Section 2 proof — fault injection at all 6 critical points + real startup recovery on fresh runtime:
+    1) After saving switch intent (`intent_saved`), before topic commit (+ stale manual-switch supersession test).
+    2) After committing new topic (`switched`), before welcome (+ stale manual-switch supersession test).
+    3) After welcome (`welcome_sent`), before staging auto-start (proves welcome is NOT duplicated on recovery).
+    4) After staging auto-start (`kickoff_queued`), before AI request.
+    5) After receiving AI response, before completing operation:
+       5a) pre-send crash (`kickoff_send_started_at IS NULL`) -> recovers and delivers kickoff without new user msg;
+       5b) post-send-started crash (`kickoff_send_started_at IS NOT NULL`) -> reconciled to `uncertain` (no blind duplicate send);
+       5c) multi-hop chain crash preserving `AutoNavigationChain` & cycle detection (`A -> B -> A` suppressed!).
+    6) While awaiting mandatory profile onboarding / disclaimer gate (`awaiting_gate`) across wiped TG `MemoryStorage()`
+       and fresh `Dispatcher` / `MaxBotApplication` runtime (both pre-prompt and post-prompt!).
+    """
+    import topic_navigation_recovery as tnr
+    from database import PendingTopicNavigation
+
+    sessions = runtime_env["sessions"]
+    llm: FakeOpenRouterTransport = runtime_env["llm"]
+    bot: Bot = runtime_env["bot"]
+    tg_session: ValidatingTelegramSession = runtime_env["tg_session"]
+    tg_send_text = runtime_env["tg_send_text"]
+    max_client: MaxApiClient = runtime_env["max_client"]
+    max_captured: list[dict[str, Any]] = runtime_env["max_captured"]
+    max_send_text = runtime_env["max_send_text"]
+
+    async with sessions() as session:
+        for idx in range(1, 10):
+            tid = 500 + idx
+            session.add(
+                Topic(
+                    id=tid,
+                    name=f"АвтоТема {tid}",
+                    system_prompt=f"AUTO_TOPIC_{tid}_SYSTEM_PROMPT",
+                    start_message=f"ПРИВЕТСТВИЕ_ТЕМЫ_{tid}",
+                    is_active=True,
+                    auto_start_dialogue=True,
+                )
+            )
+        await session.commit()
+
+    async def _recover_tg_on_fresh_runtime() -> tuple[Dispatcher, list[TelegramMethod[Any]]]:
+        _reset_global_runtime_state()
+        fresh_dp = _boot_fresh_telegram_dispatcher()
+        before = len(tg_session.calls)
+        await handlers.process_pending_telegram_certificate_continuations(
+            bot,
+            dispatcher=fresh_dp,
+            grace_seconds=0.0,
+            startup=True,
+        )
+        await _drain_all_telegram_tasks()
+        await handlers._message_cleanup_tracker.wait_all()
+        return fresh_dp, tg_session.calls[before:]
+
+    async def _recover_max_on_fresh_runtime() -> tuple[MaxBotApplication, list[dict[str, Any]]]:
+        _reset_global_runtime_state()
+        fresh_max_app = MaxBotApplication(client=max_client)
+        before = len(max_captured)
+        await fresh_max_app.process_pending_certificate_continuations(grace_seconds=0.0, startup=True)
+        await _drain_all_max_tasks(fresh_max_app)
+        await max_common._message_cleanup_tracker.wait_all()
+        return fresh_max_app, max_captured[before:]
+
+    # =========================================================================
+    # POINT 1: Crash after `intent_saved`, before committing new topic (TG & MAX)
+    # =========================================================================
+    uid_p1 = 9501
+    max_raw_p1 = 8501
+    max_uid_p1 = MAX_ID_OFFSET + max_raw_p1
+    async with sessions() as session:
+        session.add_all([
+            User(id=uid_p1, first_name="P1TG", name="P1TG", gender="male", accepted_disclaimer=True),
+            User(id=max_uid_p1, first_name="P1MAX", name="P1MAX", gender="male", accepted_disclaimer=True),
+        ])
+        await session.commit()
+
+    orig_apply = tnr.apply_navigation_intent_switch
+
+    async def _crash_before_apply(*args, **kwargs):
+        raise SimulatedProcessCrash("Crash at Point 1: after intent_saved")
+
+    monkeypatch.setattr(handlers, "apply_navigation_intent_switch", _crash_before_apply)
+    monkeypatch.setattr(max_common, "apply_navigation_intent_switch", _crash_before_apply)
+
+    llm.queue("Перевожу в 501 (TG P1).\n[SWITCH_TOPIC: 501]")
+    await tg_send_text(uid_p1, "Старт P1 TG")
+    llm.queue("Перевожу в 501 (MAX P1).\n[SWITCH_TOPIC: 501]")
+    await max_send_text(max_raw_p1, "Старт P1 MAX")
+
+    async with sessions() as session:
+        assert (await session.get(User, uid_p1)).current_topic_id is None
+        assert (await session.get(User, max_uid_p1)).current_topic_id is None
+        tg_nav = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == uid_p1))
+        max_nav = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == max_uid_p1))
+        assert tg_nav.status == tnr.NAV_STATUS_INTENT_SAVED
+        assert max_nav.status == tnr.NAV_STATUS_INTENT_SAVED
+
+    monkeypatch.setattr(handlers, "apply_navigation_intent_switch", orig_apply)
+    monkeypatch.setattr(max_common, "apply_navigation_intent_switch", orig_apply)
+
+    # Fresh startup recovery completes switch + welcome + auto-start WITHOUT any new user message!
+    llm.requests.clear()
+    llm.queue("Автостарт темы 501 после восстановления P1 TG!")
+    _, tg_rec_p1 = await _recover_tg_on_fresh_runtime()
+    assert any("ПРИВЕТСТВИЕ_ТЕМЫ_501" in t for t in _tg_visible_texts(tg_rec_p1))
+    assert any("Автостарт темы 501 после восстановления P1 TG!" in t for t in _tg_visible_texts(tg_rec_p1))
+    assert "AUTO_TOPIC_501_SYSTEM_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+    llm.requests.clear()
+    llm.queue("Автостарт темы 501 после восстановления P1 MAX!")
+    _, max_rec_p1 = await _recover_max_on_fresh_runtime()
+    assert any("ПРИВЕТСТВИЕ_ТЕМЫ_501" in t for t in _max_visible_texts(max_rec_p1))
+    assert any("Автостарт темы 501 после восстановления P1 MAX!" in t for t in _max_visible_texts(max_rec_p1))
+    assert "AUTO_TOPIC_501_SYSTEM_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+    async with sessions() as session:
+        assert (await session.get(User, uid_p1)).current_topic_id == 501
+        assert (await session.get(User, max_uid_p1)).current_topic_id == 501
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == uid_p1))).status == tnr.NAV_STATUS_COMPLETED
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == max_uid_p1))).status == tnr.NAV_STATUS_COMPLETED
+
+    # =========================================================================
+    # POINT 2: Crash after committing new topic (`switched`), before welcome
+    #          + Stale manual-switch supersession check
+    # =========================================================================
+    uid_p2 = 9502
+    uid_p2_stale = 9522
+    max_raw_p2 = 8502
+    max_uid_p2 = MAX_ID_OFFSET + max_raw_p2
+    async with sessions() as session:
+        session.add_all([
+            User(id=uid_p2, first_name="P2TG", name="P2TG", gender="male", accepted_disclaimer=True),
+            User(id=uid_p2_stale, first_name="P2Stale", name="P2Stale", gender="male", accepted_disclaimer=True),
+            User(id=max_uid_p2, first_name="P2MAX", name="P2MAX", gender="male", accepted_disclaimer=True),
+        ])
+        await session.commit()
+
+    async def _crash_after_apply(*args, **kwargs):
+        await orig_apply(*args, **kwargs)
+        raise SimulatedProcessCrash("Crash at Point 2: after topic switch commit, before welcome")
+
+    monkeypatch.setattr(handlers, "apply_navigation_intent_switch", _crash_after_apply)
+    monkeypatch.setattr(max_common, "apply_navigation_intent_switch", _crash_after_apply)
+
+    llm.queue("Переход в 502 (TG).\n[SWITCH_TOPIC: 502]")
+    await tg_send_text(uid_p2, "Старт P2 TG")
+    llm.queue("Переход в 502 (TG stale).\n[SWITCH_TOPIC: 502]")
+    await tg_send_text(uid_p2_stale, "Старт P2 stale")
+    llm.queue("Переход в 502 (MAX).\n[SWITCH_TOPIC: 502]")
+    await max_send_text(max_raw_p2, "Старт P2 MAX")
+
+    monkeypatch.setattr(handlers, "apply_navigation_intent_switch", orig_apply)
+    monkeypatch.setattr(max_common, "apply_navigation_intent_switch", orig_apply)
+
+    async with sessions() as session:
+        assert (await session.get(User, uid_p2)).current_topic_id == 502
+        assert (await session.get(User, max_uid_p2)).current_topic_id == 502
+        nav_p2 = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == uid_p2))
+        assert nav_p2.status == tnr.NAV_STATUS_SWITCHED and nav_p2.welcome_send_started_at is None
+
+    # User `uid_p2_stale` manually switches to Topic 509 (auto_start=False) BEFORE startup recovery runs!
+    async with sessions() as session:
+        t509 = await session.get(Topic, 509)
+        t509.auto_start_dialogue = False
+        await session.commit()
+    manual_res = await handlers._perform_telegram_topic_switch(uid_p2_stale, 509)
+    await handlers._complete_telegram_topic_entry(uid_p2_stale, uid_p2_stale, manual_res, bot, None)
+
+    # Startup recovery recovers `uid_p2` (1 LLM call for 502) and does NOT recover superseded `uid_p2_stale`!
+    llm.requests.clear()
+    llm.queue("Автостарт темы 502 после P2 TG!")
+    _, tg_rec_p2 = await _recover_tg_on_fresh_runtime()
+    assert len(llm.requests) == 1
+    assert "AUTO_TOPIC_502_SYSTEM_PROMPT" in _system_prompt_of(llm.requests[0])
+    assert any("ПРИВЕТСТВИЕ_ТЕМЫ_502" in t for t in _tg_visible_texts(tg_rec_p2))
+
+    llm.requests.clear()
+    llm.queue("Автостарт темы 502 после P2 MAX!")
+    _, max_rec_p2 = await _recover_max_on_fresh_runtime()
+    assert len(llm.requests) == 1
+    assert any("ПРИВЕТСТВИЕ_ТЕМЫ_502" in t for t in _max_visible_texts(max_rec_p2))
+
+    async with sessions() as session:
+        assert (await session.get(User, uid_p2_stale)).current_topic_id == 509
+        stale_nav = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == uid_p2_stale))
+        assert stale_nav.status == tnr.NAV_STATUS_SUPERSEDED
+
+    # =========================================================================
+    # POINT 3: Crash after welcome (`welcome_sent`), before staging auto-start
+    # =========================================================================
+    uid_p3 = 9503
+    max_raw_p3 = 8503
+    max_uid_p3 = MAX_ID_OFFSET + max_raw_p3
+    async with sessions() as session:
+        session.add_all([
+            User(id=uid_p3, first_name="P3TG", name="P3TG", gender="female", accepted_disclaimer=True),
+            User(id=max_uid_p3, first_name="P3MAX", name="P3MAX", gender="female", accepted_disclaimer=True),
+        ])
+        await session.commit()
+
+    orig_complete_welcome = tnr.complete_navigation_welcome_send
+
+    async def _crash_after_welcome(*args, **kwargs):
+        await orig_complete_welcome(*args, **kwargs)
+        raise SimulatedProcessCrash("Crash at Point 3: after welcome_sent, before staging kickoff")
+
+    monkeypatch.setattr(handlers, "complete_navigation_welcome_send", _crash_after_welcome)
+    monkeypatch.setattr(max_common, "complete_navigation_welcome_send", _crash_after_welcome)
+
+    llm.queue("Переход в 503 (TG).\n[SWITCH_TOPIC: 503]")
+    tg_pre_p3 = await tg_send_text(uid_p3, "Старт P3 TG")
+    assert sum("ПРИВЕТСТВИЕ_ТЕМЫ_503" in t for t in _tg_visible_texts(tg_pre_p3)) == 1
+
+    llm.queue("Переход в 503 (MAX).\n[SWITCH_TOPIC: 503]")
+    max_pre_p3 = await max_send_text(max_raw_p3, "Старт P3 MAX")
+    assert sum("ПРИВЕТСТВИЕ_ТЕМЫ_503" in t for t in _max_visible_texts(max_pre_p3)) == 1
+
+    monkeypatch.setattr(handlers, "complete_navigation_welcome_send", orig_complete_welcome)
+    monkeypatch.setattr(max_common, "complete_navigation_welcome_send", orig_complete_welcome)
+
+    # Recovery must NOT re-send welcome, and MUST execute auto-start kickoff!
+    llm.queue("Автостарт 503 TG без дубля приветствия!")
+    _, tg_rec_p3 = await _recover_tg_on_fresh_runtime()
+    assert sum("ПРИВЕТСТВИЕ_ТЕМЫ_503" in t for t in _tg_visible_texts(tg_rec_p3)) == 0
+    assert any("Автостарт 503 TG без дубля приветствия!" in t for t in _tg_visible_texts(tg_rec_p3))
+
+    llm.queue("Автостарт 503 MAX без дубля приветствия!")
+    _, max_rec_p3 = await _recover_max_on_fresh_runtime()
+    assert sum("ПРИВЕТСТВИЕ_ТЕМЫ_503" in t for t in _max_visible_texts(max_rec_p3)) == 0
+    assert any("Автостарт 503 MAX без дубля приветствия!" in t for t in _max_visible_texts(max_rec_p3))
+
+    # =========================================================================
+    # POINT 4: Crash after staging auto-start (`kickoff_queued`), before AI call
+    # =========================================================================
+    uid_p4 = 9504
+    max_raw_p4 = 8504
+    max_uid_p4 = MAX_ID_OFFSET + max_raw_p4
+    async with sessions() as session:
+        session.add_all([
+            User(id=uid_p4, first_name="P4TG", name="P4TG", gender="male", accepted_disclaimer=True),
+            User(id=max_uid_p4, first_name="P4MAX", name="P4MAX", gender="male", accepted_disclaimer=True),
+        ])
+        await session.commit()
+
+    orig_stage_kickoff = tnr.stage_navigation_kickoff_queued
+
+    async def _crash_after_stage(*args, **kwargs):
+        await orig_stage_kickoff(*args, **kwargs)
+        raise SimulatedProcessCrash("Crash at Point 4: after kickoff_queued, before AI call")
+
+    monkeypatch.setattr(handlers, "stage_navigation_kickoff_queued", _crash_after_stage)
+    monkeypatch.setattr(max_common, "stage_navigation_kickoff_queued", _crash_after_stage)
+
+    llm.requests.clear()
+    llm.queue("Переход в 504 TG.\n[SWITCH_TOPIC: 504]")
+    await tg_send_text(uid_p4, "Старт P4 TG")
+    assert len(llm.requests) == 1  # kickoff AI NOT called yet!
+
+    llm.queue("Переход в 504 MAX.\n[SWITCH_TOPIC: 504]")
+    await max_send_text(max_raw_p4, "Старт P4 MAX")
+    assert len(llm.requests) == 2
+
+    monkeypatch.setattr(handlers, "stage_navigation_kickoff_queued", orig_stage_kickoff)
+    monkeypatch.setattr(max_common, "stage_navigation_kickoff_queued", orig_stage_kickoff)
+
+    async with sessions() as session:
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == uid_p4))).status == tnr.NAV_STATUS_KICKOFF_QUEUED
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == max_uid_p4))).status == tnr.NAV_STATUS_KICKOFF_QUEUED
+
+    llm.queue("Автостарт 504 TG после P4!")
+    _, tg_rec_p4 = await _recover_tg_on_fresh_runtime()
+    assert any("Автостарт 504 TG после P4!" in t for t in _tg_visible_texts(tg_rec_p4))
+
+    llm.queue("Автостарт 504 MAX после P4!")
+    _, max_rec_p4 = await _recover_max_on_fresh_runtime()
+    assert any("Автостарт 504 MAX после P4!" in t for t in _max_visible_texts(max_rec_p4))
+
+    # =========================================================================
+    # POINT 5: Crash after receiving AI response, before completing operation
+    #          5a) Pre-send crash -> recovers & delivers once
+    #          5b) Post-send-started crash -> reconciled fail-closed to `uncertain` (0 blind retries!)
+    #          5c) Multi-hop chain recovery preserving `AutoNavigationChain` & cycle guard (`507 -> 508 -> 507`)
+    # =========================================================================
+    uid_p5a, uid_p5b, uid_p5c = 9505, 9515, 9525
+    max_raw_p5a, max_raw_p5b = 8505, 8515
+    max_uid_p5a, max_uid_p5b = MAX_ID_OFFSET + max_raw_p5a, MAX_ID_OFFSET + max_raw_p5b
+    async with sessions() as session:
+        session.add_all([
+            User(id=uid_p5a, first_name="P5aTG", name="P5aTG", gender="male", accepted_disclaimer=True),
+            User(id=uid_p5b, first_name="P5bTG", name="P5bTG", gender="male", accepted_disclaimer=True),
+            User(id=uid_p5c, first_name="P5cTG", name="P5cTG", gender="male", accepted_disclaimer=True),
+            User(id=max_uid_p5a, first_name="P5aMAX", name="P5aMAX", gender="male", accepted_disclaimer=True),
+            User(id=max_uid_p5b, first_name="P5bMAX", name="P5bMAX", gender="male", accepted_disclaimer=True),
+        ])
+        await session.commit()
+
+    # --- 5a: Crash after AI response received, BEFORE `mark_navigation_kickoff_send_started` ---
+    orig_mark_send = tnr.mark_navigation_kickoff_send_started
+
+    async def _crash_before_send_gate(*args, **kwargs):
+        raise SimulatedProcessCrash("Crash at Point 5a: after AI response, before external send")
+
+    monkeypatch.setattr(handlers, "mark_navigation_kickoff_send_started", _crash_before_send_gate)
+    monkeypatch.setattr(max_common, "mark_navigation_kickoff_send_started", _crash_before_send_gate)
+
+    llm.queue("Переход в 505 TG.\n[SWITCH_TOPIC: 505]", "Потерянный до отправки ответ 505 TG")
+    await tg_send_text(uid_p5a, "Старт P5a TG")
+    llm.queue("Переход в 505 MAX.\n[SWITCH_TOPIC: 505]", "Потерянный до отправки ответ 505 MAX")
+    await max_send_text(max_raw_p5a, "Старт P5a MAX")
+
+    monkeypatch.setattr(handlers, "mark_navigation_kickoff_send_started", orig_mark_send)
+    monkeypatch.setattr(max_common, "mark_navigation_kickoff_send_started", orig_mark_send)
+
+    async with sessions() as session:
+        n5a_tg = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == uid_p5a))
+        n5a_mx = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == max_uid_p5a))
+        assert n5a_tg.status == tnr.NAV_STATUS_KICKOFF_RUNNING and n5a_tg.kickoff_send_started_at is None
+        assert n5a_mx.status == tnr.NAV_STATUS_KICKOFF_RUNNING and n5a_mx.kickoff_send_started_at is None
+
+    llm.queue("Восстановленный ответ 505 TG!")
+    _, tg_rec_5a = await _recover_tg_on_fresh_runtime()
+    assert any("Восстановленный ответ 505 TG!" in t for t in _tg_visible_texts(tg_rec_5a))
+
+    llm.queue("Восстановленный ответ 505 MAX!")
+    _, max_rec_5a = await _recover_max_on_fresh_runtime()
+    assert any("Восстановленный ответ 505 MAX!" in t for t in _max_visible_texts(max_rec_5a))
+
+    # --- 5b: Crash AFTER external send started (`kickoff_send_started_at IS NOT NULL`), before finalize ---
+    orig_finalize_kickoff = tnr.finalize_navigation_kickoff_completed
+
+    async def _crash_before_finalize(*args, **kwargs):
+        raise SimulatedProcessCrash("Crash at Point 5b: after external send, before finalize")
+
+    monkeypatch.setattr(handlers, "finalize_navigation_kickoff_completed", _crash_before_finalize)
+    monkeypatch.setattr(max_common, "finalize_navigation_kickoff_completed", _crash_before_finalize)
+
+    llm.queue("Переход в 506 TG.\n[SWITCH_TOPIC: 506]", "Уже доставленный ответ 506 TG!")
+    tg_5b_initial = await tg_send_text(uid_p5b, "Старт P5b TG")
+    assert any("Уже доставленный ответ 506 TG!" in t for t in _tg_visible_texts(tg_5b_initial))
+
+    llm.queue("Переход в 506 MAX.\n[SWITCH_TOPIC: 506]", "Уже доставленный ответ 506 MAX!")
+    max_5b_initial = await max_send_text(max_raw_p5b, "Старт P5b MAX")
+    assert any("Уже доставленный ответ 506 MAX!" in t for t in _max_visible_texts(max_5b_initial))
+
+    monkeypatch.setattr(handlers, "finalize_navigation_kickoff_completed", orig_finalize_kickoff)
+    monkeypatch.setattr(max_common, "finalize_navigation_kickoff_completed", orig_finalize_kickoff)
+
+    # Startup recovery MUST reconcile to `uncertain` with ZERO blind duplicate AI calls or duplicate sends!
+    llm.requests.clear()
+    _, tg_rec_5b = await _recover_tg_on_fresh_runtime()
+    _, max_rec_5b = await _recover_max_on_fresh_runtime()
+    assert llm.requests == []
+    assert _tg_visible_texts(tg_rec_5b) == []
+    assert _max_visible_texts(max_rec_5b) == []
+    async with sessions() as session:
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == uid_p5b))).status == tnr.NAV_STATUS_UNCERTAIN
+        assert (await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == max_uid_p5b))).status == tnr.NAV_STATUS_UNCERTAIN
+
+    # --- 5c: Multi-hop chain (`Main -> 507 -> 508 -> [SWITCH_TOPIC: 507]`) crashing in 508 preserves cycle guard! ---
+    crash_on_508 = True
+
+    async def _crash_when_508_switched(*args, **kwargs):
+        nonlocal crash_on_508
+        snap, extra = await orig_apply(*args, **kwargs)
+        if crash_on_508 and snap is not None and snap.target_topic_id == 508:
+            crash_on_508 = False
+            raise SimulatedProcessCrash("Crash inside hop 2 (Topic 508) before welcome")
+        return snap, extra
+
+    monkeypatch.setattr(handlers, "apply_navigation_intent_switch", _crash_when_508_switched)
+    llm.queue(
+        "Диспетчер -> 507.\n[SWITCH_TOPIC: 507]",
+        "Автостарт 507 -> 508.\n[SWITCH_TOPIC: 508]",
+    )
+    await tg_send_text(uid_p5c, "Цепочка с крашем во втором переходе")
+    monkeypatch.setattr(handlers, "apply_navigation_intent_switch", orig_apply)
+
+    # Now recover on fresh runtime: 508 kickoff tries to cycle back `[SWITCH_TOPIC: 507]` -> suppressed by persisted chain!
+    llm.requests.clear()
+    llm.queue("Автостарт 508 пытается зациклиться обратно в 507!\n[SWITCH_TOPIC: 507]")
+    _, tg_rec_5c = await _recover_tg_on_fresh_runtime()
+    assert len(llm.requests) == 1  # Back-edge 508 -> 507 suppressed immediately!
+    assert any("ПРИВЕТСТВИЕ_ТЕМЫ_508" in t for t in _tg_visible_texts(tg_rec_5c))
+    async with sessions() as session:
+        assert (await session.get(User, uid_p5c)).current_topic_id == 508
+
+    # =========================================================================
+    # POINT 6: Crash while awaiting mandatory disclaimer / profile onboarding gate
+    #          across wiped Telegram `MemoryStorage()` & fresh `MaxBotApplication`
+    # =========================================================================
+    uid_p6_pre = 9506
+    uid_p6_post = 9516
+    max_raw_p6 = 8506
+    max_uid_p6 = MAX_ID_OFFSET + max_raw_p6
+    async with sessions() as session:
+        session.add_all([
+            User(id=uid_p6_pre, first_name="P6Pre", name="P6Pre", gender="female", accepted_disclaimer=False),
+            User(id=uid_p6_post, first_name="P6Post", name=None, gender="female", accepted_disclaimer=False),
+            User(id=max_uid_p6, first_name="P6Max", name="P6Max", gender="female", accepted_disclaimer=False),
+        ])
+        await session.commit()
+
+    async def _enable_gates_during_llm(_body):
+        async with sessions() as s_gate:
+            disc_row = await s_gate.get(Content, "disclaimer")
+            disc_row.is_visible = True
+            disc_row.text_content = "ОБЯЗАТЕЛЬНЫЙ ДИСКЛЕЙМЕР ТЕСТА"
+            gcfg_row = await s_gate.get(BotGeneralConfig, 1)
+            gcfg_row.profile_collect_name = True
+            u_pre = await s_gate.get(User, uid_p6_pre)
+            u_pre.accepted_disclaimer = False
+            await s_gate.commit()
+        return "Переход в 501 с дисклеймером.\n[SWITCH_TOPIC: 501]"
+
+    async def _disable_gates_then_reenable_502(_body):
+        async with sessions() as s_gate:
+            disc_row = await s_gate.get(Content, "disclaimer")
+            disc_row.is_visible = True
+            disc_row.text_content = "ОБЯЗАТЕЛЬНЫЙ ДИСКЛЕЙМЕР ТЕСТА"
+            gcfg_row = await s_gate.get(BotGeneralConfig, 1)
+            gcfg_row.profile_collect_name = True
+            u_post = await s_gate.get(User, uid_p6_post)
+            u_post.name = None
+            u_post.accepted_disclaimer = False
+            await s_gate.commit()
+        return "Переход в 502 с онбордингом и дисклеймером.\n[SWITCH_TOPIC: 502]"
+
+    # 6a: Crash AFTER `enter_navigation_gate`, BEFORE sending disclaimer prompt (`gate_prompt_sent_at IS NULL`)
+    orig_enter_gate = tnr.enter_navigation_gate
+
+    async def _crash_after_gate_enter(*args, **kwargs):
+        res = await orig_enter_gate(*args, **kwargs)
+        if kwargs.get("user_id") == uid_p6_pre:
+            raise SimulatedProcessCrash("Crash at Point 6a: before gate prompt sent")
+        return res
+
+    monkeypatch.setattr(handlers, "enter_navigation_gate", _crash_after_gate_enter)
+    llm.queue(_enable_gates_during_llm)
+    await tg_send_text(uid_p6_pre, "Старт P6a")
+    monkeypatch.setattr(handlers, "enter_navigation_gate", orig_enter_gate)
+
+    # Temporarily lower main-turn gates so `uid_p6_post` and `max_uid_p6` dispatch `[SWITCH_TOPIC]` and hit the topic-entry gates!
+    async with sessions() as session:
+        (await session.get(Content, "disclaimer")).is_visible = False
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = False
+        await session.commit()
+
+    # 6b: `uid_p6_post` switches to 502, receives topic-entry profile name prompt (stored in MemoryStorage), then process restarts!
+    llm.queue(_disable_gates_then_reenable_502)
+    onb_calls = await tg_send_text(uid_p6_post, "Старт P6b")
+    assert any("обращаться" in t for t in _tg_visible_texts(onb_calls))
+
+    async with sessions() as session:
+        (await session.get(Content, "disclaimer")).is_visible = False
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = False
+        await session.commit()
+
+    async def _enable_disclaimer_for_max(_body):
+        async with sessions() as s_gate:
+            disc_row = await s_gate.get(Content, "disclaimer")
+            disc_row.is_visible = True
+            disc_row.text_content = "ОБЯЗАТЕЛЬНЫЙ ДИСКЛЕЙМЕР ТЕСТА"
+            u_mx_gate = await s_gate.get(User, max_uid_p6)
+            u_mx_gate.accepted_disclaimer = False
+            await s_gate.commit()
+        return "MAX переход в 501 с дисклеймером.\n[SWITCH_TOPIC: 501]"
+
+    llm.queue(_enable_disclaimer_for_max)
+    max_disc_calls = await max_send_text(max_raw_p6, "Старт P6 MAX")
+    assert any("ОБЯЗАТЕЛЬНЫЙ ДИСКЛЕЙМЕР ТЕСТА" in t for t in _max_visible_texts(max_disc_calls))
+
+    async with sessions() as session:
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = True
+        await session.commit()
+
+    # Cold restart: new Dispatcher(storage=MemoryStorage()) & new MaxBotApplication!
+    fresh_dp, tg_rec_p6 = await _recover_tg_on_fresh_runtime()
+    fresh_max_app, max_rec_p6 = await _recover_max_on_fresh_runtime()
+
+    # `uid_p6_pre` (unprompted gate) now receives the disclaimer prompt once; `uid_p6_post` (already prompted) is NOT re-prompted!
+    assert sum("ОБЯЗАТЕЛЬНЫЙ ДИСКЛЕЙМЕР ТЕСТА" in t for t in _tg_visible_texts(tg_rec_p6)) == 1
+    assert sum("обращаться" in t for t in _tg_visible_texts(tg_rec_p6)) == 0
+    assert _max_visible_texts(max_rec_p6) == []
+
+    # Now users complete the gates on the BRAND-NEW runtimes -> auto-start executes cleanly!
+    # 1) `uid_p6_pre` clicks `disclaimer_accepted` on `fresh_dp`
+    disc_msg = next(c for c in reversed(tg_rec_p6) if isinstance(c, SendMessage) and "ДИСКЛЕЙМЕР" in (c.text or ""))
+    disc_anchor = Message(
+        message_id=9901,
+        date=datetime.now(timezone.utc),
+        chat=Chat(id=uid_p6_pre, type=ChatType.PRIVATE),
+        text=disc_msg.text,
+        reply_markup=disc_msg.reply_markup,
+    ).as_(bot)
+    llm.queue("Автостарт 501 после принятия дисклеймера на новом Dispatcher!")
+    before_acc = len(tg_session.calls)
+    await fresh_dp.feed_update(
+        bot,
+        Update(
+            update_id=9902,
+            callback_query=CallbackQuery(
+                id="cb-p6-pre",
+                from_user=TgUser(id=uid_p6_pre, is_bot=False, first_name="P6Pre"),
+                chat_instance="ci-p6-pre",
+                message=disc_anchor,
+                data="disclaimer_accepted",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    assert any("Автостарт 501 после принятия дисклеймера на новом Dispatcher!" in t for t in _tg_visible_texts(tg_session.calls[before_acc:]))
+
+    # 2) `uid_p6_post` sends name on `fresh_dp` -> receives disclaimer (no welcome yet while disclaimer unaccepted!)
+    #    -> SECOND cold restart (`fresh_dp_2`) wipes `MemoryStorage()` AGAIN -> accepts disclaimer -> welcome + auto-start 502!
+    before_name = len(tg_session.calls)
+    await fresh_dp.feed_update(
+        bot,
+        Update(
+            update_id=9903,
+            message=Message(
+                message_id=9903,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=uid_p6_post, type=ChatType.PRIVATE),
+                from_user=TgUser(id=uid_p6_post, is_bot=False, first_name="P6Post"),
+                text="Елена",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    post_name_calls = tg_session.calls[before_name:]
+    assert not any("ПРИВЕТСТВИЕ_ТЕМЫ_502" in t for t in _tg_visible_texts(post_name_calls))
+    assert any("ОБЯЗАТЕЛЬНЫЙ ДИСКЛЕЙМЕР ТЕСТА" in t for t in _tg_visible_texts(post_name_calls))
+
+    fresh_dp_2, tg_rec_p6_second = await _recover_tg_on_fresh_runtime()
+    assert _tg_visible_texts(tg_rec_p6_second) == []
+
+    llm.queue("Автостарт 502 после онбординга + дисклеймера через рестарт!")
+    before_disc2 = len(tg_session.calls)
+    await fresh_dp_2.feed_update(
+        bot,
+        Update(
+            update_id=9904,
+            callback_query=CallbackQuery(
+                id="cb-p6-post",
+                from_user=TgUser(id=uid_p6_post, is_bot=False, first_name="P6Post"),
+                chat_instance="ci-p6-post",
+                message=Message(
+                    message_id=9904,
+                    date=datetime.now(timezone.utc),
+                    chat=Chat(id=uid_p6_post, type=ChatType.PRIVATE),
+                    text="ОБЯЗАТЕЛЬНЫЙ ДИСКЛЕЙМЕР ТЕСТА",
+                ).as_(bot),
+                data="disclaimer_accepted",
+            ).as_(bot),
+        ),
+    )
+    await _drain_all_telegram_tasks()
+    post_disc2_texts = _tg_visible_texts(tg_session.calls[before_disc2:])
+    assert any("ПРИВЕТСТВИЕ_ТЕМЫ_502" in t for t in post_disc2_texts)
+    assert any("Автостарт 502 после онбординга + дисклеймера через рестарт!" in t for t in post_disc2_texts)
+
+    # 3) MAX `max_uid_p6` accepts disclaimer on `fresh_max_app` -> auto-start 501!
+    llm.queue("MAX Автостарт 501 после принятия дисклеймера на новом MaxBotApplication!")
+    before_mx_acc = len(max_captured)
+    await fresh_max_app.handle_update({
+        "update_type": "message_callback",
+        "update_id": "max-p6-disc-accept",
+        "callback": {
+            "callback_id": "max-cb-p6",
+            "payload": "disclaimer_accepted",
+            "sender": {"user_id": max_raw_p6, "name": "P6Max"},
+        },
+        "message": {"mid": "m-p6", "recipient": {"chat_id": max_raw_p6}, "body": {}},
+    })
+    await _drain_all_max_tasks(fresh_max_app)
+    assert any("MAX Автостарт 501 после принятия дисклеймера на новом MaxBotApplication!" in t for t in _max_visible_texts(max_captured[before_mx_acc:]))
+
+    async with sessions() as session:
+        gcfg = await session.get(BotGeneralConfig, 1)
+        gcfg.profile_collect_name = False
+        disc = await session.get(Content, "disclaimer")
+        disc.is_visible = False
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_certificate_continuation_switch_topic_crash_recovery_all_stages_tg_and_max(
+    runtime_env,
+    monkeypatch,
+):
+    """Section 3 proof — zero loss of SWITCH_TOPIC in certificate continuations across crashes at every stage (TG & MAX):
+    - Stage 1 crash: during continuation before send gate -> recovery runs continuation + switch (0 duplicate certs).
+    - Stage 2 crash: immediately after atomic `(CONT_COMPLETED + PendingTopicNavigation(intent_saved))` commit,
+      before `apply_navigation_intent_switch` -> recovery executes saved switch + welcome + auto-start with
+      ZERO duplicate certs and ZERO duplicate continuation AI calls!
+    - Stage 3 crash: after topic switch commit (`switched`), before target topic welcome/auto-start ->
+      recovery finishes welcome + auto-start with ZERO duplicate certs, ZERO duplicate continuation AI calls,
+      and ZERO duplicate topic switches!
+    """
+    import topic_navigation_recovery as tnr
+    from database import PendingTopicNavigation
+
+    sessions = runtime_env["sessions"]
+    llm: FakeOpenRouterTransport = runtime_env["llm"]
+    bot: Bot = runtime_env["bot"]
+    tg_session: ValidatingTelegramSession = runtime_env["tg_session"]
+    max_client: MaxApiClient = runtime_env["max_client"]
+    max_captured: list[dict[str, Any]] = runtime_env["max_captured"]
+
+    async with sessions() as session:
+        session.add_all([
+            Topic(id=610, name="Выпуск Сертификата", system_prompt="CERT_SOURCE_610_PROMPT", is_active=True, auto_start_dialogue=False),
+            Topic(id=620, name="Следующий Модуль 620", system_prompt="NEXT_MODULE_620_PROMPT", start_message="ДОБРО ПОЖАЛОВАТЬ В 620!", is_active=True, auto_start_dialogue=True),
+        ])
+        await session.commit()
+
+    async def _seed_sent_receipt(uid: int, *, platform: str, chat_id: int, suffix: str) -> int:
+        async with sessions() as session:
+            session.add(
+                User(
+                    id=uid,
+                    first_name=f"Cert{suffix}",
+                    name=f"Cert{suffix}",
+                    gender="female",
+                    accepted_disclaimer=True,
+                    current_dialogue_id=1,
+                    current_topic_id=610,
+                )
+            )
+            rec = CertificateIssuanceReceipt(
+                user_id=uid,
+                topic_id=610,
+                dialogue_id=1,
+                issuance_key=f"cert-key-{suffix}",
+                status=cfs.STATUS_CERT_SENT,
+                chat_id=chat_id,
+                certificate_message_id=f"cert-msg-{suffix}",
+                event_status=cfs.EVENT_PENDING,
+                continuation_status=cfs.CONT_PENDING,
+                issued_snapshot_json=json.dumps({
+                    "template_name": "diploma.png",
+                    "values": {"recipient": f"User {suffix}"},
+                    "field_labels": {"recipient": "Получатель"},
+                }),
+            )
+            session.add(rec)
+            await session.commit()
+            return int(rec.id)
+
+    orig_apply = tnr.apply_navigation_intent_switch
+    orig_mark_cont_send = cfs.mark_continuation_send_started
+
+    for stage in ("stage1_pre_cont_send", "stage2_after_cont_completed_before_switch", "stage3_after_switch_before_entry"):
+        tg_uid = 9600 + {"stage1_pre_cont_send": 1, "stage2_after_cont_completed_before_switch": 2, "stage3_after_switch_before_entry": 3}[stage]
+        max_raw = 8600 + {"stage1_pre_cont_send": 1, "stage2_after_cont_completed_before_switch": 2, "stage3_after_switch_before_entry": 3}[stage]
+        max_uid = MAX_ID_OFFSET + max_raw
+
+        tg_rec_id = await _seed_sent_receipt(tg_uid, platform="telegram", chat_id=tg_uid, suffix=f"tg-{stage}")
+        mx_rec_id = await _seed_sent_receipt(max_uid, platform="max", chat_id=max_raw, suffix=f"mx-{stage}")
+
+        docs_before_tg = len(tg_session.sent_documents)
+
+        if stage == "stage1_pre_cont_send":
+            async def _crash_cont_gate(*args, **kwargs):
+                raise SimulatedProcessCrash("Crash Stage 1: before continuation send gate")
+
+            monkeypatch.setattr(handlers, "mark_continuation_send_started", _crash_cont_gate)
+            monkeypatch.setattr(max_common, "mark_continuation_send_started", _crash_cont_gate)
+        elif stage == "stage2_after_cont_completed_before_switch":
+            async def _crash_before_switch(*args, **kwargs):
+                raise SimulatedProcessCrash("Crash Stage 2: right after CONT_COMPLETED + intent_saved")
+
+            monkeypatch.setattr(handlers, "apply_navigation_intent_switch", _crash_before_switch)
+            monkeypatch.setattr(max_common, "apply_navigation_intent_switch", _crash_before_switch)
+        else:
+            async def _crash_after_switch(*args, **kwargs):
+                await orig_apply(*args, **kwargs)
+                raise SimulatedProcessCrash("Crash Stage 3: right after topic switch commit, before welcome")
+
+            monkeypatch.setattr(handlers, "apply_navigation_intent_switch", _crash_after_switch)
+            monkeypatch.setattr(max_common, "apply_navigation_intent_switch", _crash_after_switch)
+
+        # Trigger initial recovery run that hits the injected crash!
+        llm.requests.clear()
+        llm.queue("Поздравляю с дипломом TG!\n[SWITCH_TOPIC: 620]")
+        with pytest.raises(SimulatedProcessCrash):
+            await handlers.record_issuance_event_and_data(sessions, tg_rec_id, user_id=tg_uid)
+            await handlers._run_telegram_certificate_continuation(bot, tg_uid, tg_rec_id)
+
+        llm.queue("Поздравляю с дипломом MAX!\n[SWITCH_TOPIC: 620]")
+        with pytest.raises(SimulatedProcessCrash):
+            await cfs.record_issuance_event_and_data(sessions, mx_rec_id, user_id=max_uid)
+            await max_common._run_max_certificate_continuation(max_client, max_raw, max_uid, mx_rec_id)
+
+        # Restore production functions
+        monkeypatch.setattr(handlers, "mark_continuation_send_started", orig_mark_cont_send)
+        monkeypatch.setattr(max_common, "mark_continuation_send_started", orig_mark_cont_send)
+        monkeypatch.setattr(handlers, "apply_navigation_intent_switch", orig_apply)
+        monkeypatch.setattr(max_common, "apply_navigation_intent_switch", orig_apply)
+
+        # Verify atomic invariant at Stage 2 before recovery: receipt IS `CONT_COMPLETED` AND intent IS `intent_saved`!
+        if stage == "stage2_after_cont_completed_before_switch":
+            async with sessions() as session:
+                r_tg = await session.get(CertificateIssuanceReceipt, tg_rec_id)
+                r_mx = await session.get(CertificateIssuanceReceipt, mx_rec_id)
+                assert r_tg.continuation_status == cfs.CONT_COMPLETED
+                assert r_mx.continuation_status == cfs.CONT_COMPLETED
+                n_tg = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == tg_uid))
+                n_mx = await session.scalar(select(PendingTopicNavigation).where(PendingTopicNavigation.user_id == max_uid))
+                assert n_tg is not None and n_tg.status == tnr.NAV_STATUS_INTENT_SAVED
+                assert n_mx is not None and n_mx.status == tnr.NAV_STATUS_INTENT_SAVED
+                assert (await session.get(User, tg_uid)).current_topic_id == 610
+                assert (await session.get(User, max_uid)).current_topic_id == 610
+
+        # Now run startup recovery on fresh runtime!
+        _reset_global_runtime_state()
+        fresh_dp = _boot_fresh_telegram_dispatcher()
+        llm.requests.clear()
+        if stage == "stage1_pre_cont_send":
+            # Continuation itself had not sent yet -> 1 continuation LLM call + 1 target auto-start LLM call
+            llm.queue("Поздравляю с дипломом TG (после рестарта)!\n[SWITCH_TOPIC: 620]", "Автостарт модуля 620 TG!")
+            expected_llm_calls = 2
+        else:
+            # Continuation ALREADY completed! MUST make ZERO continuation LLM calls — ONLY 1 target auto-start call!
+            llm.queue("Автостарт модуля 620 TG!")
+            expected_llm_calls = 1
+
+        before_tg = len(tg_session.calls)
+        await handlers.process_pending_telegram_certificate_continuations(
+            bot,
+            dispatcher=fresh_dp,
+            grace_seconds=0.0,
+            startup=True,
+        )
+        await _drain_all_telegram_tasks()
+        assert len(llm.requests) == expected_llm_calls, f"Unexpected LLM calls in TG {stage}: {len(llm.requests)}"
+        assert "NEXT_MODULE_620_PROMPT" in _system_prompt_of(llm.requests[-1])
+        assert len(tg_session.sent_documents) == docs_before_tg  # ZERO duplicate certificates!
+        tg_texts = _tg_visible_texts(tg_session.calls[before_tg:])
+        assert sum("ДОБРО ПОЖАЛОВАТЬ В 620!" in t for t in tg_texts) == 1
+        assert any("Автостарт модуля 620 TG!" in t for t in tg_texts)
+
+        # MAX fresh runtime recovery
+        _reset_global_runtime_state()
+        fresh_max_app = MaxBotApplication(client=max_client)
+        llm.requests.clear()
+        if stage == "stage1_pre_cont_send":
+            llm.queue("Поздравляю с дипломом MAX (после рестарта)!\n[SWITCH_TOPIC: 620]", "Автостарт модуля 620 MAX!")
+        else:
+            llm.queue("Автостарт модуля 620 MAX!")
+
+        before_mx = len(max_captured)
+        await fresh_max_app.process_pending_certificate_continuations(grace_seconds=0.0, startup=True)
+        await _drain_all_max_tasks(fresh_max_app)
+        assert len(llm.requests) == expected_llm_calls, f"Unexpected LLM calls in MAX {stage}: {len(llm.requests)}"
+        assert "NEXT_MODULE_620_PROMPT" in _system_prompt_of(llm.requests[-1])
+        assert not any(c["path"] == "/uploads" for c in max_captured[before_mx:])  # ZERO duplicate MAX cert uploads!
+        mx_texts = _max_visible_texts(max_captured[before_mx:])
+        assert sum("ДОБРО ПОЖАЛОВАТЬ В 620!" in t for t in mx_texts) == 1
+        assert any("Автостарт модуля 620 MAX!" in t for t in mx_texts)
+
+        async with sessions() as session:
+            assert (await session.get(User, tg_uid)).current_topic_id == 620
+            assert (await session.get(User, max_uid)).current_topic_id == 620
+            nav_events_tg = (
+                await session.scalars(
+                    select(DBMessage).where(
+                        DBMessage.user_id == tg_uid,
+                        DBMessage.role == SYSTEM_EVENT_ROLE,
+                        DBMessage.topic_id == 620,
+                    )
+                )
+            ).all()
+            nav_events_mx = (
+                await session.scalars(
+                    select(DBMessage).where(
+                        DBMessage.user_id == max_uid,
+                        DBMessage.role == SYSTEM_EVENT_ROLE,
+                        DBMessage.topic_id == 620,
+                    )
+                )
+            ).all()
+            assert len(nav_events_tg) == 1  # ZERO duplicate topic switches!
+            assert len(nav_events_mx) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_switch_serialization_and_stale_entry_fencing_sqlite(runtime_env, monkeypatch):
+    """Section 4 proof on SQLite (deterministic asyncio.Event barriers, zero sleep):
+    Part A: Concurrent race between AI `_commit_max_ai_turn_and_prepare_switch` / `_commit_telegram_turn_and_prepare_switch`
+            and manual `select_topic` -> serialized by `run_user_transaction`; stale AI switch aborts fail-closed!
+    Part B: Concurrent race between switch commit and entry completion (`_complete_telegram_topic_entry`,
+            `_drive_telegram_pending_navigation`, `complete_max_topic_entry`, `_drive_max_pending_navigation`) ->
+            stale entry NEVER sends old welcome, NEVER touches FSM/`MaxState`, NEVER requests profile/disclaimer,
+            NEVER launches AI in old topic, and NEVER affects subsequent user dialogue!
+    """
+    from system_events import capture_ai_turn_scope_snapshot
+
+    sessions = runtime_env["sessions"]
+    llm: FakeOpenRouterTransport = runtime_env["llm"]
+    dp: Dispatcher = runtime_env["dp"]
+    bot: Bot = runtime_env["bot"]
+    tg_session: ValidatingTelegramSession = runtime_env["tg_session"]
+    tg_send_text = runtime_env["tg_send_text"]
+    max_app: MaxBotApplication = runtime_env["max_app"]
+    max_client: MaxApiClient = runtime_env["max_client"]
+    max_captured: list[dict[str, Any]] = runtime_env["max_captured"]
+    max_send_text = runtime_env["max_send_text"]
+
+    tg_uid = 9701
+    max_raw = 8701
+    max_uid = MAX_ID_OFFSET + max_raw
+
+    async with sessions() as session:
+        disc = await session.get(Content, "disclaimer")
+        disc.is_visible = True
+        disc.text_content = "ДИСКЛЕЙМЕР КОНКУРЕНТНОГО ТЕСТА"
+        gcfg = await session.get(BotGeneralConfig, 1)
+        gcfg.profile_collect_name = True
+        session.add_all([
+            User(id=tg_uid, first_name="RaceTG", name=None, gender="male", accepted_disclaimer=False),
+            User(id=max_uid, first_name="RaceMAX", name=None, gender="male", accepted_disclaimer=False),
+            Topic(id=701, name="Старая АвтоТема 701", system_prompt="OLD_701_PROMPT", start_message="СТАРОЕ_ПРИВЕТСТВИЕ_701", is_active=True, auto_start_dialogue=True),
+            Topic(id=702, name="Актуальная Тема 702", system_prompt="ACTIVE_702_PROMPT", start_message="АКТУАЛЬНОЕ_ПРИВЕТСТВИЕ_702", is_active=True, auto_start_dialogue=False),
+        ])
+        await session.commit()
+
+    # --- Part A: Barrier inside manual `run_user_transaction` while AI turn tries to commit switch ---
+    async with sessions() as session:
+        tg_snap = await capture_ai_turn_scope_snapshot(session, user_id=tg_uid)
+        mx_snap = await capture_ai_turn_scope_snapshot(session, user_id=max_uid)
+
+    manual_in_tx = asyncio.Event()
+    release_manual_tx = asyncio.Event()
+    orig_max_switch_in_session = max_topics.perform_max_topic_switch_in_session
+
+    async def _gated_max_switch_in_session(session, user, topic_id):
+        res = await orig_max_switch_in_session(session, user, topic_id)
+        if topic_id == 702:
+            manual_in_tx.set()
+            await release_manual_tx.wait()
+        return res
+
+    monkeypatch.setattr(max_topics, "perform_max_topic_switch_in_session", _gated_max_switch_in_session)
+
+    manual_task = asyncio.create_task(max_topics.select_topic(max_client, max_raw, max_uid, 702, states=max_app.states))
+    await manual_in_tx.wait()
+
+    # Launch concurrent AI commit while manual transaction holds `run_user_transaction` lock!
+    ai_commit_task = asyncio.create_task(
+        max_common._commit_max_ai_turn_and_prepare_switch(
+            user_id=max_uid,
+            turn_snapshot=mx_snap,
+            assistant_text="Попытка устаревшего перехода в 701",
+            directive=TopicSwitchDirective("topic", 701, "[SWITCH_TOPIC: 701]"),
+            auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+            chat_id=max_raw,
+        )
+    )
+    release_manual_tx.set()
+    _, ai_commit_outcome = await asyncio.gather(manual_task, ai_commit_task)
+    monkeypatch.setattr(max_topics, "perform_max_topic_switch_in_session", orig_max_switch_in_session)
+
+    assert ai_commit_outcome.scope_current is False
+    async with sessions() as session:
+        assert (await session.get(User, max_uid)).current_topic_id == 702
+
+    # Barrier inside Telegram manual `run_user_transaction` while AI turn tries to commit switch
+    tg_manual_in_tx = asyncio.Event()
+    tg_release_manual_tx = asyncio.Event()
+    orig_tg_switch_in_session = handlers._perform_telegram_topic_switch_in_session
+
+    async def _gated_tg_switch_in_session(session, user, uid, topic_id, **kw):
+        res = await orig_tg_switch_in_session(session, user, uid, topic_id, **kw)
+        if uid == tg_uid and topic_id == 702:
+            tg_manual_in_tx.set()
+            await tg_release_manual_tx.wait()
+        return res
+
+    monkeypatch.setattr(handlers, "_perform_telegram_topic_switch_in_session", _gated_tg_switch_in_session)
+    tg_manual_task = asyncio.create_task(handlers._perform_telegram_topic_switch(tg_uid, 702))
+    await tg_manual_in_tx.wait()
+    tg_ai_commit_task = asyncio.create_task(
+        handlers._commit_telegram_turn_and_prepare_switch(
+            user_id=tg_uid,
+            turn_snapshot=tg_snap,
+            pending_user_message=None,
+            assistant_content="Попытка устаревшего перехода TG в 701",
+            assistant_ai_context=None,
+            drawn_cards_info=None,
+            directive=TopicSwitchDirective("topic", 701, "[SWITCH_TOPIC: 701]"),
+            auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+            chat_id=tg_uid,
+        )
+    )
+    tg_release_manual_tx.set()
+    _, tg_ai_commit_outcome = await asyncio.gather(tg_manual_task, tg_ai_commit_task)
+    monkeypatch.setattr(handlers, "_perform_telegram_topic_switch_in_session", orig_tg_switch_in_session)
+
+    assert tg_ai_commit_outcome.scope_current is False
+    async with sessions() as session:
+        assert (await session.get(User, tg_uid)).current_topic_id == 702
+
+    # --- Part B: Race between switch commit to 701 (auto_start=True, missing name & disclaimer!) and entry completion ---
+    # 1) Telegram: commit switch to 701, then BEFORE `_complete_telegram_topic_entry` runs, user switches to 702!
+    stale_tg_switch = await handlers._perform_telegram_topic_switch(tg_uid, 701)
+    assert stale_tg_switch.status == "switched"
+
+    # Now user sets name/disclaimer=True only AFTER we test that stale 701 entry does NOT prompt or overwrite FSM!
+    tg_fsm = dp.fsm.get_context(bot=bot, chat_id=tg_uid, user_id=tg_uid)
+    await tg_fsm.set_state("custom:keep_me")
+    await tg_fsm.update_data(sentinel="untouched_tg")
+
+    fresh_tg_switch = await handlers._perform_telegram_topic_switch(tg_uid, 702)
+    assert fresh_tg_switch.status == "switched"
+
+    # Complete fresh 702 first (wait: profile_collect_name=True would prompt on 702 if name is None, so turn off profile_collect_name for 702, then turn it ON to prove stale 701 STILL does nothing!)
+    async with sessions() as session:
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = False
+        await session.commit()
+    await handlers._complete_telegram_topic_entry(tg_uid, tg_uid, fresh_tg_switch, bot, tg_fsm)
+    await tg_fsm.set_state("custom:keep_me")
+    await tg_fsm.update_data(sentinel="untouched_tg")
+
+    # Turn `profile_collect_name=True` back ON and execute STALE 701 entry completion!
+    async with sessions() as session:
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = True
+        await session.commit()
+
+    before_stale_tg = len(tg_session.calls)
+    llm.requests.clear()
+    await handlers._complete_telegram_topic_entry(tg_uid, tg_uid, stale_tg_switch, bot, tg_fsm)
+    await _drain_all_telegram_tasks()
+
+    assert tg_session.calls[before_stale_tg:] == [], "Stale Telegram entry must emit ZERO API calls!"
+    assert await tg_fsm.get_state() == "custom:keep_me"
+    assert (await tg_fsm.get_data()).get("sentinel") == "untouched_tg"
+    assert llm.requests == []
+
+    # 2) MAX: commit switch to 701, then switch to 702, set custom MaxState, then run stale `complete_max_topic_entry`!
+    async with sessions() as session:
+        u_mx = await session.get(User, max_uid)
+        stale_mx_switch = await max_topics.perform_max_topic_switch_in_session(session, u_mx, 701)
+        await session.commit()
+    assert stale_mx_switch.status == "switched"
+
+    await max_topics.select_topic(max_client, max_raw, max_uid, 702, states=max_app.states)
+    await max_app.states.set(max_uid, max_raw, "custom_max_state", {"sentinel": "untouched_max"})
+
+    before_stale_mx = len(max_captured)
+    llm.requests.clear()
+    await max_topics.complete_max_topic_entry(max_client, max_raw, max_uid, stale_mx_switch, states=max_app.states)
+    await _drain_all_max_tasks(max_app)
+
+    assert max_captured[before_stale_mx:] == [], "Stale MAX entry must emit ZERO API calls!"
+    mx_state_now = await max_app.states.get(max_uid)
+    assert mx_state_now is not None and mx_state_now.state == "custom_max_state"
+    assert mx_state_now.data.get("sentinel") == "untouched_max"
+    assert llm.requests == []
+
+    # Complete user profile/disclaimer and verify next real dialogue turn uses ACTIVE_702_PROMPT in both TG & MAX!
+    await tg_fsm.clear()
+    await max_app.states.clear(max_uid)
+    async with sessions() as session:
+        (await session.get(BotGeneralConfig, 1)).profile_collect_name = False
+        (await session.get(Content, "disclaimer")).is_visible = False
+        for uid_x in (tg_uid, max_uid):
+            ux = await session.get(User, uid_x)
+            ux.name = "ReadyUser"
+            ux.accepted_disclaimer = True
+        await session.commit()
+
+    llm.queue("Ответ в актуальной теме 702 TG.")
+    await tg_send_text(tg_uid, "Проверка диалога TG")
+    assert "ACTIVE_702_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+    llm.queue("Ответ в актуальной теме 702 MAX.")
+    await max_send_text(max_raw, "Проверка диалога MAX")
+    assert "ACTIVE_702_PROMPT" in _system_prompt_of(llm.requests[-1])
+
+
+@pytest.mark.postgres_integration
+@pytest.mark.asyncio
+async def test_concurrent_switch_serialization_and_fencing_real_postgresql(monkeypatch):
+    """Section 4 proof on REAL PostgreSQL (`SELECT ... FOR UPDATE` under `READ COMMITTED`, deterministic barriers):
+    1) Proves row-level `FOR UPDATE` serialization between snapshot check & switch commit in MAX and Telegram:
+       when a manual switch holds the user transaction on PostgreSQL, a concurrent AI switch commit blocks on
+       `FOR UPDATE`, observes the newly committed `system_event` epoch once unblocked, and aborts fail-closed!
+    2) Proves stale durable `PendingTopicNavigation` entry completion after a concurrent switch on PostgreSQL
+       marks the navigation `superseded` and emits zero stale welcomes, zero FSM/`MaxState` writes, and zero AI calls!
+    """
+    from sqlalchemy import text as sql_text
+    from sqlalchemy.ext.asyncio import AsyncSession
+    import topic_navigation_recovery as tnr
+    from database import PendingTopicNavigation
+    from system_events import capture_ai_turn_scope_snapshot
+
+    pg_url = os.environ.get("POSTGRES_TEST_DATABASE_URL") or "postgresql+asyncpg://localhost/test_tgpsychobot_switch_topic"
+    try:
+        engine = create_async_engine(pg_url, echo=False)
+        async with engine.begin() as conn:
+            curr_db = (await conn.execute(sql_text("SELECT current_database()"))).scalar()
+            if not curr_db or not curr_db.startswith("test_"):
+                await engine.dispose()
+                pytest.skip(f"SAFETY ABORT: PostgreSQL database {curr_db} does not start with 'test_'")
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(StorageBase.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(StorageBase.metadata.create_all)
+    except Exception as exc:
+        pytest.skip(f"PostgreSQL test database not available ({pg_url}): {exc}")
+
+    _reset_global_runtime_state()
+    pg_sessions = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    for mod in list(sys.modules.values()):
+        if mod is not None and hasattr(mod, "async_session_maker"):
+            monkeypatch.setattr(mod, "async_session_maker", pg_sessions)
+
+    tg_uid = 9751
+    max_raw = 8751
+    max_uid = MAX_ID_OFFSET + max_raw
+
+    try:
+        async with pg_sessions() as session:
+            session.add_all([
+                AIConfig(id=1, provider="OpenRouter", memory_mode=MEMORY_MODE_TOPIC),
+                BotGeneralConfig(id=1, profile_collect_name=False, profile_collect_gender=False, profile_collect_age=False),
+                SubscriptionConfig(id=1, subscriptions_enabled=False, topics_enabled=True),
+                User(id=tg_uid, first_name="PgTG", name="PgTG", gender="male", accepted_disclaimer=True),
+                User(id=max_uid, first_name="PgMAX", name="PgMAX", gender="male", accepted_disclaimer=True),
+                Topic(id=751, name="PG Тема 751", system_prompt="PG_751", start_message="PG_WELCOME_751", is_active=True, auto_start_dialogue=True),
+                Topic(id=752, name="PG Тема 752", system_prompt="PG_752", start_message="PG_WELCOME_752", is_active=True, auto_start_dialogue=False),
+            ])
+            await session.commit()
+
+        async with pg_sessions() as session:
+            mx_snap = await capture_ai_turn_scope_snapshot(session, user_id=max_uid)
+            tg_snap = await capture_ai_turn_scope_snapshot(session, user_id=tg_uid)
+            assert mx_snap.last_system_event_id == 0
+            assert tg_snap.last_system_event_id == 0
+
+        # --- 1. Real PostgreSQL FOR UPDATE barrier race on MAX ---
+        max_captured: list[dict[str, Any]] = []
+
+        async def _pg_max_req(method: str, path: str, *, params=None, json_data=None, expected_status=200):
+            max_captured.append({"method": method, "path": path, "body": json_data or {}})
+            return {"message": {"body": {"mid": f"pg-mid-{len(max_captured)}"}}}
+
+        pg_max_client = MaxApiClient(token="pg-max-token", base_url="http://max.pg.local")
+        pg_max_client._request = _pg_max_req
+
+        tx1_locked = asyncio.Event()
+        tx2_attempted = asyncio.Event()
+        release_tx1 = asyncio.Event()
+        orig_mx_in_sess = max_topics.perform_max_topic_switch_in_session
+
+        async def _locked_manual_switch(session, user, topic_id):
+            res = await orig_mx_in_sess(session, user, topic_id)
+            if topic_id == 752:
+                tx1_locked.set()
+                await tx2_attempted.wait()
+                await release_tx1.wait()
+            return res
+
+        monkeypatch.setattr(max_topics, "perform_max_topic_switch_in_session", _locked_manual_switch)
+
+        t_manual = asyncio.create_task(max_topics.select_topic(pg_max_client, max_raw, max_uid, 752))
+        await tx1_locked.wait()
+
+        # Simulate a separate OS worker process (no shared in-memory `_user_tx_locks`) hitting PostgreSQL concurrently
+        import event_service
+
+        event_service._user_tx_locks.pop(max_uid, None)
+
+        # Start concurrent AI commit on separate PostgreSQL connection; signal once scheduled
+        async def _run_concurrent_ai_commit():
+            tx2_attempted.set()
+            return await max_common._commit_max_ai_turn_and_prepare_switch(
+                user_id=max_uid,
+                turn_snapshot=mx_snap,
+                assistant_text="Конкурентный переход PG",
+                directive=TopicSwitchDirective("topic", 751, "[SWITCH_TOPIC: 751]"),
+                auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+                chat_id=max_raw,
+            )
+
+        t_ai = asyncio.create_task(_run_concurrent_ai_commit())
+        await tx2_attempted.wait()
+        # Deterministically observe PostgreSQL row-level Lock wait (`SELECT ... FOR UPDATE`) before releasing tx1
+        pg_lock_observed = False
+        for _ in range(200):
+            async with pg_sessions() as obs_session:
+                waiting_cnt = (
+                    await obs_session.execute(
+                        sql_text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        )
+                    )
+                ).scalar() or 0
+            if int(waiting_cnt) >= 1:
+                pg_lock_observed = True
+                break
+            await asyncio.sleep(0)
+        assert pg_lock_observed is True
+        release_tx1.set()
+        _, ai_res = await asyncio.gather(t_manual, t_ai)
+        monkeypatch.setattr(max_topics, "perform_max_topic_switch_in_session", orig_mx_in_sess)
+
+        assert ai_res.scope_current is False
+        async with pg_sessions() as session:
+            assert (await session.get(User, max_uid)).current_topic_id == 752
+
+        # --- 2. Real PostgreSQL stale durable entry completion race on Telegram ---
+        tg_commit = await handlers._commit_telegram_turn_and_prepare_switch(
+            user_id=tg_uid,
+            turn_snapshot=tg_snap,
+            pending_user_message=("Привет PG", None),
+            assistant_content="Перевожу в 751",
+            assistant_ai_context="Перевожу в 751",
+            drawn_cards_info=None,
+            directive=TopicSwitchDirective("topic", 751, "[SWITCH_TOPIC: 751]"),
+            auto_nav_chain=AutoNavigationChain.from_user_turn(None),
+        )
+        assert tg_commit.pending_navigation is not None
+
+        # Apply Phase 1 (`intent_saved -> switched` to 751), then pause before Phase 2 welcome while manual switch to 752 commits!
+        switched_751 = asyncio.Event()
+        release_stale_751 = asyncio.Event()
+        orig_verify = tnr.verify_navigation_entry_current
+
+        async def _barrier_verify(*args, **kwargs):
+            switched_751.set()
+            await release_stale_751.wait()
+            return await orig_verify(*args, **kwargs)
+
+        monkeypatch.setattr(handlers, "verify_navigation_entry_current", _barrier_verify)
+        pg_tg_sess = ValidatingTelegramSession()
+        pg_bot = Bot(token="123456:TEST_BOT_TOKEN", session=pg_tg_sess)
+
+        drive_task = asyncio.create_task(
+            handlers._drive_telegram_pending_navigation(tg_commit.pending_navigation, pg_bot, in_ai_turn=True)
+        )
+        await switched_751.wait()
+
+        # Manual switch to 752 commits on PostgreSQL while 751 entry is paused!
+        manual_pg_res = await handlers._perform_telegram_topic_switch(tg_uid, 752)
+        assert manual_pg_res.status == "switched"
+        await handlers._complete_telegram_topic_entry(tg_uid, tg_uid, manual_pg_res, pg_bot, None)
+        calls_after_752 = len(pg_tg_sess.calls)
+
+        release_stale_751.set()
+        await drive_task
+        monkeypatch.setattr(handlers, "verify_navigation_entry_current", orig_verify)
+
+        # Zero calls emitted by stale 751 completion, and DB row marked `superseded`!
+        assert pg_tg_sess.calls[calls_after_752:] == []
+        async with pg_sessions() as session:
+            assert (await session.get(User, tg_uid)).current_topic_id == 752
+            pg_nav = await session.get(PendingTopicNavigation, tg_commit.pending_navigation.id)
+            assert pg_nav.status == tnr.NAV_STATUS_SUPERSEDED
+        await pg_bot.session.close()
+    finally:
+        _reset_global_runtime_state()
+        await engine.dispose()
+
+
+@pytest.mark.ui_journey
+@pytest.mark.asyncio
+async def test_exhaustive_visible_button_admin_ui_journeys_tg_and_max(runtime_env):
+    """Section 5 proof — 100% visible-button coverage on affected Telegram & MAX screens:
+    - Uses ONLY dynamically rendered keyboards from real screen responses (zero pre-hardcoded callback jumps).
+    - Asserts exact visible button inventories so adding any unhandled button or breaking a parent contract fails CI.
+    - Exercises ON/OFF toggle, reopen, exact immediate parent `Back`, Topic Editor, Topic Prompt Editor
+      (both direct edit & via prompt card in MAX!), `Save`, `Cancel`, pagination, plain `/start` under ON & OFF,
+      special deep links, and subsequent real AI payload system prompt verification.
+    """
+    sessions = runtime_env["sessions"]
+    llm: FakeOpenRouterTransport = runtime_env["llm"]
+    bot: Bot = runtime_env["bot"]
+    tg_send_text = runtime_env["tg_send_text"]
+    tg_click = runtime_env["tg_click"]
+    max_send_text = runtime_env["max_send_text"]
+    max_click = runtime_env["max_click"]
+
+    tg_admin = 9801
+    tg_user = 7801
+    max_admin_raw = 8801
+    max_user_raw = 6801
+    max_admin_uid = MAX_ID_OFFSET + max_admin_raw
+    max_user_uid = MAX_ID_OFFSET + max_user_raw
+
+    async with sessions() as session:
+        cfg = await session.get(AIConfig, 1)
+        cfg.memory_mode = MEMORY_MODE_RESET
+        session.add_all([
+            User(id=tg_admin, first_name="TgAdm", name="TgAdm", is_admin=True, accepted_disclaimer=True),
+            User(id=tg_user, first_name="TgUsr", name="TgUsr", gender="male", accepted_disclaimer=True),
+            User(id=max_admin_uid, first_name="MxAdm", name="MxAdm", is_admin=True, accepted_disclaimer=True),
+            User(id=max_user_uid, first_name="MxUsr", name="MxUsr", gender="male", accepted_disclaimer=True),
+            DBTestConfig(id=1, is_enabled=True),
+            DBTestQuestion(id=1, text="Вопрос UI теста?", category="base", sort_order=1),
+            EventScenario(
+                id=9,
+                code="ui_event_live",
+                event_type="webinar",
+                title="UI Вебинар",
+                starts_at=datetime.utcnow() + timedelta(days=3),
+                duration_minutes=45,
+                link="https://example.test/ui",
+                is_active=True,
+            ),
+        ])
+        total_topics = handlers.PAGE_SIZE + 2
+        for idx in range(total_topics):
+            tid = 801 + idx
+            session.add(
+                Topic(
+                    id=tid,
+                    name=f"UI Тема {tid}",
+                    sort_order=idx,
+                    system_prompt=f"ORIG_UI_PROMPT_{tid}",
+                    start_message=f"Приветствие UI {tid}",
+                    is_active=True,
+                    show_in_list=True,
+                )
+            )
+        await session.commit()
+    target_tid = 801 + handlers.PAGE_SIZE  # Guaranteed on Page 2 in Telegram!
+
+    def _tg_screen(calls: list[TelegramMethod[Any]]):
+        return next(c for c in reversed(calls) if isinstance(c, (EditMessageText, SendMessage)) and getattr(c, "reply_markup", None))
+
+    def _tg_anchor(screen_call, chat_id: int) -> Message:
+        return Message(
+            message_id=getattr(screen_call, "message_id", None) or 501,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=chat_id, type=ChatType.PRIVATE),
+            text=screen_call.text or "",
+            reply_markup=screen_call.reply_markup,
+        ).as_(bot)
+
+    def _tg_btn_by_text(screen_call, needle: str) -> InlineKeyboardButton:
+        matches = [b for b in _tg_buttons([screen_call]) if needle in (b.text or "")]
+        assert matches, f"Button containing {needle!r} not found in {[b.text for b in _tg_buttons([screen_call])]}"
+        return matches[0]
+
+    def _max_last_msg(calls: list[dict[str, Any]]) -> dict[str, Any]:
+        msgs = [c for c in calls if c["path"] == "/messages"]
+        assert msgs, f"No MAX /messages in {calls}"
+        return msgs[-1]["body"]
+
+    def _max_btns_of(msg_body: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for att in msg_body.get("attachments") or []:
+            if isinstance(att, dict) and att.get("type") == "inline_keyboard":
+                for row in att.get("payload", {}).get("buttons", []):
+                    out.extend(row)
+        return out
+
+    def _max_btn_by_text(msg_body: dict[str, Any], needle: str) -> dict[str, Any]:
+        btns = _max_btns_of(msg_body)
+        matches = [b for b in btns if needle in (b.get("text") or "")]
+        assert matches, f"MAX button containing {needle!r} not found in {[b.get('text') for b in btns]}"
+        return matches[0]
+
+    # =========================================================================
+    # PART 1: TELEGRAM EXHAUSTIVE VISIBLE-BUTTON JOURNEY
+    # =========================================================================
+    adm_root = _tg_screen(await tg_send_text(tg_admin, "/admin", is_admin=True, first_name="TgAdm"))
+    anchor = _tg_anchor(adm_root, tg_admin)
+
+    # 1. Open General Settings via rendered button on Admin Panel
+    gen_open_btn = _tg_btn_by_text(adm_root, "Общие настройки")
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, gen_open_btn.callback_data, first_name="TgAdm"))
+
+    # Assert exact full set of visible buttons on Telegram General Settings!
+    expected_tg_general_cbs = {
+        "admin_general_toggle_profile_name",
+        "admin_general_toggle_profile_gender",
+        "admin_general_toggle_profile_age",
+        "admin_general_toggle_language_selection",
+        "admin_general_toggle_ai_processing_message",
+        "admin_general_toggle_addressing_style",
+        "admin_general_toggle_reset_topic_on_start",
+        "admin_system_messages",
+        "admin_main_collections_page_0",
+        "admin_language_settings",
+        "admin_panel",
+    }
+    actual_tg_general_cbs = {b.callback_data for b in _tg_buttons([gen_scr])}
+    assert actual_tg_general_cbs == expected_tg_general_cbs
+
+    # Exercise every visible button on General Settings (toggling & returning from sub-screens via real Back buttons!)
+    for toggle_needle in ("Имя:", "Пол:", "Возраст:", "Обращение:", "Сообщение во время ожидания ответа:"):
+        b1 = _tg_btn_by_text(gen_scr, toggle_needle)
+        gen_scr = _tg_screen(await tg_click(tg_admin, anchor, b1.callback_data, first_name="TgAdm"))
+        # Toggle back to original state
+        b2 = _tg_btn_by_text(gen_scr, toggle_needle)
+        gen_scr = _tg_screen(await tg_click(tg_admin, anchor, b2.callback_data, first_name="TgAdm"))
+
+    # Clicking `Язык:` when multilingual is OFF returns alert, then stays on General Settings!
+    lang_toggle_alert_calls = await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Язык:").callback_data, first_name="TgAdm")
+    assert any(isinstance(c, AnswerCallbackQuery) and c.show_alert for c in lang_toggle_alert_calls)
+
+    # Subscreen: Системные сообщения -> Back to Общие настройки
+    sys_msg_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Системные сообщения").callback_data, first_name="TgAdm"))
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(sys_msg_scr, "Назад").callback_data, first_name="TgAdm"))
+    assert {b.callback_data for b in _tg_buttons([gen_scr])} == expected_tg_general_cbs
+
+    # Subscreen: Медиаколлекции основного диалога -> Back to Общие настройки
+    coll_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Медиаколлекции").callback_data, first_name="TgAdm"))
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(coll_scr, "Назад").callback_data, first_name="TgAdm"))
+    assert {b.callback_data for b in _tg_buttons([gen_scr])} == expected_tg_general_cbs
+
+    # Subscreen: Языки -> Back to Общие настройки
+    lang_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Языки").callback_data, first_name="TgAdm"))
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(lang_scr, "⬅️ Назад").callback_data, first_name="TgAdm"))
+    assert {b.callback_data for b in _tg_buttons([gen_scr])} == expected_tg_general_cbs
+
+    # Toggle `Возврат в основной диалог по /start` ON -> Back to Admin Panel -> Reopen General Settings -> Confirm ВКЛ
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "Возврат в основной диалог").callback_data, first_name="TgAdm"))
+    assert "Возврат в основной диалог по /start: ✅ ВКЛ" in [b.text for b in _tg_buttons([gen_scr])]
+    adm_root = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "В админ-панель").callback_data, first_name="TgAdm"))
+    gen_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(adm_root, "Общие настройки").callback_data, first_name="TgAdm"))
+    assert "Возврат в основной диалог по /start: <b>ВКЛ</b>" in (gen_scr.text or "")
+    adm_root = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(gen_scr, "В админ-панель").callback_data, first_name="TgAdm"))
+
+    # 2. Telegram Topics List Pagination -> Topic Editor -> Prompt Editor (Cancel & Save) -> Page-preserving Back
+    topics_p1 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(adm_root, "Темы").callback_data, first_name="TgAdm"))
+    assert "Стр. 1/2" in (topics_p1.text or "")
+    topics_p2 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p1, "Далее ➡️").callback_data, first_name="TgAdm"))
+    assert "Стр. 2/2" in (topics_p2.text or "")
+    topics_p1_back = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p2, "⬅️ Назад").callback_data, first_name="TgAdm"))
+    assert "Стр. 1/2" in (topics_p1_back.text or "")
+    topics_p2 = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p1_back, "Далее ➡️").callback_data, first_name="TgAdm"))
+
+    ed_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(topics_p2, f"UI Тема {target_tid}").callback_data, first_name="TgAdm"))
+    assert f"<b>ID темы:</b> <code>{target_tid}</code>" in (ed_scr.text or "")
+    assert f"<code>[SWITCH_TOPIC: {target_tid}]</code>" in (ed_scr.text or "")
+    assert "<code>[SWITCH_TOPIC: MAIN]</code>" in (ed_scr.text or "")
+
+    # Assert exact visible button labels on Telegram Topic Editor!
+    expected_tg_topic_editor_labels = {
+        "✏️ Название",
+        "⚪️ Сделать неактивной",
+        "🔓 Только для админов: ВЫКЛ",
+        "✅ Показать в меню",
+        "❌ Убрать из списка",
+        "⏸️ Начинать диалог сразу: ВЫКЛ",
+        "📝 Системный промпт",
+        "🎲 Случайные фразы",
+        "💬 Приветственное сообщение",
+        "🔘 Название кнопки действия",
+        "📩 Текст кнопки действия",
+        "🗑️ Удалить кнопку действия",
+        "📎 Привязать файлы БЗ",
+        "🎨 Привязать коллекции",
+        "⚡ Обработчики событий",
+        "💬 Догоняющие сообщения",
+        "📊 Статистика этапов",
+        "🗑️ Удалить тему",
+        "⬅️ К списку тем",
+    }
+    assert {b.text for b in _tg_buttons([ed_scr])} == expected_tg_topic_editor_labels
+
+    # Open Topic Prompt Editor -> assert exact visible buttons -> Cancel (`⬅️ Назад`) -> reopen -> Save new prompt -> verify!
+    pr_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(ed_scr, "Системный промпт").callback_data, first_name="TgAdm"))
+    assert {b.text for b in _tg_buttons([pr_scr])} == {"📥 Скачать промпт", "🗑️ Сбросить промпт", "⬅️ Назад"}
+
+    # Click `⬅️ Назад` (Cancel FSM prompt edit) -> returns directly to Topic Editor!
+    ed_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(pr_scr, "⬅️ Назад").callback_data, first_name="TgAdm"))
+    assert f"<b>ID темы:</b> <code>{target_tid}</code>" in (ed_scr.text or "")
+
+    # Re-enter Topic Prompt Editor -> Download -> Save updated prompt text!
+    pr_scr = _tg_screen(await tg_click(tg_admin, anchor, _tg_btn_by_text(ed_scr, "Системный промпт").callback_data, first_name="TgAdm"))
+    await tg_click(tg_admin, anchor, _tg_btn_by_text(pr_scr, "Скачать промпт").callback_data, first_name="TgAdm")
+    dl_dir = Path("downloaded_files")
+    dl_file = dl_dir / f"topic_{target_tid}_prompt.txt"
+    if dl_file.exists():
+        dl_file.unlink()
+    if dl_dir.exists() and not any(dl_dir.iterdir()):
+        dl_dir.rmdir()
+    save_calls = await tg_send_text(tg_admin, f"SAVED_TG_UI_PROMPT_{target_tid} с возвратом [SWITCH_TOPIC: MAIN]", is_admin=True, first_name="TgAdm")
+    ed_after_save = _tg_screen(save_calls)
+    anchor_after_save = _tg_anchor(ed_after_save, tg_admin)
+    assert f"<b>ID темы:</b> <code>{target_tid}</code>" in (ed_after_save.text or "")
+
+    # Return to Topics List -> preserves Page 2 (`Стр. 2/2`) -> return to Admin Panel!
+    list_p2_again = _tg_screen(await tg_click(tg_admin, anchor_after_save, _tg_btn_by_text(ed_after_save, "К списку тем").callback_data, first_name="TgAdm"))
+    assert "Стр. 2/2" in (list_p2_again.text or "")
+    adm_root = _tg_screen(await tg_click(tg_admin, anchor_after_save, _tg_btn_by_text(list_p2_again, "В админ-панель").callback_data, first_name="TgAdm"))
+    assert "Добро пожаловать в админ-панель" in (adm_root.text or "")
+
+    # =========================================================================
+    # PART 2: MAX EXHAUSTIVE VISIBLE-BUTTON JOURNEY (ZERO HARDCODED JUMPS!)
+    # =========================================================================
+    mx_adm_root = _max_last_msg(await max_send_text(max_admin_raw, "/admin"))
+    mx_gen_btn = _max_btn_by_text(mx_adm_root, "Общие настройки")
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, mx_gen_btn["payload"]))
+
+    # Assert exact visible button set on MAX General Settings!
+    expected_mx_general_payloads = {
+        "admin_general_toggle_addressing_style",
+        "admin_general_toggle_reset_topic_on_start",
+        "admin_system_messages",
+        "admin_panel",
+    }
+    assert {b.get("payload") for b in _max_btns_of(mx_gen)} == expected_mx_general_payloads
+    assert "Возврат в основной диалог по /start: <b>ВКЛ</b>" in (mx_gen.get("text") or "")
+
+    # Click every visible button on MAX General Settings:
+    # 1) Toggle addressing style twice
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Обращение:")["payload"]))
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Обращение:")["payload"]))
+    # 2) Open Системные сообщения -> click rendered Back -> returns to General Settings
+    mx_sys = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Системные сообщения")["payload"]))
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_sys, "Общие настройки")["payload"]))
+    assert {b.get("payload") for b in _max_btns_of(mx_gen)} == expected_mx_general_payloads
+    # 3) Toggle `/start` reset OFF -> reopen -> toggle back ON -> Back to Admin Panel!
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Возврат в основной диалог")["payload"]))
+    assert "Возврат в основной диалог по /start: <b>ВЫКЛ</b>" in (mx_gen.get("text") or "")
+    mx_adm_root = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Назад")["payload"]))
+    assert "админ-панель MAX" in (mx_adm_root.get("text") or "")
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_adm_root, "Общие настройки")["payload"]))
+    assert "Возврат в основной диалог по /start: <b>ВЫКЛ</b>" in (mx_gen.get("text") or "")
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Возврат в основной диалог")["payload"]))
+    assert "Возврат в основной диалог по /start: <b>ВКЛ</b>" in (mx_gen.get("text") or "")
+    mx_adm_root = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Назад")["payload"]))
+
+    # 4) MAX Admin Panel -> Topics List -> Topic Editor -> Both Prompt Editor flows (Cancel & Save preserving exact parent!)
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_adm_root, "Темы")["payload"]))
+    mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, f"UI Тема {target_tid}")["payload"]))
+    assert f"<b>ID темы:</b> <code>{target_tid}</code>" in (mx_ed.get("text") or "")
+    assert f"<code>[SWITCH_TOPIC: {target_tid}]</code>" in (mx_ed.get("text") or "")
+    assert "<code>[SWITCH_TOPIC: MAIN]</code>" in (mx_ed.get("text") or "")
+
+    expected_mx_editor_texts = {
+        "✏️ Название",
+        "🔗 Открыть тему",
+        "📝 Системный промпт",
+        "✏️ Изменить системный промпт",
+        "💬 Приветственное сообщение",
+        "⚪️ Сделать неактивной",
+        "🔓 Только для админов: ВЫКЛ",
+        "✅ Показать в меню",
+        "❌ Убрать из списка",
+        "⏸️ Начинать диалог сразу: ВЫКЛ",
+        "📚 База знаний темы",
+        "🖼️ Медиатека",
+        "🗑️ Удалить тему",
+        "⬅️ К темам",
+    }
+    assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
+
+    # Flow A: Topic Editor -> `✏️ Изменить системный промпт` -> `⬅️ Отмена` returns directly to Topic Editor!
+    mx_pr_in_a = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "✏️ Изменить системный промпт")["payload"]))
+    assert [b.get("text") for b in _max_btns_of(mx_pr_in_a)] == ["⬅️ Отмена"]
+    mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_pr_in_a, "⬅️ Отмена")["payload"]))
+    assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
+
+    # Flow A Save: Topic Editor -> `✏️ Изменить системный промпт` -> send text -> returns to Topic Editor!
+    await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "✏️ Изменить системный промпт")["payload"])
+    mx_ed = _max_last_msg(await max_send_text(max_admin_raw, f"MAX_EDITOR_SAVED_PROMPT_{target_tid}"))
+    assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
+
+    # Flow B: Topic Editor -> `📝 Системный промпт` -> assert exact 3 buttons -> `✏️ Изменить` -> `⬅️ Отмена` returns to Prompt Card!
+    mx_pr_card = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "📝 Системный промпт")["payload"]))
+    assert {b.get("text") for b in _max_btns_of(mx_pr_card)} == {"✏️ Изменить", "📥 Скачать", "⬅️ Назад"}
+    assert f"MAX_EDITOR_SAVED_PROMPT_{target_tid}" in (mx_pr_card.get("text") or "")
+
+    mx_pr_in_b = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "✏️ Изменить")["payload"]))
+    mx_pr_card = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_pr_in_b, "⬅️ Отмена")["payload"]))
+    assert {b.get("text") for b in _max_btns_of(mx_pr_card)} == {"✏️ Изменить", "📥 Скачать", "⬅️ Назад"}
+
+    # Flow B Save: Prompt Card -> `✏️ Изменить` -> send text -> returns to Prompt Card -> `📥 Скачать` -> `⬅️ Назад` -> `⬅️ К темам` -> `⬅️ В админ-панель`!
+    await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "✏️ Изменить")["payload"])
+    mx_pr_card = _max_last_msg(await max_send_text(max_admin_raw, f"FINAL_SHARED_UI_PROMPT_{target_tid}"))
+    assert {b.get("text") for b in _max_btns_of(mx_pr_card)} == {"✏️ Изменить", "📥 Скачать", "⬅️ Назад"}
+    assert f"FINAL_SHARED_UI_PROMPT_{target_tid}" in (mx_pr_card.get("text") or "")
+
+    await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "📥 Скачать")["payload"])
+    mx_ed = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_pr_card, "⬅️ Назад")["payload"]))
+    assert {b.get("text") for b in _max_btns_of(mx_ed)} == expected_mx_editor_texts
+    mx_topics_list = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_ed, "⬅️ К темам")["payload"]))
+    mx_adm_root = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_topics_list, "⬅️ В админ-панель")["payload"]))
+    assert "админ-панель MAX" in (mx_adm_root.get("text") or "")
+
+    # =========================================================================
+    # PART 3: RUNTIME `/start` (ON vs OFF), DEEP LINKS, & AI SYSTEM PROMPT PROOF
+    # =========================================================================
+    # Enter target topic via `/start topic_<id>` in TG & MAX and verify saved prompt is sent to AI!
+    await tg_send_text(tg_user, f"/start topic_{target_tid}")
+    await max_send_text(max_user_raw, f"/start topic_{target_tid}")
+
+    llm.requests.clear()
+    llm.queue("Ответ в обновлённой теме TG.")
+    await tg_send_text(tg_user, "Проверка нового промпта TG")
+    assert f"FINAL_SHARED_UI_PROMPT_{target_tid}" in _system_prompt_of(llm.requests[-1])
+
+    llm.queue("Ответ в обновлённой теме MAX.")
+    await max_send_text(max_user_raw, "Проверка нового промпта MAX")
+    assert f"FINAL_SHARED_UI_PROMPT_{target_tid}" in _system_prompt_of(llm.requests[-1])
+
+    # Deep links in MAX & TG while setting is ON keep priority and do NOT reset topic to main!
+    await max_send_text(max_user_raw, "/start about_me")
+    await max_send_text(max_user_raw, "/start ui_event_live")
+    await tg_send_text(tg_user, "/start sub")
+    async with sessions() as session:
+        assert (await session.get(User, tg_user)).current_topic_id == target_tid
+        assert (await session.get(User, max_user_uid)).current_topic_id == target_tid
+
+    # Plain `/start` while ON returns both TG & MAX users to main with 0 AI calls, and next AI payload uses MAIN prompt!
+    llm.requests.clear()
+    await tg_send_text(tg_user, "/start")
+    await max_send_text(max_user_raw, "/start")
+    assert llm.requests == []
+
+    llm.queue("Основной промпт TG после /start.")
+    await tg_send_text(tg_user, "Кто сейчас отвечает TG?")
+    assert "MAIN_DISPATCHER_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+
+    llm.queue("Основной промпт MAX после /start.")
+    await max_send_text(max_user_raw, "Кто сейчас отвечает MAX?")
+    assert "MAIN_DISPATCHER_PROMPT_MARKER" in _system_prompt_of(llm.requests[-1])
+
+    # Re-enter topic, toggle OFF via rendered MAX General Settings button, verify plain `/start` preserves topic in both TG & MAX!
+    await tg_send_text(tg_user, f"/start topic_{target_tid}")
+    await max_send_text(max_user_raw, f"/start topic_{target_tid}")
+
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_adm_root, "Общие настройки")["payload"]))
+    mx_gen = _max_last_msg(await max_click(max_admin_raw, _max_btn_by_text(mx_gen, "Возврат в основной диалог")["payload"]))
+    assert "Возврат в основной диалог по /start: <b>ВЫКЛ</b>" in (mx_gen.get("text") or "")
+
+    await tg_send_text(tg_user, "/start")
+    await max_send_text(max_user_raw, "/start")
+    llm.queue("Остаёмся в теме TG при ВЫКЛ.")
+    await tg_send_text(tg_user, "Проверка ВЫКЛ TG")
+    assert f"FINAL_SHARED_UI_PROMPT_{target_tid}" in _system_prompt_of(llm.requests[-1])
+    llm.queue("Остаёмся в теме MAX при ВЫКЛ.")
+    await max_send_text(max_user_raw, "Проверка ВЫКЛ MAX")
+    assert f"FINAL_SHARED_UI_PROMPT_{target_tid}" in _system_prompt_of(llm.requests[-1])

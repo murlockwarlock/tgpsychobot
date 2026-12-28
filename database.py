@@ -347,6 +347,50 @@ class Topic(Base):
                                      back_populates="topics")
 
 
+class PendingTopicNavigation(Base):
+    """Durable leased operation record for AI and post-continuation topic/main navigation entry."""
+
+    __tablename__ = 'pending_topic_navigations'
+    __table_args__ = (
+        Index('idx_pending_topic_nav_user_status', 'user_id', 'status'),
+        Index('idx_pending_topic_nav_platform_lease', 'platform', 'status', 'lease_until'),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(BigInteger, ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    platform = Column(String(16), nullable=False)  # 'telegram' | 'max'
+    chat_id = Column(BigInteger, nullable=True)
+    origin = Column(String(64), default='ai_turn', nullable=False)
+    target_kind = Column(String(16), nullable=False)  # 'topic' | 'main'
+    target_topic_id = Column(Integer, nullable=True)
+    source_dialogue_id = Column(Integer, nullable=False)
+    source_topic_id = Column(Integer, nullable=True)
+    source_system_event_id = Column(Integer, nullable=False)
+    target_dialogue_id = Column(Integer, nullable=True)
+    navigation_message_id = Column(Integer, nullable=True)
+    synthetic_prompt = Column(Text, nullable=True)
+    memory_mode = Column(String(16), nullable=True)
+    restored = Column(Boolean, default=False, nullable=False)
+    welcome_needed = Column(Boolean, default=False, nullable=False)
+    kickoff_needed = Column(Boolean, default=False, nullable=False)
+    kickoff_kind = Column(String(32), nullable=True)
+    auto_nav_chain_json = Column(Text, default='{}', nullable=False)
+    # Status: 'intent_saved', 'switched', 'awaiting_gate', 'welcome_sent',
+    # 'kickoff_queued', 'kickoff_running', 'completed', 'superseded', 'uncertain', 'failed'
+    status = Column(String(32), default='intent_saved', nullable=False)
+    gate_kind = Column(String(32), nullable=True)
+    gate_prompt_sent_at = Column(DateTime, nullable=True)
+    welcome_send_started_at = Column(DateTime, nullable=True)
+    kickoff_send_started_at = Column(DateTime, nullable=True)
+    kickoff_attempts = Column(Integer, default=0, server_default=text('0'), nullable=False)
+    claim_token = Column(String(64), nullable=True)
+    lease_until = Column(DateTime, nullable=True)
+    error_details = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+
+
 class Content(Base):
     __tablename__ = 'content'
     key = Column(String, primary_key=True)
@@ -1689,6 +1733,22 @@ def _migrate_certificate_followup(sync_conn):
         )
 
 
+def _migrate_pending_topic_navigations(sync_conn):
+    PendingTopicNavigation.__table__.create(sync_conn, checkfirst=True)
+    sync_conn.execute(
+        text(
+            'CREATE INDEX IF NOT EXISTS idx_pending_topic_nav_user_status '
+            'ON pending_topic_navigations (user_id, status)'
+        )
+    )
+    sync_conn.execute(
+        text(
+            'CREATE INDEX IF NOT EXISTS idx_pending_topic_nav_platform_lease '
+            'ON pending_topic_navigations (platform, status, lease_until)'
+        )
+    )
+
+
 def _migrate_bot_system_messages(sync_conn):
     from sqlalchemy import inspect
 
@@ -1759,6 +1819,7 @@ async def init_db():
             _migrate_media_edit_sources(sync_conn)
             _migrate_media_templates(sync_conn)
             _migrate_certificate_followup(sync_conn)
+            _migrate_pending_topic_navigations(sync_conn)
             legacy_system_messages_migrated = _migrate_bot_system_messages(sync_conn)
             sync_conn.execute(text(
                 "UPDATE media_library SET media_type = 'photo' "

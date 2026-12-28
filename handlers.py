@@ -390,10 +390,44 @@ from response_buttons import (
     split_action_callback_data,
     strip_topic_switch_directives,
 )
+from event_service import run_user_transaction
 from system_events import (
     AITurnScopeSnapshot,
+    ScopeVerificationError,
     capture_ai_turn_scope_snapshot,
+    get_latest_user_system_event_id,
     is_ai_turn_scope_current,
+    try_capture_ai_turn_scope_snapshot,
+)
+from topic_navigation_recovery import (
+    AppliedSwitchPayload,
+    DEFAULT_NAV_LEASE_SECONDS,
+    NAV_STATUS_AWAITING_GATE,
+    NAV_STATUS_INTENT_SAVED,
+    NAV_STATUS_KICKOFF_QUEUED,
+    NAV_STATUS_SWITCHED,
+    NAV_STATUS_WELCOME_SENT,
+    NavigationSnapshot,
+    advance_awaiting_gate_kind_for_user,
+    apply_navigation_intent_switch,
+    begin_navigation_welcome_send,
+    claim_awaiting_gate_navigation_for_user,
+    claim_navigation_kickoff_running,
+    claim_pending_navigation_for_recovery,
+    complete_navigation_welcome_send,
+    create_navigation_intent_in_session,
+    enter_navigation_gate,
+    finalize_navigation_kickoff_completed,
+    find_due_pending_navigations,
+    mark_navigation_completed_without_kickoff,
+    mark_navigation_failed,
+    mark_navigation_gate_prompt_sent,
+    mark_navigation_kickoff_send_started,
+    navigation_lease_heartbeat,
+    reconcile_stuck_pending_navigations,
+    stage_navigation_kickoff_queued,
+    supersede_active_navigations_in_session,
+    verify_navigation_entry_current,
 )
 from result_history import (
     TEST_RESULT_ROLE,
@@ -3168,6 +3202,9 @@ class KickoffOutcome:
     pending_topic_switch: TopicSwitchDirective | None = None
     pending_turn_snapshot: AITurnScopeSnapshot | None = None
     pending_auto_nav_chain: AutoNavigationChain | None = None
+    assistant_content: str | None = None
+    assistant_ai_context: str | None = None
+    suppress_empty_assistant: bool = False
 
 
 @dataclass(frozen=True)
@@ -3184,6 +3221,7 @@ class ScopedAIKickoff:
     before_send_hook: Any = None
     expected_system_event_id: int | None = None
     auto_nav_chain: AutoNavigationChain | None = None
+    defer_topic_switch: bool = False
 
 
 async def _reply_after_suppressed_duplicate_template(
@@ -3345,6 +3383,7 @@ async def _run_telegram_certificate_continuation(
         track_user_activity=False,
         suppress_error_message=True,
         before_send_hook=_gate_send,
+        defer_topic_switch=True,
     )
     try:
         async with receipt_lease_heartbeat(
@@ -3367,31 +3406,51 @@ async def _run_telegram_certificate_continuation(
     err = outcome.error if isinstance(outcome, KickoffOutcome) else "Unexpected kickoff return"
 
     if status == "delivered":
-        await finalize_receipt_continuation(
+        created_nav_holder: list[NavigationSnapshot] = []
+
+        async def _cert_finalize_hook(session: AsyncSession, user: User) -> None:
+            if isinstance(outcome, KickoffOutcome) and outcome.assistant_content is not None:
+                if bool(outcome.assistant_content.strip()) or not outcome.suppress_empty_assistant:
+                    session.add(
+                        DBMessage(
+                            user_id=user.id,
+                            role="assistant",
+                            content=outcome.assistant_content,
+                            ai_context_content=outcome.assistant_ai_context,
+                            dialogue_id=claim.dialogue_id,
+                            topic_id=claim.topic_id,
+                        )
+                    )
+                    await session.flush()
+            if isinstance(outcome, KickoffOutcome) and outcome.pending_topic_switch is not None:
+                nav_snap = await create_navigation_intent_in_session(
+                    session,
+                    user=user,
+                    platform="telegram",
+                    chat_id=user_id,
+                    turn_snapshot=outcome.pending_turn_snapshot,
+                    directive=outcome.pending_topic_switch,
+                    auto_nav_chain=outcome.pending_auto_nav_chain or AutoNavigationChain.from_user_turn(claim.topic_id),
+                    origin=f"cert_receipt:{claim.receipt_id}",
+                )
+                if nav_snap is not None:
+                    created_nav_holder.append(nav_snap)
+
+        finalized_ok = await finalize_receipt_continuation(
             async_session_maker,
             claim.receipt_id,
             user_id=user_id,
             claim_token=claim.claim_token,
             continuation_status=CONT_COMPLETED,
             message_id=msg_id,
+            in_tx_hook=_cert_finalize_hook,
         )
-        if isinstance(outcome, KickoffOutcome) and outcome.pending_topic_switch is not None:
-            commit_res = await _commit_telegram_turn_and_prepare_switch(
-                user_id=user_id,
-                turn_snapshot=outcome.pending_turn_snapshot,
-                pending_user_message=None,
-                assistant_content=None,
-                assistant_ai_context=None,
-                drawn_cards_info=None,
-                directive=outcome.pending_topic_switch,
-                auto_nav_chain=outcome.pending_auto_nav_chain or AutoNavigationChain.from_user_turn(claim.topic_id),
-            )
-            await _complete_telegram_prepared_switch(
-                user_id=user_id,
-                chat_id=user_id,
-                bot=bot,
+        if finalized_ok and created_nav_holder:
+            await _drive_telegram_pending_navigation(
+                created_nav_holder[0],
+                bot,
                 state=state,
-                outcome=commit_res,
+                in_ai_turn=True,
             )
         return "delivered"
     if status == "scope_changed":
@@ -3444,34 +3503,96 @@ async def _run_telegram_certificate_continuation(
     return "failed"
 
 
+async def _rehydrate_telegram_gate_fsm(
+    bot: Bot,
+    dispatcher: Any,
+    nav: NavigationSnapshot,
+) -> None:
+    """Restore Telegram in-memory FSM state on startup for an already-prompted ``awaiting_gate`` navigation."""
+    if dispatcher is None or not hasattr(dispatcher, "fsm"):
+        return
+    chat_id = nav.chat_id if nav.chat_id is not None else nav.user_id
+    try:
+        fsm_ctx: FSMContext = dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=nav.user_id)
+    except Exception:
+        return
+    gate_kind = nav.gate_kind or ""
+    chain_dict = nav.auto_nav_chain.to_resume_dict()
+    if gate_kind.startswith("profile:"):
+        field = gate_kind.split(":", 1)[1]
+        target_state = (
+            UserStates.awaiting_name
+            if field == "name"
+            else (UserStates.awaiting_gender if field == "gender" else UserStates.awaiting_age)
+        )
+        await fsm_ctx.set_state(target_state)
+        await fsm_ctx.update_data(
+            is_onboarding=True,
+            profile_flow=True,
+            pending_navigation_id=nav.id,
+            topic_intro_after_onboarding=nav.target_topic_id if nav.target_kind == "topic" else None,
+            topic_intro_dialogue_id=nav.target_dialogue_id,
+            topic_intro_welcome_needed=nav.welcome_needed,
+            topic_intro_restored=nav.restored,
+            topic_intro_memory_mode=nav.memory_mode or MEMORY_MODE_RESET,
+            topic_intro_navigation_message_id=nav.navigation_message_id,
+            **chain_dict,
+        )
+    elif gate_kind == "disclaimer":
+        await fsm_ctx.set_state(UserStates.awaiting_disclaimer_acceptance)
+        await fsm_ctx.update_data(
+            pending_navigation_id=nav.id,
+            pending_auto_start_topic_id=nav.target_topic_id if nav.target_kind == "topic" else None,
+            pending_auto_start_dialogue_id=nav.target_dialogue_id,
+            pending_auto_start_kind=nav.kickoff_kind or "first_entry",
+            pending_auto_start_message_id=nav.navigation_message_id,
+            **chain_dict,
+        )
+
+
 async def process_pending_telegram_certificate_continuations(
     bot: Bot,
     *,
+    dispatcher: Any = None,
     grace_seconds: float = DEFAULT_RECOVERY_GRACE_SECONDS,
     limit: int = 20,
+    startup: bool = False,
 ) -> int:
-    """Reconcile expired Telegram receipt leases and recover unstarted post-issuance work."""
+    """Reconcile expired Telegram receipt & navigation leases and recover unfinished operations."""
     tracked_task = _enter_active_telegram_ai_task()
     if tracked_task is None:
         return 0
     try:
         try:
-            await reconcile_stuck_receipts(async_session_maker, platform="telegram")
+            await reconcile_stuck_receipts(
+                async_session_maker,
+                platform="telegram",
+                force_expire_leases=startup,
+            )
         except Exception:
             log.exception("Telegram receipt reconciliation failed")
 
         try:
+            await reconcile_stuck_pending_navigations(
+                async_session_maker,
+                platform="telegram",
+                force_expire_leases=startup,
+            )
+        except Exception:
+            log.exception("Telegram topic navigation reconciliation failed")
+
+        processed = 0
+        try:
             items = await find_due_pending_receipts(
                 async_session_maker,
                 platform="telegram",
-                grace_seconds=grace_seconds,
+                grace_seconds=(0.0 if startup else grace_seconds),
                 limit=limit,
             )
         except Exception:
             log.exception("Failed to query due Telegram template receipts")
-            return 0
+            items = []
 
-        processed = 0
         for item in items:
             if _telegram_runtime_is_closing():
                 break
@@ -3482,6 +3603,16 @@ async def process_pending_telegram_certificate_continuations(
             if lease is None:
                 continue
             try:
+                fsm_state = None
+                if dispatcher is not None and hasattr(dispatcher, "fsm"):
+                    try:
+                        fsm_state = dispatcher.fsm.get_context(
+                            bot=bot,
+                            chat_id=item.chat_id or item.user_id,
+                            user_id=item.user_id,
+                        )
+                    except Exception:
+                        fsm_state = None
                 if item.needs_event:
                     ev_res = await record_issuance_event_and_data(
                         async_session_maker,
@@ -3494,7 +3625,12 @@ async def process_pending_telegram_certificate_continuations(
                         processed += 1
                         continue
                 if item.needs_continuation:
-                    await _run_telegram_certificate_continuation(bot, item.user_id, item.receipt_id)
+                    await _run_telegram_certificate_continuation(
+                        bot,
+                        item.user_id,
+                        item.receipt_id,
+                        state=fsm_state,
+                    )
                     processed += 1
             except Exception:
                 log.exception(
@@ -3504,6 +3640,85 @@ async def process_pending_telegram_certificate_continuations(
                 )
             finally:
                 single_flight.release(lease)
+
+        if startup and dispatcher is not None:
+            try:
+                prompted_gates = await find_due_pending_navigations(
+                    async_session_maker,
+                    platform="telegram",
+                    grace_seconds=0.0,
+                    include_prompted_gates=True,
+                    limit=limit,
+                )
+                for g_nav in prompted_gates:
+                    if g_nav.status == NAV_STATUS_AWAITING_GATE and g_nav.gate_prompt_sent:
+                        verified = await claim_pending_navigation_for_recovery(
+                            async_session_maker,
+                            g_nav.id,
+                            user_id=g_nav.user_id,
+                            allow_prompted_gate=True,
+                        )
+                        if verified is not None:
+                            await _rehydrate_telegram_gate_fsm(bot, dispatcher, verified)
+            except Exception:
+                log.exception("Failed to rehydrate Telegram awaiting_gate FSM contexts on startup")
+
+        try:
+            due_navs = await find_due_pending_navigations(
+                async_session_maker,
+                platform="telegram",
+                grace_seconds=(0.0 if startup else grace_seconds),
+                include_prompted_gates=False,
+                limit=limit,
+            )
+        except Exception:
+            log.exception("Failed to query due Telegram pending topic navigations")
+            due_navs = []
+
+        for nav_item in due_navs:
+            if _telegram_runtime_is_closing():
+                break
+            active_task = user_processing_tasks.get(nav_item.user_id)
+            if active_task is not None and not active_task.done():
+                continue
+            lease = single_flight.try_claim("telegram", nav_item.user_id)
+            if lease is None:
+                continue
+            try:
+                claimed_nav = await claim_pending_navigation_for_recovery(
+                    async_session_maker,
+                    nav_item.id,
+                    user_id=nav_item.user_id,
+                )
+                if claimed_nav is None:
+                    continue
+                fsm_state = None
+                if dispatcher is not None and hasattr(dispatcher, "fsm"):
+                    try:
+                        fsm_state = dispatcher.fsm.get_context(
+                            bot=bot,
+                            chat_id=claimed_nav.chat_id or claimed_nav.user_id,
+                            user_id=claimed_nav.user_id,
+                        )
+                    except Exception:
+                        fsm_state = None
+                await _drive_telegram_pending_navigation(
+                    claimed_nav,
+                    bot,
+                    state=fsm_state,
+                    dispatcher=dispatcher,
+                    in_ai_turn=True,
+                )
+                processed += 1
+            except Exception:
+                log.exception(
+                    "Telegram pending topic navigation recovery failed nav_id=%s user_id=%s",
+                    nav_item.id,
+                    nav_item.user_id,
+                )
+            finally:
+                single_flight.release(lease)
+
         return processed
     finally:
         _exit_active_telegram_ai_task(tracked_task)
@@ -3516,16 +3731,27 @@ async def _telegram_scoped_kickoff_is_current(
     *,
     expected_system_event_id: int | None = None,
 ) -> bool:
-    """Validate that the user's current (dialogue_id, topic_id) and navigation epoch match the expected kickoff scope."""
+    """Fail-closed validation that user's (dialogue_id, topic_id) and navigation epoch match kickoff scope."""
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
         if not user:
             return False
-        snapshot = AITurnScopeSnapshot(
-            dialogue_id=expected_dialogue_id,
-            topic_id=expected_topic_id,
-            last_system_event_id=expected_system_event_id,
-        )
+        if expected_system_event_id is None:
+            if user.current_dialogue_id != expected_dialogue_id or user.current_topic_id != expected_topic_id:
+                return False
+            try:
+                await get_latest_user_system_event_id(session, user_id)
+            except ScopeVerificationError:
+                return False
+            return True
+        try:
+            snapshot = AITurnScopeSnapshot(
+                dialogue_id=expected_dialogue_id,
+                topic_id=expected_topic_id,
+                last_system_event_id=int(expected_system_event_id),
+            )
+        except ScopeVerificationError:
+            return False
         return await is_ai_turn_scope_current(session, user_id, snapshot, user=user)
 
 
@@ -3674,6 +3900,7 @@ async def process_buffered_messages(
         expected_turn_topic_id = (
             scoped_kickoff.expected_topic_id if scoped_kickoff is not None else request_topic_id
         )
+        snapshot_capture_failed = False
         if scoped_kickoff is not None or request_user is not None:
             async with async_session_maker() as snap_session:
                 snap_user = await snap_session.get(User, user_id)
@@ -3685,7 +3912,7 @@ async def process_buffered_messages(
                         and getattr(snap_user, "current_dialogue_id", expected_turn_dialogue_id) != expected_turn_dialogue_id
                     ) or getattr(snap_user, "current_topic_id", expected_turn_topic_id) != expected_turn_topic_id:
                         return KickoffOutcome("scope_changed")
-                    turn_snapshot = await capture_ai_turn_scope_snapshot(
+                    turn_snapshot = await try_capture_ai_turn_scope_snapshot(
                         snap_session,
                         snap_user,
                         expected_dialogue_id=expected_turn_dialogue_id,
@@ -3697,6 +3924,10 @@ async def process_buffered_messages(
                             else None
                         ),
                     )
+                    if turn_snapshot is None:
+                        snapshot_capture_failed = True
+                        if scoped_kickoff is not None:
+                            return KickoffOutcome("failed_before_send", error="scope_snapshot_capture_failed")
         auto_nav_chain = (
             scoped_kickoff.auto_nav_chain.with_current_scope(expected_turn_topic_id)
             if (scoped_kickoff is not None and scoped_kickoff.auto_nav_chain is not None)
@@ -3915,11 +4146,22 @@ async def process_buffered_messages(
             log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC for user_id=%s", user_id)
             effective_switch_directive = None
 
-        will_switch_topic = await _can_execute_telegram_ai_topic_switch(
-            user_id,
-            expected_turn_topic_id,
-            effective_switch_directive,
-            auto_nav_chain,
+        if snapshot_capture_failed and effective_switch_directive is not None:
+            log.warning(
+                "Fail-closed: suppressed Telegram SWITCH_TOPIC because turn snapshot capture failed user_id=%s",
+                user_id,
+            )
+            effective_switch_directive = None
+
+        will_switch_topic = (
+            False
+            if (snapshot_capture_failed or turn_snapshot is None)
+            else await _can_execute_telegram_ai_topic_switch(
+                user_id,
+                expected_turn_topic_id,
+                effective_switch_directive,
+                auto_nav_chain,
+            )
         )
         if will_switch_topic:
             response_button_rows = filter_url_buttons_only(response_button_rows)
@@ -4235,21 +4477,11 @@ async def process_buffered_messages(
         assistant_content_to_save = (
             directive_clean_text if switch_extraction.had_switch_directive else response_text
         )
-        if is_continuation_turn and effective_switch_directive is not None:
-            commit_res = await _commit_telegram_turn_and_prepare_switch(
-                user_id=user_id,
-                turn_snapshot=turn_snapshot,
-                pending_user_message=(
-                    None if (scoped_kickoff and scoped_kickoff.is_hidden) else (history_user_text, user_ai_context_content)
-                ),
-                assistant_content=assistant_content_to_save,
-                assistant_ai_context=cleaned_ai_context_content,
-                drawn_cards_info=drawn_cards_info,
-                directive=None,
-                auto_nav_chain=auto_nav_chain,
-                suppress_empty_assistant=switch_extraction.had_switch_directive,
-            )
-            if not commit_res.scope_current:
+        defer_switch_to_caller = bool(
+            is_continuation_turn or (scoped_kickoff is not None and scoped_kickoff.defer_topic_switch)
+        )
+        if defer_switch_to_caller and not drawn_cards_info:
+            if not await _check_scope_guard():
                 return _scope_drop_outcome()
             return KickoffOutcome(
                 "delivered",
@@ -4257,6 +4489,9 @@ async def process_buffered_messages(
                 pending_topic_switch=effective_switch_directive,
                 pending_turn_snapshot=turn_snapshot,
                 pending_auto_nav_chain=auto_nav_chain,
+                assistant_content=assistant_content_to_save,
+                assistant_ai_context=cleaned_ai_context_content,
+                suppress_empty_assistant=switch_extraction.had_switch_directive,
             )
 
         commit_res = await _commit_telegram_turn_and_prepare_switch(
@@ -4276,7 +4511,7 @@ async def process_buffered_messages(
             return _scope_drop_outcome()
         current_card_message_id = commit_res.card_message_id
 
-        if commit_res.switch_action in ("switched_to_topic", "switched_to_main"):
+        if commit_res.pending_navigation is not None or commit_res.switch_action in ("intent_saved", "switched_to_topic", "switched_to_main"):
             await _cancel_task(typing_task)
             typing_task = None
             _schedule_ai_processing_message_cleanup(
@@ -4480,7 +4715,29 @@ def _schedule_telegram_drain_runner_locked(
 
                 try:
                     if is_isolated:
-                        if isinstance(work_item, ScopedAIKickoff):
+                        if isinstance(work_item, NavigationSnapshot):
+                            nav_lease = single_flight.try_claim("telegram", user_id)
+                            if nav_lease is not None:
+                                try:
+                                    claimed_q = (
+                                        work_item
+                                        if work_item.claim_token is not None
+                                        else await claim_pending_navigation_for_recovery(
+                                            async_session_maker,
+                                            work_item.id,
+                                            user_id=user_id,
+                                        )
+                                    )
+                                    if claimed_q is not None:
+                                        await _drive_telegram_pending_navigation(
+                                            claimed_q,
+                                            bot,
+                                            state=state,
+                                            in_ai_turn=True,
+                                        )
+                                finally:
+                                    single_flight.release(nav_lease)
+                        elif isinstance(work_item, ScopedAIKickoff):
                             await process_buffered_messages(
                                 user_id,
                                 bot,
@@ -6294,13 +6551,22 @@ async def _run_start_business(
     if not (args or "").strip():
         reset_performed = False
         async with user_locks.setdefault(user_id, asyncio.Lock()):
-            async with async_session_maker() as reset_session:
+            async def _start_reset_op(reset_session: AsyncSession, db_user: User) -> bool:
                 general_cfg = await reset_session.get(BotGeneralConfig, 1)
-                if bool(getattr(general_cfg, "reset_topic_on_start", False)):
-                    db_user = await reset_session.get(User, user_id)
-                    if db_user is not None and db_user.current_topic_id is not None:
-                        await _transition_to_main_db_locked(reset_session, db_user)
-                        reset_performed = True
+                if bool(getattr(general_cfg, "reset_topic_on_start", False)) and db_user.current_topic_id is not None:
+                    await supersede_active_navigations_in_session(
+                        reset_session,
+                        user_id,
+                        reason="plain_start_reset",
+                    )
+                    await _transition_to_main_in_session(reset_session, db_user)
+                    return True
+                return False
+
+            try:
+                reset_performed = await run_user_transaction(async_session_maker, user_id, _start_reset_op)
+            except ValueError:
+                reset_performed = False
         if reset_performed:
             async with _get_user_scheduling_lock(user_id):
                 user_isolated_turn_queues.pop(user_id, None)
@@ -11986,22 +12252,15 @@ async def process_delete_history(callback: CallbackQuery, state: FSMContext, bot
         expected_dialogue_id = data.get("reset_dialogue_id")
         expected_topic_id = data.get("reset_topic_id")
 
-        async with async_session_maker() as session:
-            user = await session.get(User, callback.from_user.id)
-            if not user or user.current_dialogue_id != expected_dialogue_id or user.current_topic_id != expected_topic_id:
-                await _consume_telegram_reset_state(state)
-                locale = await resolve_user_effective_locale(session, user or callback.from_user.id)
-                await callback.message.answer(
-                    translate(
-                        "ui.dialogue.state_changed",
-                        locale,
-                        fallback="Состояние диалога изменилось. Действие отменено.",
-                    )
-                )
-                return
-
-            await _consume_telegram_reset_state(state, clear_state=True)
-            await _invalidate_telegram_dialogue_runtime_state(callback.from_user.id)
+        async def _del_history_tx(session: AsyncSession, user: User) -> tuple[bool, str]:
+            if user.current_dialogue_id != expected_dialogue_id or user.current_topic_id != expected_topic_id:
+                loc = await resolve_user_effective_locale(session, user)
+                return False, loc
+            await supersede_active_navigations_in_session(
+                session,
+                user.id,
+                reason="manual_delete_history",
+            )
             ai_config = await session.get(AIConfig, 1)
             memory_mode = get_memory_mode(ai_config) if ai_config else MEMORY_MODE_RESET
             await _new_dialogue_update_state(
@@ -12011,9 +12270,32 @@ async def process_delete_history(callback: CallbackQuery, state: FSMContext, bot
                 memory_mode,
                 get_metadata_reset_mode(ai_config) if ai_config else "reset",
             )
-
             await session.execute(delete(TestSession).where(TestSession.user_id == user.id))
-            await session.commit()
+            return True, "ru"
+
+        try:
+            reset_ok, mismatch_locale = await run_user_transaction(
+                async_session_maker,
+                callback.from_user.id,
+                _del_history_tx,
+            )
+        except ValueError:
+            reset_ok = False
+            mismatch_locale = await _get_user_locale(callback.from_user.id)
+
+        if not reset_ok:
+            await _consume_telegram_reset_state(state)
+            await callback.message.answer(
+                translate(
+                    "ui.dialogue.state_changed",
+                    mismatch_locale,
+                    fallback="Состояние диалога изменилось. Действие отменено.",
+                )
+            )
+            return
+
+        await _consume_telegram_reset_state(state, clear_state=True)
+        await _invalidate_telegram_dialogue_runtime_state(callback.from_user.id)
 
     try:
         await callback.message.delete()
@@ -12133,6 +12415,7 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
     except Exception as settle_err:
         log.debug("settle_pending_receipts_on_user_message error ignored in process_user_prompt: %s", settle_err)
     turn_snapshot: AITurnScopeSnapshot | None = None
+    snapshot_capture_failed = False
     async with async_session_maker() as session:
         prompt_user_msg = DBMessage(user_id=user_id, role='user', content=prompt_text, dialogue_id=dialogue_id, topic_id=topic_id)
         session.add(prompt_user_msg)
@@ -12141,13 +12424,15 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
         if had_db_user:
             snap_user = await session.get(User, user_id)
             if snap_user is not None:
-                turn_snapshot = await capture_ai_turn_scope_snapshot(
+                turn_snapshot = await try_capture_ai_turn_scope_snapshot(
                     session,
                     snap_user,
                     expected_dialogue_id=dialogue_id,
                     expected_topic_id=topic_id,
                     use_expected_topic=True,
                 )
+                if turn_snapshot is None:
+                    snapshot_capture_failed = True
     auto_nav_chain = AutoNavigationChain.from_user_turn(topic_id)
 
     locale = await _get_user_locale(user_id)
@@ -12292,11 +12577,22 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             log.warning("Suppressed conflicting navigation buttons and SWITCH_TOPIC in process_user_prompt user_id=%s", user_id)
             effective_switch_directive = None
 
-        will_switch_topic = await _can_execute_telegram_ai_topic_switch(
-            user_id,
-            topic_id,
-            effective_switch_directive,
-            auto_nav_chain,
+        if snapshot_capture_failed and effective_switch_directive is not None:
+            log.warning(
+                "Fail-closed: suppressed SWITCH_TOPIC in process_user_prompt because snapshot capture failed user_id=%s",
+                user_id,
+            )
+            effective_switch_directive = None
+
+        will_switch_topic = (
+            False
+            if (snapshot_capture_failed or turn_snapshot is None)
+            else await _can_execute_telegram_ai_topic_switch(
+                user_id,
+                topic_id,
+                effective_switch_directive,
+                auto_nav_chain,
+            )
         )
         if will_switch_topic:
             response_button_rows = filter_url_buttons_only(response_button_rows)
@@ -12693,7 +12989,7 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
         if not commit_res.scope_current:
             return
         current_card_message_id = commit_res.card_message_id
-        if commit_res.switch_action in ("switched_to_topic", "switched_to_main"):
+        if commit_res.pending_navigation is not None or commit_res.switch_action in ("intent_saved", "switched_to_topic", "switched_to_main"):
             chat_target = message.chat.id if (message and getattr(message, "chat", None)) else user_id
             await _complete_telegram_prepared_switch(
                 user_id=user_id,
@@ -12827,7 +13123,7 @@ async def process_user_prompt(message: Message, user_id: int, prompt_text: str, 
             thinking_msg_can_be_edited = False
 
 
-@router.callback_query(F.data == "disclaimer_accepted", UserStates.awaiting_disclaimer_acceptance)
+@router.callback_query(F.data == "disclaimer_accepted", StateFilter("*"))
 async def disclaimer_accepted_handler(callback: CallbackQuery, state: FSMContext, bot: Bot):
     if hasattr(callback, "answer"):
         ans = callback.answer()
@@ -12843,7 +13139,26 @@ async def disclaimer_accepted_handler(callback: CallbackQuery, state: FSMContext
     data = await state.get_data()
     prompt_text = data.get('initial_prompt')
 
-    await callback.message.delete()
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+    claimed_nav = await claim_awaiting_gate_navigation_for_user(
+        async_session_maker,
+        user_id,
+        platform="telegram",
+        expected_gate_kinds=("disclaimer",),
+    )
+    if claimed_nav is not None:
+        await state.clear()
+        await _drive_telegram_pending_navigation(
+            claimed_nav,
+            bot,
+            state=state,
+            in_ai_turn=False,
+        )
+        return
 
     if data.get("profile_flow"):
         await _resume_after_profile_onboarding(
@@ -14186,23 +14501,34 @@ async def _perform_telegram_topic_switch_in_session(
 
 async def _perform_telegram_topic_switch(user_id: int, topic_id: int) -> TopicSwitchResult:
     async with user_locks.setdefault(user_id, asyncio.Lock()):
-        async with async_session_maker() as session:
-            user = await session.get(User, user_id)
+        async def _tx(session: AsyncSession, user: User) -> TopicSwitchResult:
             res = await _perform_telegram_topic_switch_in_session(session, user, user_id, topic_id)
             if res.status == "switched":
-                await session.commit()
+                await supersede_active_navigations_in_session(
+                    session,
+                    user_id,
+                    reason="manual_select_topic",
+                )
             return res
+
+        try:
+            return await run_user_transaction(async_session_maker, user_id, _tx)
+        except ValueError:
+            async with async_session_maker() as session:
+                user = await session.get(User, user_id)
+                return await _perform_telegram_topic_switch_in_session(session, user, user_id, topic_id)
 
 
 @dataclass(frozen=True)
 class _TelegramTurnCommitOutcome:
     scope_current: bool
-    switch_action: str = "none"  # 'none', 'switched_to_topic', 'switched_to_main', 'inaccessible', 'noop'
+    switch_action: str = "none"  # 'none', 'intent_saved', 'switched_to_topic', 'switched_to_main', 'inaccessible', 'noop'
     topic_switch_result: TopicSwitchResult | None = None
     main_dialogue_id: int | None = None
     main_navigation_message_id: int | None = None
     next_chain: AutoNavigationChain | None = None
     card_message_id: int | None = None
+    pending_navigation: NavigationSnapshot | None = None
 
 
 async def _can_execute_telegram_ai_topic_switch(
@@ -14241,21 +14567,25 @@ async def _commit_telegram_turn_and_prepare_switch(
     directive: TopicSwitchDirective | None,
     auto_nav_chain: AutoNavigationChain,
     suppress_empty_assistant: bool = False,
+    chat_id: int | None = None,
 ) -> _TelegramTurnCommitOutcome:
-    """Atomically verify ABA turn freshness, persist source turn history, and commit canonical topic switch."""
+    """Atomically verify fail-closed ABA freshness, persist source history, and save durable switch intent."""
+    if directive is not None and turn_snapshot is None:
+        log.warning(
+            "Fail-closed: refusing Telegram SWITCH_TOPIC without verified turn_snapshot user_id=%s",
+            user_id,
+        )
+        return _TelegramTurnCommitOutcome(scope_current=False)
+
     async with user_locks.setdefault(user_id, asyncio.Lock()):
-        async with async_session_maker() as session:
-            user = await session.get(User, user_id)
+        async def _persist_in_session(session: AsyncSession, user: User) -> _TelegramTurnCommitOutcome:
             if turn_snapshot is not None:
                 if not await is_ai_turn_scope_current(session, user_id, turn_snapshot, user=user):
                     return _TelegramTurnCommitOutcome(scope_current=False)
 
-            if user is None:
-                return _TelegramTurnCommitOutcome(scope_current=(turn_snapshot is None))
-
             source_dialogue_id = (
                 turn_snapshot.dialogue_id
-                if turn_snapshot is not None and turn_snapshot.dialogue_id is not None
+                if turn_snapshot is not None
                 else user.current_dialogue_id
             )
             source_topic_id = (
@@ -14313,76 +14643,631 @@ async def _commit_telegram_turn_and_prepare_switch(
                 card_msg_id = getattr(card_db_msg, "id", None)
 
             if directive is None:
-                await session.commit()
                 return _TelegramTurnCommitOutcome(scope_current=True, card_message_id=card_msg_id)
 
-            transition_status = auto_nav_chain.check_transition(source_topic_id, directive)
-            if transition_status != "allowed":
-                if transition_status in ("cycle_detected", "resource_limit_exceeded"):
-                    log.warning(
-                        "Suppressed Telegram AI SWITCH_TOPIC (%s) user_id=%s target=%s chain=%s",
-                        transition_status,
-                        user_id,
-                        directive.raw_directive,
-                        auto_nav_chain,
-                    )
-                await session.commit()
+            nav_snap = await create_navigation_intent_in_session(
+                session,
+                user=user,
+                platform="telegram",
+                chat_id=chat_id if chat_id is not None else user_id,
+                turn_snapshot=turn_snapshot,
+                directive=directive,
+                auto_nav_chain=auto_nav_chain,
+                origin="ai_turn",
+            )
+            if nav_snap is None:
                 return _TelegramTurnCommitOutcome(
                     scope_current=True,
                     switch_action="noop",
                     card_message_id=card_msg_id,
                 )
-
-            next_chain = auto_nav_chain.advance(source_topic_id, directive)
-            if directive.target_kind == "main":
-                if user.current_topic_id is None:
-                    await session.commit()
-                    return _TelegramTurnCommitOutcome(
-                        scope_current=True,
-                        switch_action="noop",
-                        card_message_id=card_msg_id,
-                    )
-                main_d_id, main_nav_id = await _transition_to_main_in_session(session, user)
-                await session.commit()
-                return _TelegramTurnCommitOutcome(
-                    scope_current=True,
-                    switch_action="switched_to_main",
-                    main_dialogue_id=main_d_id,
-                    main_navigation_message_id=main_nav_id,
-                    next_chain=next_chain,
-                    card_message_id=card_msg_id,
-                )
-
-            assert directive.topic_id is not None
-            switch_res = await _perform_telegram_topic_switch_in_session(
-                session,
-                user,
-                user_id,
-                directive.topic_id,
-            )
-            if switch_res.status != "switched":
-                if switch_res.status == "inaccessible":
-                    log.warning(
-                        "Ignored Telegram AI SWITCH_TOPIC to inaccessible topic_id=%s for user_id=%s",
-                        directive.topic_id,
-                        user_id,
-                    )
-                await session.commit()
-                return _TelegramTurnCommitOutcome(
-                    scope_current=True,
-                    switch_action=switch_res.status,
-                    topic_switch_result=switch_res,
-                    card_message_id=card_msg_id,
-                )
-
-            await session.commit()
             return _TelegramTurnCommitOutcome(
                 scope_current=True,
-                switch_action="switched_to_topic",
-                topic_switch_result=switch_res,
-                next_chain=next_chain,
+                switch_action="intent_saved",
+                pending_navigation=nav_snap,
                 card_message_id=card_msg_id,
             )
+
+        try:
+            return await run_user_transaction(async_session_maker, user_id, _persist_in_session)
+        except ValueError:
+            return _TelegramTurnCommitOutcome(scope_current=(turn_snapshot is None and directive is None))
+        except Exception:
+            if turn_snapshot is None and directive is None:
+                async with async_session_maker() as fallback_session:
+                    fallback_user = await fallback_session.get(User, user_id)
+                    if fallback_user is None:
+                        return _TelegramTurnCommitOutcome(scope_current=True)
+            raise
+
+
+async def _drive_telegram_pending_navigation(
+    initial_nav: NavigationSnapshot,
+    bot: Bot,
+    *,
+    state: FSMContext | None = None,
+    dispatcher: Any = None,
+    in_ai_turn: bool = True,
+    lease_seconds: float = DEFAULT_NAV_LEASE_SECONDS,
+) -> None:
+    """Drive a durable ``PendingTopicNavigation`` through switch, welcome, gates, and auto-start kickoff."""
+    current_nav: NavigationSnapshot | None = initial_nav
+    while current_nav is not None:
+        user_id = current_nav.user_id
+        chat_id = current_nav.chat_id if current_nav.chat_id is not None else user_id
+        claim_token = current_nav.claim_token
+        if not claim_token:
+            return
+        eff_state = state
+        if eff_state is None and dispatcher is not None and hasattr(dispatcher, "fsm"):
+            try:
+                eff_state = dispatcher.fsm.get_context(bot=bot, chat_id=chat_id, user_id=user_id)
+            except Exception:
+                eff_state = None
+
+        # Phase 1: intent_saved -> switched
+        if current_nav.status == NAV_STATUS_INTENT_SAVED:
+            async def _apply_tg_switch(
+                session: AsyncSession,
+                user: User,
+                snap: NavigationSnapshot,
+            ) -> AppliedSwitchPayload:
+                if snap.target_kind == "main":
+                    if user.current_topic_id is None:
+                        return AppliedSwitchPayload(outcome_status="noop")
+                    main_d_id, main_nav_id = await _transition_to_main_in_session(session, user)
+                    from system_events import build_main_dialogue_resume_system_message
+
+                    return AppliedSwitchPayload(
+                        outcome_status="switched",
+                        target_dialogue_id=main_d_id,
+                        navigation_message_id=main_nav_id,
+                        synthetic_prompt=build_main_dialogue_resume_system_message(),
+                        welcome_needed=True,
+                        kickoff_needed=True,
+                        kickoff_kind="main_resume",
+                    )
+
+                assert snap.target_topic_id is not None
+                res = await _perform_telegram_topic_switch_in_session(
+                    session,
+                    user,
+                    user_id,
+                    int(snap.target_topic_id),
+                )
+                if res.status != "switched":
+                    if res.status == "inaccessible":
+                        log.warning(
+                            "Ignored Telegram AI SWITCH_TOPIC to inaccessible topic_id=%s for user_id=%s",
+                            snap.target_topic_id,
+                            user_id,
+                        )
+                    return AppliedSwitchPayload(outcome_status=res.status)
+
+                first_entry = not res.welcome_shown
+                kickoff_needed = (
+                    bool(res.topic and getattr(res.topic, "auto_start_dialogue", False))
+                    if first_entry
+                    else True
+                )
+                return AppliedSwitchPayload(
+                    outcome_status="switched",
+                    target_dialogue_id=res.dialogue_id,
+                    navigation_message_id=res.navigation_message_id,
+                    synthetic_prompt=res.synthetic_prompt,
+                    memory_mode=res.memory_mode,
+                    restored=res.restored,
+                    welcome_needed=True,
+                    kickoff_needed=kickoff_needed,
+                    kickoff_kind="first_entry" if first_entry else "resume",
+                )
+
+            current_nav, _ = await apply_navigation_intent_switch(
+                async_session_maker,
+                current_nav.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                switch_applier=_apply_tg_switch,
+                lease_seconds=lease_seconds,
+            )
+            if current_nav is None or current_nav.status != NAV_STATUS_SWITCHED:
+                return
+            claim_token = current_nav.claim_token or claim_token
+
+        # Phase 2: switched / awaiting_gate (unprompted) / welcome_sent -> gates & welcome
+        if current_nav.status in (NAV_STATUS_SWITCHED, NAV_STATUS_AWAITING_GATE, NAV_STATUS_WELCOME_SENT):
+            verified_nav = await verify_navigation_entry_current(
+                async_session_maker,
+                current_nav.id,
+                user_id=user_id,
+                claim_token=claim_token,
+            )
+            if verified_nav is None:
+                return
+            current_nav = verified_nav
+
+            async with async_session_maker() as session:
+                user = await session.get(User, user_id)
+                general_config = await session.get(BotGeneralConfig, 1)
+                topic = (
+                    await session.get(Topic, int(current_nav.target_topic_id))
+                    if current_nav.target_kind == "topic" and current_nav.target_topic_id is not None
+                    else None
+                )
+                locale = await resolve_user_effective_locale(session, user or user_id)
+            if user is None:
+                return
+            if current_nav.target_kind == "topic" and (
+                topic is None or not topic.is_active or not is_topic_accessible(topic, user, user_id)
+            ):
+                await mark_navigation_failed(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                    reason="target_topic_inaccessible",
+                )
+                return
+
+            context_msg = SimpleNamespace(
+                from_user=SimpleNamespace(id=user_id),
+                chat=SimpleNamespace(id=chat_id),
+                answer=lambda text, **kw: bot.send_message(chat_id, text, **kw),
+            )
+            chain_resume = current_nav.auto_nav_chain.to_resume_dict()
+
+            # Pre-welcome profile onboarding gate on topic entries
+            if current_nav.target_kind == "topic":
+                missing = missing_profile_fields(general_config, user)
+                if missing:
+                    gated = await enter_navigation_gate(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        gate_kind=f"profile:{missing[0]}",
+                    )
+                    if gated is None:
+                        return
+                    if eff_state is not None:
+                        await eff_state.update_data(
+                            initial_prompt=None,
+                            is_onboarding=True,
+                            profile_flow=True,
+                            resume_start=False,
+                            resume_test=False,
+                            pending_navigation_id=gated.id,
+                            topic_intro_after_onboarding=gated.target_topic_id,
+                            topic_intro_dialogue_id=gated.target_dialogue_id,
+                            topic_intro_welcome_needed=gated.welcome_needed,
+                            topic_intro_restored=gated.restored,
+                            topic_intro_memory_mode=gated.memory_mode or MEMORY_MODE_RESET,
+                            topic_intro_navigation_message_id=gated.navigation_message_id,
+                            **chain_resume,
+                        )
+                        await _send_profile_field_prompt(context_msg, eff_state, missing[0], locale)
+                    else:
+                        if missing[0] == "name":
+                            await bot.send_message(
+                                chat_id,
+                                translate(
+                                    "ui.profile.name_prompt",
+                                    locale,
+                                    fallback="Прежде чем мы начнем, подскажите, как я могу к вам обращаться?",
+                                ),
+                            )
+                        elif missing[0] == "gender":
+                            await bot.send_message(
+                                chat_id,
+                                translate("ui.profile.gender_prompt", locale, fallback="Укажите ваш пол:"),
+                                reply_markup=kb.gender_selection_keyboard(locale=locale),
+                            )
+                        else:
+                            await bot.send_message(
+                                chat_id,
+                                translate("ui.profile.age_prompt", locale, fallback="Укажите ваш возраст:"),
+                            )
+                    await mark_navigation_gate_prompt_sent(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                    )
+                    return
+
+            # Pre-welcome disclaimer & subscription check on topic resume
+            if current_nav.kickoff_kind == "resume" and current_nav.welcome_needed:
+                if not user.accepted_disclaimer:
+                    disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
+                    if disclaimer_content.get("is_visible", True):
+                        gated = await enter_navigation_gate(
+                            async_session_maker,
+                            current_nav.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            gate_kind="disclaimer",
+                        )
+                        if gated is None:
+                            return
+                        if eff_state is not None:
+                            await eff_state.set_state(UserStates.awaiting_disclaimer_acceptance)
+                            await eff_state.update_data(
+                                pending_navigation_id=gated.id,
+                                pending_auto_start_topic_id=int(gated.target_topic_id),
+                                pending_auto_start_dialogue_id=gated.target_dialogue_id,
+                                pending_auto_start_kind="resume",
+                                pending_auto_start_message_id=gated.navigation_message_id,
+                                **chain_resume,
+                            )
+                        await bot.send_message(
+                            chat_id,
+                            _localized_disclaimer_text(disclaimer_content, locale),
+                            reply_markup=kb.confirm_disclaimer_keyboard(locale),
+                        )
+                        await mark_navigation_gate_prompt_sent(
+                            async_session_maker,
+                            gated.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                        )
+                        return
+                    async with async_session_maker() as s_disc:
+                        await s_disc.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
+                        await s_disc.commit()
+                    user.accepted_disclaimer = True
+
+                if await verify_navigation_entry_current(
+                    async_session_maker, current_nav.id, user_id=user_id, claim_token=claim_token
+                ) is None:
+                    return
+                async with async_session_maker() as session_acc:
+                    if not await _check_telegram_chat_access(session_acc, user_id, bot, chat_id):
+                        await mark_navigation_completed_without_kickoff(
+                            async_session_maker,
+                            current_nav.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            note="subscription_required",
+                        )
+                        return
+
+            # Fenced welcome / resume / main-return notice
+            if current_nav.welcome_needed:
+                if current_nav.status == NAV_STATUS_AWAITING_GATE:
+                    # Transition back to switched before beginning welcome send
+                    async def _unpark_to_switched(s_un: AsyncSession, _u_un: User) -> None:
+                        from database import PendingTopicNavigation as _PTN
+
+                        r_un = await s_un.get(_PTN, current_nav.id)
+                        if r_un and r_un.claim_token == claim_token and r_un.status == NAV_STATUS_AWAITING_GATE:
+                            r_un.status = NAV_STATUS_SWITCHED
+                            r_un.gate_kind = None
+                            r_un.gate_prompt_sent_at = None
+
+                    await run_user_transaction(async_session_maker, user_id, _unpark_to_switched)
+
+                fenced_welcome = await begin_navigation_welcome_send(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                )
+                if fenced_welcome is None:
+                    return
+                try:
+                    if current_nav.target_kind == "main":
+                        await bot.send_message(
+                            chat_id,
+                            await _resolve_user_system_text(
+                                user_id,
+                                "ui.navigation.main_resume",
+                                locale,
+                                fallback="✅ Мы вернулись в основной диалог.",
+                            ),
+                        )
+                    elif current_nav.kickoff_kind == "resume" and topic is not None:
+                        translated_topic_name = translate(
+                            f"topic.{topic.id}.name",
+                            locale,
+                            fallback=topic.name,
+                            source=topic.name,
+                        )
+                        await bot.send_message(
+                            chat_id,
+                            translate(
+                                "ui.topics.resume",
+                                locale,
+                                fallback="✅ Продолжаем тему: «{topic_name}».",
+                            ).format(topic_name=html.escape(translated_topic_name)),
+                        )
+                    elif topic is not None:
+                        await _send_topic_intro(
+                            bot,
+                            chat_id,
+                            topic,
+                            current_nav.restored,
+                            current_nav.memory_mode or MEMORY_MODE_RESET,
+                        )
+                except TelegramBadRequest as br_exc:
+                    await mark_navigation_failed(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        reason=str(br_exc),
+                        uncertain=False,
+                    )
+                    return
+                except Exception as send_exc:
+                    log.warning(
+                        "Telegram navigation welcome delivery uncertain nav_id=%s user_id=%s: %s",
+                        current_nav.id,
+                        user_id,
+                        send_exc,
+                    )
+                    if not current_nav.kickoff_needed:
+                        await mark_navigation_failed(
+                            async_session_maker,
+                            current_nav.id,
+                            user_id=user_id,
+                            claim_token=claim_token,
+                            reason=str(send_exc),
+                            uncertain=True,
+                        )
+                    return
+
+                current_nav = await complete_navigation_welcome_send(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                    lease_seconds=lease_seconds,
+                )
+                if current_nav is None or current_nav.status != NAV_STATUS_WELCOME_SENT:
+                    return
+
+            # Post-welcome disclaimer & subscription checks (first_entry auto-start & main_resume)
+            if not current_nav.kickoff_needed:
+                await mark_navigation_completed_without_kickoff(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                )
+                return
+
+            async with async_session_maker() as s_post:
+                fresh_user = await s_post.get(User, user_id)
+            if fresh_user is None:
+                return
+            if not fresh_user.accepted_disclaimer:
+                disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
+                if disclaimer_content.get("is_visible", True):
+                    gated = await enter_navigation_gate(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        gate_kind="disclaimer",
+                    )
+                    if gated is None:
+                        return
+                    if eff_state is not None:
+                        await eff_state.set_state(UserStates.awaiting_disclaimer_acceptance)
+                        await eff_state.update_data(
+                            pending_navigation_id=gated.id,
+                            pending_auto_start_topic_id=(
+                                int(gated.target_topic_id)
+                                if gated.target_kind == "topic" and gated.target_topic_id is not None
+                                else None
+                            ),
+                            pending_auto_start_dialogue_id=gated.target_dialogue_id,
+                            pending_auto_start_kind=gated.kickoff_kind or "first_entry",
+                            pending_auto_start_message_id=gated.navigation_message_id,
+                            **chain_resume,
+                        )
+                    await bot.send_message(
+                        chat_id,
+                        _localized_disclaimer_text(disclaimer_content, locale),
+                        reply_markup=kb.confirm_disclaimer_keyboard(locale),
+                    )
+                    await mark_navigation_gate_prompt_sent(
+                        async_session_maker,
+                        gated.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                    )
+                    return
+                async with async_session_maker() as s_disc:
+                    await s_disc.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
+                    await s_disc.commit()
+
+            if await verify_navigation_entry_current(
+                async_session_maker, current_nav.id, user_id=user_id, claim_token=claim_token
+            ) is None:
+                return
+            async with async_session_maker() as session_acc:
+                if not await _check_telegram_chat_access(session_acc, user_id, bot, chat_id):
+                    await mark_navigation_completed_without_kickoff(
+                        async_session_maker,
+                        current_nav.id,
+                        user_id=user_id,
+                        claim_token=claim_token,
+                        note="subscription_required",
+                    )
+                    return
+
+            if not in_ai_turn:
+                queued_nav = await stage_navigation_kickoff_queued(
+                    async_session_maker,
+                    current_nav.id,
+                    user_id=user_id,
+                    claim_token=claim_token,
+                    release_lease=True,
+                )
+                if queued_nav is not None:
+                    async with _get_user_scheduling_lock(user_id):
+                        queue = user_isolated_turn_queues.setdefault(user_id, deque())
+                        queue.append(queued_nav)
+                        _ensure_telegram_drain_runner(user_id, bot, eff_state, initial_delay=0.0)
+                return
+
+            current_nav = await stage_navigation_kickoff_queued(
+                async_session_maker,
+                current_nav.id,
+                user_id=user_id,
+                claim_token=claim_token,
+                release_lease=False,
+                lease_seconds=lease_seconds,
+            )
+            if current_nav is None:
+                return
+
+        # Phase 3: kickoff_queued -> kickoff_running -> completed (+ optional child hop)
+        if current_nav.status != NAV_STATUS_KICKOFF_QUEUED:
+            return
+
+        running_nav = await claim_navigation_kickoff_running(
+            async_session_maker,
+            current_nav.id,
+            user_id=user_id,
+            existing_claim_token=current_nav.claim_token,
+            lease_seconds=lease_seconds,
+        )
+        if running_nav is None or running_nav.claim_token is None or running_nav.target_dialogue_id is None:
+            return
+
+        expected_dialogue_id = int(running_nav.target_dialogue_id)
+        expected_topic_id = (
+            int(running_nav.target_topic_id)
+            if running_nav.target_kind == "topic" and running_nav.target_topic_id is not None
+            else None
+        )
+        run_claim_token = running_nav.claim_token
+        run_nav_id = running_nav.id
+
+        async def _gate_nav_kickoff_send(
+            *,
+            deferred_service_blocks: Any = None,
+            service_scope: tuple[int | None, int | None] | None = None,
+            event_names_out: list[str] | None = None,
+            reason_out: list[str] | None = None,
+        ) -> bool:
+            return await mark_navigation_kickoff_send_started(
+                async_session_maker,
+                run_nav_id,
+                user_id=user_id,
+                claim_token=run_claim_token,
+                deferred_service_blocks=deferred_service_blocks,
+                service_scope=service_scope,
+                event_names_out=event_names_out,
+                reason_out=reason_out,
+            )
+
+        from system_events import (
+            build_main_dialogue_resume_system_message,
+            build_topic_auto_start_system_message,
+            build_topic_resume_system_message,
+        )
+
+        synth_prompt = running_nav.synthetic_prompt
+        if not synth_prompt:
+            if running_nav.target_kind == "main":
+                synth_prompt = build_main_dialogue_resume_system_message()
+            else:
+                async with async_session_maker() as s_tp:
+                    tp = await s_tp.get(Topic, expected_topic_id) if expected_topic_id is not None else None
+                t_name = tp.name if tp is not None else ""
+                synth_prompt = (
+                    build_topic_resume_system_message(t_name)
+                    if running_nav.kickoff_kind == "resume"
+                    else build_topic_auto_start_system_message(t_name)
+                )
+
+        kickoff = ScopedAIKickoff(
+            user_id=user_id,
+            expected_dialogue_id=expected_dialogue_id,
+            expected_topic_id=expected_topic_id,
+            synthetic_prompt=synth_prompt,
+            is_hidden=True,
+            navigation_message_id=running_nav.navigation_message_id,
+            expected_system_event_id=running_nav.navigation_message_id,
+            auto_nav_chain=running_nav.auto_nav_chain,
+            before_send_hook=_gate_nav_kickoff_send,
+            defer_topic_switch=True,
+        )
+        async with navigation_lease_heartbeat(
+            async_session_maker,
+            run_nav_id,
+            run_claim_token,
+            lease_seconds=lease_seconds,
+        ):
+            outcome = await process_buffered_messages(
+                user_id,
+                bot,
+                eff_state,
+                isolated_prompt=synth_prompt,
+                visible_user_text=None,
+                scoped_kickoff=kickoff,
+            )
+
+        status = outcome.status if isinstance(outcome, KickoffOutcome) else "failed_uncertain"
+        if status == "delivered":
+            async def _finalize_kickoff_hook(session: AsyncSession, user: User) -> NavigationSnapshot | None:
+                if isinstance(outcome, KickoffOutcome) and outcome.assistant_content is not None:
+                    if bool(outcome.assistant_content.strip()) or not outcome.suppress_empty_assistant:
+                        session.add(
+                            DBMessage(
+                                user_id=user.id,
+                                role="assistant",
+                                content=outcome.assistant_content,
+                                ai_context_content=outcome.assistant_ai_context,
+                                dialogue_id=expected_dialogue_id,
+                                topic_id=expected_topic_id,
+                            )
+                        )
+                        await session.flush()
+                if isinstance(outcome, KickoffOutcome) and outcome.pending_topic_switch is not None:
+                    return await create_navigation_intent_in_session(
+                        session,
+                        user=user,
+                        platform="telegram",
+                        chat_id=chat_id,
+                        turn_snapshot=outcome.pending_turn_snapshot,
+                        directive=outcome.pending_topic_switch,
+                        auto_nav_chain=outcome.pending_auto_nav_chain or running_nav.auto_nav_chain,
+                        origin="ai_kickoff",
+                    )
+                return None
+
+            ok, child_nav = await finalize_navigation_kickoff_completed(
+                async_session_maker,
+                run_nav_id,
+                user_id=user_id,
+                claim_token=run_claim_token,
+                in_tx_hook=_finalize_kickoff_hook,
+            )
+            current_nav = child_nav if ok else None
+            continue
+
+        if status == "scope_changed":
+            await verify_navigation_entry_current(
+                async_session_maker,
+                run_nav_id,
+                user_id=user_id,
+            )
+            return
+        if status == "lease_lost":
+            return
+        await mark_navigation_failed(
+            async_session_maker,
+            run_nav_id,
+            user_id=user_id,
+            claim_token=run_claim_token,
+            reason=(outcome.error if isinstance(outcome, KickoffOutcome) else None) or status,
+            uncertain=(status == "failed_uncertain"),
+        )
+        return
 
 
 async def _complete_telegram_prepared_switch(
@@ -14394,6 +15279,19 @@ async def _complete_telegram_prepared_switch(
     outcome: _TelegramTurnCommitOutcome,
 ) -> None:
     if not outcome.scope_current:
+        return
+    if outcome.pending_navigation is not None:
+        nav_to_drive = (
+            outcome.pending_navigation
+            if outcome.pending_navigation.chat_id is not None
+            else replace(outcome.pending_navigation, chat_id=chat_id)
+        )
+        await _drive_telegram_pending_navigation(
+            nav_to_drive,
+            bot,
+            state=state,
+            in_ai_turn=True,
+        )
         return
     if outcome.switch_action == "switched_to_topic" and outcome.topic_switch_result is not None:
         await _complete_telegram_topic_entry(
@@ -14423,6 +15321,30 @@ def _localized_disclaimer_text(content: dict, locale: str) -> str:
         locale,
         fallback="Текст дисклеймера не задан.",
     )
+
+
+async def _is_telegram_manual_entry_epoch_current(
+    user_id: int,
+    expected_dialogue_id: int,
+    expected_topic_id: int | None,
+    navigation_message_id: int | None,
+) -> bool:
+    """Fenced check that no newer navigation superseded a manual topic/main entry."""
+    if navigation_message_id is None:
+        return True
+
+    async def _check(session: AsyncSession, user: User) -> bool:
+        snap = AITurnScopeSnapshot(
+            dialogue_id=int(expected_dialogue_id),
+            topic_id=int(expected_topic_id) if expected_topic_id is not None else None,
+            last_system_event_id=int(navigation_message_id),
+        )
+        return await is_ai_turn_scope_current(session, user_id, snap, user=user)
+
+    try:
+        return await run_user_transaction(async_session_maker, user_id, _check)
+    except (ValueError, ScopeVerificationError):
+        return False
 
 
 async def _complete_telegram_topic_entry(
@@ -14501,6 +15423,17 @@ async def _complete_telegram_topic_entry(
             await bot.send_message(chat_id, text)
         return
 
+    async def _entry_is_current() -> bool:
+        return await _is_telegram_manual_entry_epoch_current(
+            user_id,
+            switch_res.dialogue_id,
+            switch_res.topic_id,
+            switch_res.navigation_message_id,
+        )
+
+    if not await _entry_is_current():
+        return
+
     async with async_session_maker() as session:
         user = await session.get(User, user_id)
 
@@ -14515,6 +15448,8 @@ async def _complete_telegram_topic_entry(
 
     chain_resume = auto_nav_chain.to_resume_dict() if auto_nav_chain is not None else {}
 
+    if not await _entry_is_current():
+        return
     if state is not None and await _request_profile_onboarding_if_needed(
         context_msg,
         state,
@@ -14531,7 +15466,11 @@ async def _complete_telegram_topic_entry(
         return
 
     if not switch_res.welcome_shown:
+        if not await _entry_is_current():
+            return
         await _send_topic_intro(bot, chat_id, switch_res.topic, switch_res.restored, switch_res.memory_mode)
+        if not await _entry_is_current():
+            return
         async with async_session_maker() as s_mark:
             await record_topic_welcome_shown(s_mark, user_id, switch_res.dialogue_id, switch_res.topic_id)
             await s_mark.commit()
@@ -14539,6 +15478,8 @@ async def _complete_telegram_topic_entry(
         if switch_res.topic and getattr(switch_res.topic, "auto_start_dialogue", False):
             if not user.accepted_disclaimer:
                 disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
+                if not await _entry_is_current():
+                    return
                 if disclaimer_content.get('is_visible', True):
                     if state is not None:
                         await state.set_state(UserStates.awaiting_disclaimer_acceptance)
@@ -14557,10 +15498,14 @@ async def _complete_telegram_topic_entry(
                         await s_disc.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
                         await s_disc.commit()
 
+            if not await _entry_is_current():
+                return
             async with async_session_maker() as session_acc:
                 if not await _check_telegram_chat_access(session_acc, user_id, bot, chat_id):
                     return
 
+            if not await _entry_is_current():
+                return
             await _start_telegram_topic_auto_start(
                 user_id, bot, state, switch_res.topic, switch_res.dialogue_id,
                 navigation_message_id=switch_res.navigation_message_id,
@@ -14569,6 +15514,8 @@ async def _complete_telegram_topic_entry(
     else:
         if not user.accepted_disclaimer:
             disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
+            if not await _entry_is_current():
+                return
             if disclaimer_content.get('is_visible', True):
                 if state is not None:
                     await state.set_state(UserStates.awaiting_disclaimer_acceptance)
@@ -14587,10 +15534,14 @@ async def _complete_telegram_topic_entry(
                     await s_disc.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
                     await s_disc.commit()
 
+        if not await _entry_is_current():
+            return
         async with async_session_maker() as session_acc:
             if not await _check_telegram_chat_access(session_acc, user_id, bot, chat_id):
                 return
 
+        if not await _entry_is_current():
+            return
         raw_topic_name = switch_res.topic.name if (switch_res.topic and getattr(switch_res.topic, "name", None)) else ""
         translated_topic_name = translate(
             f"topic.{switch_res.topic.id}.name",
@@ -14607,6 +15558,8 @@ async def _complete_telegram_topic_entry(
             ).format(topic_name=html.escape(translated_topic_name)),
         )
 
+        if not await _entry_is_current():
+            return
         from system_events import build_topic_resume_system_message
         synthetic_prompt = switch_res.synthetic_prompt or build_topic_resume_system_message(switch_res.topic.name)
         await _start_telegram_hidden_kickoff(
@@ -14918,6 +15871,19 @@ async def _resume_after_profile_onboarding(
         return
 
     await state.clear()
+    claimed_nav = await claim_awaiting_gate_navigation_for_user(
+        async_session_maker,
+        user_id,
+        platform="telegram",
+    )
+    if claimed_nav is not None:
+        await _drive_telegram_pending_navigation(
+            claimed_nav,
+            bot,
+            state=state,
+            in_ai_turn=False,
+        )
+        return
     if await _send_pending_topic_intro(data, bot, user_id, state=state):
         return
 
@@ -14966,6 +15932,12 @@ async def _continue_profile_onboarding(
     missing = missing_profile_fields(config, user) if user else []
     if missing:
         await _send_profile_field_prompt(message, state, missing[0], locale)
+        await advance_awaiting_gate_kind_for_user(
+            async_session_maker,
+            user_id,
+            platform="telegram",
+            gate_kind=f"profile:{missing[0]}",
+        )
         return
 
     if user and not user.accepted_disclaimer:
@@ -14974,6 +15946,12 @@ async def _continue_profile_onboarding(
             await state.set_state(UserStates.awaiting_disclaimer_acceptance)
             text_to_send = _localized_disclaimer_text(disclaimer_content, locale)
             await message.answer(text_to_send, reply_markup=kb.confirm_disclaimer_keyboard(locale))
+            await advance_awaiting_gate_kind_for_user(
+                async_session_maker,
+                user_id,
+                platform="telegram",
+                gate_kind="disclaimer",
+            )
             return
         async with async_session_maker() as session:
             await session.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
@@ -15206,6 +16184,17 @@ async def _complete_telegram_main_continuation(
     *,
     auto_nav_chain: AutoNavigationChain | None = None,
 ) -> None:
+    async def _entry_is_current() -> bool:
+        return await _is_telegram_manual_entry_epoch_current(
+            user_id,
+            dialogue_id,
+            None,
+            navigation_message_id,
+        )
+
+    if not await _entry_is_current():
+        return
+
     async with async_session_maker() as session_acc:
         user = await session_acc.get(User, user_id)
         if not user or user.current_topic_id is not None or user.current_dialogue_id != dialogue_id:
@@ -15214,6 +16203,8 @@ async def _complete_telegram_main_continuation(
         accepted_disclaimer = user.accepted_disclaimer
 
     locale = await _get_user_locale(user_id)
+    if not await _entry_is_current():
+        return
     await bot.send_message(
         user_id,
         await _resolve_user_system_text(
@@ -15229,6 +16220,8 @@ async def _complete_telegram_main_continuation(
     if not accepted_disclaimer:
         async with async_session_maker() as session_acc:
             disclaimer_content = await get_content_from_db("disclaimer", user_id=user_id)
+            if not await _entry_is_current():
+                return
             if disclaimer_content.get('is_visible', True):
                 if state:
                     await state.set_state(UserStates.awaiting_disclaimer_acceptance)
@@ -15250,10 +16243,14 @@ async def _complete_telegram_main_continuation(
                 await session_acc.execute(update(User).where(User.id == user_id).values(accepted_disclaimer=True))
                 await session_acc.commit()
 
+    if not await _entry_is_current():
+        return
     async with async_session_maker() as session_acc:
         if not await _check_telegram_chat_access(session_acc, user_id, bot, user_id):
             return
 
+    if not await _entry_is_current():
+        return
     from system_events import build_main_dialogue_resume_system_message, record_navigation_system_event
     synthetic_prompt = build_main_dialogue_resume_system_message()
     if navigation_message_id is None:
@@ -15278,11 +16275,20 @@ async def _perform_telegram_topic_reset_to_main(user_id: int, bot: Bot, state: F
     dialogue_id = None
     nav_msg_id = None
     async with user_locks.setdefault(user_id, asyncio.Lock()):
-        async with async_session_maker() as session:
-            user = await session.get(User, user_id)
-            if not user or user.current_topic_id is None:
-                return
-            dialogue_id, nav_msg_id = await _transition_to_main_db_locked(session, user)
+        async def _reset_tx(session: AsyncSession, user: User) -> tuple[int | None, int | None]:
+            if user.current_topic_id is None:
+                return None, None
+            await supersede_active_navigations_in_session(
+                session,
+                user_id,
+                reason="manual_reset_to_main",
+            )
+            return await _transition_to_main_in_session(session, user)
+
+        try:
+            dialogue_id, nav_msg_id = await run_user_transaction(async_session_maker, user_id, _reset_tx)
+        except ValueError:
+            return
 
     if dialogue_id is None:
         return
@@ -28195,22 +29201,15 @@ async def process_reset_topic_keep(callback: CallbackQuery, state: FSMContext, b
         expected_dialogue_id = data.get("reset_dialogue_id")
         expected_topic_id = data.get("reset_topic_id")
 
-        async with async_session_maker() as session:
-            user = await session.get(User, callback.from_user.id, options=[selectinload(User.current_topic)])
-            if not user or user.current_dialogue_id != expected_dialogue_id or user.current_topic_id != expected_topic_id:
-                await _consume_telegram_reset_state(state)
-                locale = await resolve_user_effective_locale(session, user or callback.from_user.id)
-                await callback.message.answer(
-                    translate(
-                        "ui.dialogue.state_changed",
-                        locale,
-                        fallback="Состояние диалога изменилось. Действие отменено.",
-                    )
-                )
-                return
-
-            await _consume_telegram_reset_state(state, clear_state=True)
-            await _invalidate_telegram_dialogue_runtime_state(callback.from_user.id)
+        async def _reset_keep_tx(session: AsyncSession, user: User):
+            if user.current_dialogue_id != expected_dialogue_id or user.current_topic_id != expected_topic_id:
+                loc = await resolve_user_effective_locale(session, user)
+                return None, loc
+            await supersede_active_navigations_in_session(
+                session,
+                user.id,
+                reason="manual_reset_topic_keep",
+            )
             ai_config = await session.get(AIConfig, 1)
             memory_mode = get_memory_mode(ai_config) if ai_config else MEMORY_MODE_RESET
             await _new_dialogue_update_state(
@@ -28221,52 +29220,79 @@ async def process_reset_topic_keep(callback: CallbackQuery, state: FSMContext, b
                 get_metadata_reset_mode(ai_config) if ai_config else "reset",
             )
 
-            topic = user.current_topic
-            topic_id = user.current_topic_id
-            dialogue_id = user.current_dialogue_id
-            topic_locale = await resolve_user_effective_locale(session, user)
-
-            nav_msg_id = None
-            if topic:
+            t_id = user.current_topic_id
+            t_obj = await session.get(Topic, t_id) if t_id is not None else None
+            d_id = user.current_dialogue_id
+            t_locale = await resolve_user_effective_locale(session, user)
+            t_text = "✅ Память очищена."
+            t_markup = None
+            t_mode = "Markdown"
+            n_msg_id = None
+            if t_obj:
                 localized_topic_name = translate(
-                    f"topic.{topic.id}.name",
-                    topic_locale,
-                    fallback=topic.name,
-                    source=topic.name,
+                    f"topic.{t_obj.id}.name",
+                    t_locale,
+                    fallback=t_obj.name,
+                    source=t_obj.name,
                 )
-                text_to_send = f"✅ Диалог в теме «{localized_topic_name}» перезапущен. Память очищена."
-                if translate(f"topic.{topic.id}.start_message", topic_locale, fallback=topic.start_message, source=topic.start_message or ""):
-                    text_to_send = translate(
-                        f"topic.{topic.id}.start_message",
-                        topic_locale,
-                        fallback=topic.start_message,
-                        source=topic.start_message,
+                t_text = f"✅ Диалог в теме «{localized_topic_name}» перезапущен. Память очищена."
+                if translate(f"topic.{t_obj.id}.start_message", t_locale, fallback=t_obj.start_message, source=t_obj.start_message or ""):
+                    t_text = translate(
+                        f"topic.{t_obj.id}.start_message",
+                        t_locale,
+                        fallback=t_obj.start_message,
+                        source=t_obj.start_message,
                     )
-                    topic_mode_html = "HTML"
+                    t_mode = "HTML"
 
-                if topic.start_button_payload and translate(f"topic.{topic.id}.start_button_text", topic_locale, fallback=topic.start_button_text, source=topic.start_button_text or ""):
-                    reply_markup = kb.action_button_keyboard(
+                if t_obj.start_button_payload and translate(f"topic.{t_obj.id}.start_button_text", t_locale, fallback=t_obj.start_button_text, source=t_obj.start_button_text or ""):
+                    t_markup = kb.action_button_keyboard(
                         translate(
-                            f"topic.{topic.id}.start_button_text",
-                            topic_locale,
-                            fallback=topic.start_button_text,
-                            source=topic.start_button_text,
+                            f"topic.{t_obj.id}.start_button_text",
+                            t_locale,
+                            fallback=t_obj.start_button_text,
+                            source=t_obj.start_button_text,
                         ),
                         "topic_action",
                     )
 
                 from system_events import build_topic_auto_start_system_message, record_navigation_system_event
-                synthetic_prompt = build_topic_auto_start_system_message(topic.name)
+                synthetic_prompt = build_topic_auto_start_system_message(t_obj.name)
                 nav_msg = await record_navigation_system_event(
                     session,
                     user_id=user.id,
-                    dialogue_id=dialogue_id,
-                    topic_id=topic_id,
+                    dialogue_id=d_id,
+                    topic_id=t_id,
                     text=synthetic_prompt,
                 )
-                nav_msg_id = nav_msg.id
+                n_msg_id = nav_msg.id
+            return (t_obj, t_id, d_id, t_locale, t_text, t_markup, t_mode, n_msg_id), t_locale
 
-            await session.commit()
+        try:
+            keep_payload, mismatch_loc = await run_user_transaction(
+                async_session_maker,
+                callback.from_user.id,
+                _reset_keep_tx,
+            )
+        except ValueError:
+            keep_payload = None
+            mismatch_loc = await _get_user_locale(callback.from_user.id)
+
+        if keep_payload is None:
+            await _consume_telegram_reset_state(state)
+            await callback.message.answer(
+                translate(
+                    "ui.dialogue.state_changed",
+                    mismatch_loc,
+                    fallback="Состояние диалога изменилось. Действие отменено.",
+                )
+            )
+            return
+
+        await _consume_telegram_reset_state(state, clear_state=True)
+        await _invalidate_telegram_dialogue_runtime_state(callback.from_user.id)
+        topic, topic_id, dialogue_id, topic_locale, text_to_send, reply_markup, topic_mode_html, nav_msg_id = keep_payload
+        locale = topic_locale
 
     try:
         await callback.message.delete()
@@ -28458,12 +29484,25 @@ async def process_reset_topic_to_main(callback: CallbackQuery, state: FSMContext
             expected_topic_id = data.get("reset_topic_id")
             await state.update_data(reset_token=None, reset_dialogue_id=None, reset_topic_id=None)
 
-            async with async_session_maker() as session:
-                user = await session.get(User, user_id)
-                if not user or user.current_topic_id is None or user.current_dialogue_id != expected_dialogue_id or user.current_topic_id != expected_topic_id:
-                    status = "scope_mismatch"
-                else:
-                    dialogue_id, nav_msg_id = await _transition_to_main_db_locked(session, user)
+            async def _reset_to_main_tx(session: AsyncSession, user: User) -> tuple[str, int | None, int | None]:
+                if user.current_topic_id is None or user.current_dialogue_id != expected_dialogue_id or user.current_topic_id != expected_topic_id:
+                    return "scope_mismatch", None, None
+                await supersede_active_navigations_in_session(
+                    session,
+                    user_id,
+                    reason="manual_reset_topic_to_main",
+                )
+                d_id, n_id = await _transition_to_main_in_session(session, user)
+                return "ok", d_id, n_id
+
+            try:
+                status, dialogue_id, nav_msg_id = await run_user_transaction(
+                    async_session_maker,
+                    user_id,
+                    _reset_to_main_tx,
+                )
+            except ValueError:
+                status = "scope_mismatch"
 
     if status == "stale_token":
         locale = await _get_user_locale(user_id)
@@ -29126,6 +30165,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
             directive=effective_switch_directive,
             auto_nav_chain=auto_nav_chain,
             suppress_empty_assistant=switch_extraction.had_switch_directive,
+            chat_id=message.chat.id,
         )
         if not commit_outcome.scope_current:
             logging.warning(
@@ -29133,7 +30173,7 @@ async def handle_photo_message(message: Message, state: FSMContext, bot: Bot):
                 user_id,
             )
             return
-        if commit_outcome.switch_action in ("switched_to_topic", "switched_to_main"):
+        if commit_outcome.pending_navigation is not None or commit_outcome.switch_action in ("intent_saved", "switched_to_topic", "switched_to_main"):
             await _complete_telegram_prepared_switch(
                 user_id=user_id,
                 chat_id=message.chat.id,

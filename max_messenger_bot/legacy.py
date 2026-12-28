@@ -22,6 +22,7 @@ from database import (  # noqa: E402
     MediaCollection,
     MediaLibrary,
     Message,
+    PendingTopicNavigation,
     PromoCode,
     RandomMessage,
     ReferralPaymentLog,

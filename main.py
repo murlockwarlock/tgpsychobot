@@ -168,6 +168,7 @@ def setup_scheduler(
         'interval',
         seconds=30,
         args=(bot,),
+        kwargs={"dispatcher": dispatcher},
         max_instances=1,
         coalesce=True,
         id="certificate_continuation_recovery",
@@ -311,6 +312,15 @@ async def on_startup(bot: Bot, dispatcher: Dispatcher):
         max_followup_client=max_followup_client,
         start=True,
     )
+    try:
+        await handlers.process_pending_telegram_certificate_continuations(
+            bot,
+            dispatcher=dispatcher,
+            grace_seconds=0.0,
+            startup=True,
+        )
+    except Exception as e:
+        logging.error("Error during initial Telegram pending operations recovery: %s", e)
 
     bg_task_factories = {
         'process_queue': lambda: process_queue(bot),
