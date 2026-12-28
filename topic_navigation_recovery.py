@@ -384,7 +384,10 @@ async def apply_navigation_intent_switch(
         await session.flush()
         return to_navigation_snapshot(row), applied.extra
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None, None
 
 
 async def renew_navigation_lease(
@@ -482,7 +485,10 @@ async def verify_navigation_entry_current(
             return None
         return to_navigation_snapshot(row)
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def enter_navigation_gate(
@@ -522,7 +528,10 @@ async def enter_navigation_gate(
         await session.flush()
         return to_navigation_snapshot(row)
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def mark_navigation_gate_prompt_sent(
@@ -545,7 +554,10 @@ async def mark_navigation_gate_prompt_sent(
         await session.flush()
         return True
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return False
 
 
 async def advance_awaiting_gate_kind_for_user(
@@ -589,7 +601,10 @@ async def advance_awaiting_gate_kind_for_user(
         await session.flush()
         return True
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return False
 
 
 async def claim_awaiting_gate_navigation_for_user(
@@ -638,7 +653,10 @@ async def claim_awaiting_gate_navigation_for_user(
         await session.flush()
         return to_navigation_snapshot(row)
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def begin_navigation_welcome_send(
@@ -676,7 +694,10 @@ async def begin_navigation_welcome_send(
         await session.flush()
         return to_navigation_snapshot(row)
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def complete_navigation_welcome_send(
@@ -721,7 +742,10 @@ async def complete_navigation_welcome_send(
         await session.flush()
         return to_navigation_snapshot(row)
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def mark_navigation_completed_without_kickoff(
@@ -751,7 +775,10 @@ async def mark_navigation_completed_without_kickoff(
         await session.flush()
         return True
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return False
 
 
 async def mark_navigation_failed(
@@ -779,7 +806,10 @@ async def mark_navigation_failed(
         await session.flush()
         return True
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return False
 
 
 async def stage_navigation_kickoff_queued(
@@ -824,7 +854,10 @@ async def stage_navigation_kickoff_queued(
         await session.flush()
         return to_navigation_snapshot(row)
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def claim_navigation_kickoff_running(
@@ -880,7 +913,10 @@ async def claim_navigation_kickoff_running(
         await session.flush()
         return to_navigation_snapshot(row)
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return None
 
 
 async def mark_navigation_kickoff_send_started(
@@ -947,7 +983,10 @@ async def mark_navigation_kickoff_send_started(
                 event_names_out.extend(apply_res.event_names)
         return True
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return False
 
 
 async def finalize_navigation_kickoff_completed(
@@ -975,7 +1014,10 @@ async def finalize_navigation_kickoff_completed(
             hook_res = await in_tx_hook(session, user)
         return True, hook_res
 
-    return await run_user_transaction(session_maker, user_id, _op)
+    try:
+        return await run_user_transaction(session_maker, user_id, _op)
+    except ValueError:
+        return False, None
 
 
 async def reconcile_stuck_pending_navigations(
