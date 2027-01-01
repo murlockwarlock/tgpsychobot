@@ -217,6 +217,8 @@ async def set_provider(client: MaxApiClient, chat_id: int, provider: str) -> Non
         config = await _ensure_session_config(session)
         config.provider = provider
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_settings(client, chat_id)
 
 
@@ -482,6 +484,8 @@ async def set_main_chat_model(client: MaxApiClient, chat_id: int, provider: str,
         field = MODEL_FIELDS.get(provider) or f"{provider.lower()}_model"
         setattr(config, field, normalized)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_main_chat(client, chat_id)
 
 
@@ -497,6 +501,8 @@ async def set_main_chat_provider(client: MaxApiClient, chat_id: int, provider: s
         if not getattr(config, field, None):
             setattr(config, field, get_default_model(provider, channel="chat"))
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_main_chat(client, chat_id)
 
 
@@ -514,6 +520,8 @@ async def toggle_image_generation_screen(client: MaxApiClient, chat_id: int) -> 
         config = await _ensure_session_config(session)
         config.allow_image_generation = not bool(config.allow_image_generation)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_image_generation(client, chat_id)
 
 
@@ -522,6 +530,8 @@ async def toggle_image_edit_screen(client: MaxApiClient, chat_id: int) -> None:
         config = await _ensure_session_config(session)
         config.allow_image_edit = not bool(config.allow_image_edit)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_image_edit(client, chat_id)
 
 
@@ -556,6 +566,8 @@ async def choose_capability_provider(client: MaxApiClient, chat_id: int, channel
                 config.image_edit_provider = "None"
                 config.image_edit_model = ""
             await session.commit()
+        from ai_incident_manager import reconcile_incidents_for_ai_config
+        await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
         if channel == "transcription":
             await show_audio(client, chat_id)
         else:
@@ -584,6 +596,8 @@ async def choose_capability_provider(client: MaxApiClient, chat_id: int, channel
             config.image_edit_provider = provider
             config.image_edit_model = model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_models(client, chat_id, provider) if channel == "chat" else await show_channel_models(
         client,
         chat_id,
@@ -653,6 +667,8 @@ async def set_channel_model(client: MaxApiClient, chat_id: int, channel: str, pr
             config.image_edit_provider = provider
             config.image_edit_model = normalized
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     if channel == "transcription":
         await show_audio(client, chat_id)
     elif channel == "vision":
@@ -1248,9 +1264,24 @@ async def save_key(client: MaxApiClient, states: StateStore, chat_id: int, user_
             return
     else:
         async with async_session_maker() as session:
-            config = await _ensure_session_config(session)
-            setattr(config, field, value)
-            await session.commit()
+            async with session.begin():
+                config = await _ensure_session_config(session)
+                old_b_url = (getattr(config, "kie_base_url", None) or "https://api.kie.ai") if field == "kie_base_url" else None
+                setattr(config, field, value)
+                if field == "kie_base_url" and getattr(config, "kie_api_key", None) and old_b_url != value:
+                    from ai_incident_manager import get_provider_account_fingerprint, handle_key_rotation
+                    kie_k = getattr(config, "kie_api_key", None)
+                    await handle_key_rotation(
+                        origin_instance_id=None,
+                        provider=PROVIDER_KIE,
+                        new_key=kie_k,
+                        base_url=value,
+                        old_credential_scope=get_provider_account_fingerprint(kie_k, old_b_url),
+                        session=session,
+                    )
+        if field == "kie_transcription_model":
+            from ai_incident_manager import reconcile_incidents_for_ai_config
+            await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     model_settings = bool(data.get("model_settings"))
     await states.clear(user_id)
     if model_settings:
@@ -1332,6 +1363,8 @@ async def set_model(client: MaxApiClient, chat_id: int, provider: str, model_nam
         config = await _ensure_session_config(session)
         setattr(config, field, normalized_model)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_provider_settings(client, chat_id, provider)
 
 
@@ -1375,6 +1408,8 @@ async def set_vision_model(
         config.vision_provider = intended_provider
         config.vision_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_vision(client, chat_id)
 
 
@@ -1572,6 +1607,8 @@ async def set_image_generation_model(
         config.image_generation_provider = intended_provider
         config.image_generation_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_image_generation(client, chat_id)
 
 
@@ -1612,6 +1649,8 @@ async def set_image_edit_model(
         config.image_edit_provider = intended_provider
         config.image_edit_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_image_edit(client, chat_id)
 
 
@@ -1670,6 +1709,8 @@ async def toggle_fallback(client: MaxApiClient, chat_id: int) -> None:
             return
         config.allow_fallback = not bool(config.allow_fallback)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_fallback_screen(client, chat_id)
 
 
@@ -1701,6 +1742,8 @@ async def set_fallback_provider(client: MaxApiClient, chat_id: int, provider: st
         config.fallback_provider = provider
         config.fallback_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     if provider == PROVIDER_PERPLEXITY:
         await show_fallback_model(client, chat_id)
         return
@@ -1726,6 +1769,8 @@ async def save_fallback_model(client: MaxApiClient, chat_id: int, provider: str,
         config.fallback_provider = provider
         config.fallback_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_fallback_screen(client, chat_id)
 
 
@@ -1796,6 +1841,8 @@ async def toggle_vision_fallback(client: MaxApiClient, chat_id: int) -> None:
             return
         config.allow_vision_fallback = not bool(config.allow_vision_fallback)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_vision_fallback_screen(client, chat_id)
 
 
@@ -1846,6 +1893,8 @@ async def set_vision_fallback_provider(client: MaxApiClient, chat_id: int, provi
         config.vision_fallback_model = normalized_model
         await session.commit()
         current_model = config.vision_fallback_model
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     models = list(get_selectable_models(provider, channel="vision_fallback"))
     rows = [[callback_button(f"{'✅ ' if m == current_model else ''}{m}", f"admin_ai_save_vision_fallback_{provider}_{m}")] for m in models]
     rows.append([callback_button("◀️ Назад", "admin_ai_vision_fallback")])
@@ -1868,6 +1917,8 @@ async def save_vision_fallback_model(client: MaxApiClient, chat_id: int, provide
         config.vision_fallback_provider = provider
         config.vision_fallback_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_vision_fallback_screen(client, chat_id)
 
 
@@ -1891,6 +1942,8 @@ async def toggle_audio_fallback(client: MaxApiClient, chat_id: int) -> None:
             return
         config.allow_transcription_fallback = not bool(config.allow_transcription_fallback)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_audio_fallback_screen(client, chat_id)
 
 
@@ -1975,6 +2028,8 @@ async def set_audio_fallback_provider(client: MaxApiClient, chat_id: int, provid
         config.transcription_fallback_provider = provider
         config.transcription_fallback_model = next_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     models_hint = format_audio_models_hint_html(provider, channel="transcription_fallback")
     await client.send_message(
         chat_id=chat_id,
@@ -1995,6 +2050,8 @@ async def save_audio_fallback_model(client: MaxApiClient, chat_id: int, provider
         config.transcription_fallback_provider = provider
         config.transcription_fallback_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await show_audio_fallback_screen(client, chat_id)
 
 

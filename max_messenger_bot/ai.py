@@ -2002,12 +2002,17 @@ async def get_ai_response(
             primary_succeeded = True
             log.info("AI response generated user_id=%s provider=%s topic_id=%s", user_id, actual_provider, active_topic_id)
             try:
-                from ai_incident_manager import get_provider_account_fingerprint, record_ai_operation_success
+                from ai_incident_manager import (
+                    get_provider_account_fingerprint,
+                    get_provider_api_key,
+                    record_ai_operation_success,
+                )
+                prim_api_k = get_provider_api_key(ai_config, actual_provider)
                 b_url = _get_kie_base_url(ai_config) if actual_provider.upper() == "KIE" else None
                 await record_ai_operation_success(
                     None,
                     actual_provider,
-                    get_provider_account_fingerprint(api_key, b_url),
+                    get_provider_account_fingerprint(prim_api_k, b_url),
                     "chat",
                     actual_model,
                     attempt_started_at=primary_started_at,
@@ -2295,6 +2300,7 @@ async def get_ai_response(
                 service_err.ai_log_ids = ai_log_ids
                 service_err.ai_log_id = fb_log_id or primary_log_id
                 service_err.request_group_id = request_group_id
+                service_err.ai_incident_recorded = True
                 raise service_err from primary_err
 
             elif allow_fallback and fb_provider and fb_model:
@@ -2418,6 +2424,7 @@ async def get_ai_response(
                     service_err.ai_log_ids = ai_log_ids
                     service_err.ai_log_id = fb_log_id or primary_log_id
                     service_err.request_group_id = request_group_id
+                    service_err.ai_incident_recorded = True
                     raise service_err from primary_err
 
                 log.warning("Primary provider '%s' failed (%s), falling back to '%s'", ai_config.provider, primary_err, fb_provider)
@@ -2986,6 +2993,7 @@ async def get_ai_response(
                     service_err.ai_log_id = fb_log_id or primary_log_id
                     service_err.request_group_id = request_group_id
                     service_err.classification = getattr(fb_err, "classification", fb_err_meta["error_classification"])
+                    service_err.ai_incident_recorded = True
                     raise service_err from fb_err
 
             if not fallback_succeeded:
@@ -3013,12 +3021,14 @@ async def get_ai_response(
                     primary_err.ai_log_ids = ai_log_ids
                     primary_err.ai_log_id = primary_log_id
                     primary_err.request_group_id = request_group_id
+                    primary_err.ai_incident_recorded = True
                     raise
                 log.exception("Unexpected AI request failure user_id=%s provider=%s topic_id=%s", user_id, ai_config.provider, user.current_topic_id)
                 service_err = AIServiceError(f"Ошибка при обращении к AI-провайдеру: {primary_err}")
                 service_err.ai_log_ids = ai_log_ids
                 service_err.ai_log_id = primary_log_id
                 service_err.request_group_id = request_group_id
+                service_err.ai_incident_recorded = True
                 raise service_err from primary_err
 
         has_media_template = bool(re.search(r'\bRENDER_IMG_MEDIA\b', visible_text, re.I))
@@ -5260,6 +5270,7 @@ async def analyze_image(
             final_exc = AIServiceError("Анализ изображения не удался")
 
         attach_error_metadata(final_exc, classification=last_cls, stage="vision_orchestrator")
+        final_exc.ai_incident_recorded = True
         if execution_context is not None:
             final_exc.admin_alert_handled = True
         raise final_exc
