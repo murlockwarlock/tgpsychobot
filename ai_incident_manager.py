@@ -84,6 +84,157 @@ AI_INCIDENT_BACKOFF_DELAYS: tuple[timedelta, ...] = (
     timedelta(hours=1),
 )
 
+CANONICAL_INCIDENT_OPERATIONS: frozenset[str] = frozenset({
+    "chat",
+    "vision",
+    "transcription",
+    "image_generation",
+    "image_edit",
+    "account",
+})
+
+_STAGE_TO_INCIDENT_OPERATION: dict[str, str] = {
+    "chat": "chat",
+    "process_buffered_messages": "chat",
+    "process_buffered_messages_unexpected": "chat",
+    "process_user_prompt": "chat",
+    "process_user_prompt_balance": "chat",
+    "process_user_prompt_unexpected": "chat",
+    "followup": "chat",
+    "card_interpretation": "chat",
+    "buffered_card_interpretation": "chat",
+    "message_card_interpretation": "chat",
+    "ai_provider_fallback": "chat",
+    "vision": "vision",
+    "vision_orchestrator": "vision",
+    "photo_handler": "vision",
+    "photo_handler_unexpected": "vision",
+    "transcription": "transcription",
+    "voice_transcription": "transcription",
+    "voice_transcription_balance": "transcription",
+    "voice_handler_unexpected": "transcription",
+    "image_generation": "image_generation",
+    "generate_image": "image_generation",
+    "image_edit": "image_edit",
+    "edit_image": "image_edit",
+    "account": "account",
+    "check_credit_balance": "account",
+}
+
+KNOWN_AI_INCIDENT_PROVIDERS: frozenset[str] = frozenset({
+    "DEEPSEEK",
+    "OPENAI",
+    "OPENROUTER",
+    "GEMINI",
+    "GOOGLE",
+    "CLAUDE",
+    "ANTHROPIC",
+    "KIE",
+    "PERPLEXITY",
+    "DEEPGRAM",
+    "YANDEX",
+    "GROQ",
+})
+
+ACCOUNT_SCOPED_INCIDENT_TYPES: frozenset[str] = frozenset({
+    "insufficient_balance_quota",
+    "auth",
+    "permission",
+    "forbidden_geo",
+})
+
+_NON_CREDENTIAL_SUPERSEDE_CODES: tuple[str, ...] = (
+    "superseded_by_config_change",
+    "superseded_invalid_scope",
+)
+
+
+async def _archive_conflicting_superseded_incident(
+    sess: AsyncSession,
+    inc: AIProviderIncidentModel,
+) -> None:
+    """Demote any older `status='superseded'` row with the same 6-tuple to `superseded_history`
+    so `uq_superseded_ai_incident` never fails on repeated config switches or A->B->A->B key rotations,
+    while preserving 100% of historical rows and notification foreign keys.
+    """
+    await sess.execute(
+        update(AIProviderIncidentModel)
+        .where(
+            AIProviderIncidentModel.id != inc.id,
+            AIProviderIncidentModel.origin_instance_id == inc.origin_instance_id,
+            AIProviderIncidentModel.provider == inc.provider,
+            AIProviderIncidentModel.credential_scope == inc.credential_scope,
+            AIProviderIncidentModel.operation == inc.operation,
+            AIProviderIncidentModel.model_scope == inc.model_scope,
+            AIProviderIncidentModel.incident_type == inc.incident_type,
+            AIProviderIncidentModel.status == "superseded",
+        )
+        .values(status="superseded_history")
+    )
+    await sess.flush()
+
+
+def normalize_incident_operation(operation: str | None) -> str | None:
+    """Map an AI operation or handler stage to a canonical incident operation, or None if non-AI."""
+    if not operation:
+        return None
+    return _STAGE_TO_INCIDENT_OPERATION.get(str(operation).strip().lower())
+
+
+def is_valid_ai_incident_provider(provider: str | None) -> bool:
+    """Return True strictly for real supported AI providers (never UNKNOWN/None/payment gateways)."""
+    if not provider:
+        return False
+    return str(provider).strip().upper() in KNOWN_AI_INCIDENT_PROVIDERS
+
+
+_UNRESOLVED_PROVIDER_PLACEHOLDERS: frozenset[str] = frozenset({
+    "",
+    "UNKNOWN",
+    "NONE",
+    "NULL",
+    "UNCONFIGURED",
+    "—",
+    "-",
+})
+
+
+def normalize_incident_provider(
+    provider: str | None,
+    *,
+    fallback_from_error: Any = None,
+) -> str | None:
+    """Resolve and validate a canonical uppercase AI provider token, returning None if unresolved.
+
+    If `provider` is explicitly given and is not a placeholder (`UNKNOWN`, `None`, etc.),
+    validates strictly that explicit token (so non-AI providers like `YooKassa` return None
+    instead of falling through to `__cause__`). Only inspects `fallback_from_error` when
+    `provider` is omitted or a placeholder.
+    """
+    if provider is not None:
+        explicit_norm = str(provider).strip().upper()
+        if explicit_norm not in _UNRESOLVED_PROVIDER_PLACEHOLDERS:
+            return explicit_norm if explicit_norm in KNOWN_AI_INCIDENT_PROVIDERS else None
+
+    if fallback_from_error is None:
+        return None
+
+    candidates: list[Any] = [
+        getattr(fallback_from_error, "provider", None),
+        getattr(getattr(fallback_from_error, "failure", None), "provider", None),
+    ]
+    cause = getattr(fallback_from_error, "__cause__", None)
+    if cause is not None:
+        candidates.append(getattr(cause, "provider", None))
+        candidates.append(getattr(getattr(cause, "failure", None), "provider", None))
+    for cand in candidates:
+        if not cand:
+            continue
+        norm = str(cand).strip().upper()
+        if norm in KNOWN_AI_INCIDENT_PROVIDERS:
+            return norm
+    return None
+
 
 def get_ai_incident_outbox_backoff(attempts: int) -> timedelta:
     """
@@ -124,7 +275,13 @@ def sanitize_technical_code(
     # Check if code has low-credit pattern "balance_X.XX_below_Y.YY"
     if re.match(r"^balance_\d+(\.\d+)?_below_\d+(\.\d+)?$", s):
         return s
-    if s in ("superseded_by_key_rotation", "recovered", "persisting"):
+    if s in (
+        "superseded_by_key_rotation",
+        "superseded_by_config_change",
+        "superseded_invalid_scope",
+        "recovered",
+        "persisting",
+    ):
         return s
     # Fallback to valid canonical classification if available
     if classification:
@@ -144,37 +301,172 @@ def get_provider_account_fingerprint(api_key: str | None, base_url: str | None =
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
+def _provider_alias_set(provider: str | None) -> set[str]:
+    p_norm = str(provider or "").strip().lower()
+    if not p_norm or p_norm in ("none", "null", "unknown", "unconfigured"):
+        return set()
+    aliases = {
+        "claude": {"claude", "anthropic"},
+        "anthropic": {"claude", "anthropic"},
+        "gemini": {"gemini", "google"},
+        "google": {"gemini", "google"},
+    }
+    return set(aliases.get(p_norm, {p_norm}))
+
+
+def _clean_configured_provider(raw_provider: Any) -> str | None:
+    if raw_provider is None:
+        return None
+    s = str(raw_provider).strip()
+    if not s or s.lower() in ("none", "null", "unknown", "unconfigured"):
+        return None
+    return s
+
+
 def get_provider_api_key(config: Any, provider: str) -> str | None:
     """Safely extract configured API key for a provider from AIConfig."""
-    if not config:
+    if not config or not provider:
         return None
     p_norm = provider.strip().lower()
     if p_norm in ("claude", "anthropic"):
         return getattr(config, "claude_api_key", None)
+    if p_norm in ("gemini", "google"):
+        return getattr(config, "gemini_api_key", None)
     return getattr(config, f"{p_norm}_api_key", None)
 
 
 def is_provider_active_for_bot(config: Any, provider: str) -> bool:
-    """Check if the given provider is actively used in any role in AIConfig."""
-    if not config:
+    """Check if the given provider is actively used in any enabled role in AIConfig."""
+    if not config or not provider:
         return False
-    p_norm = provider.strip().lower()
+    match_set = _provider_alias_set(provider)
+    if not match_set:
+        return False
     active_roles = [
-        getattr(config, "provider", None),
-        getattr(config, "fallback_provider", None),
-        getattr(config, "vision_provider", None),
-        getattr(config, "vision_fallback_provider", None),
-        getattr(config, "transcription_provider", None),
-        getattr(config, "transcription_fallback_provider", None) if getattr(config, "allow_transcription_fallback", False) else None,
-        getattr(config, "image_generation_provider", None),
-        getattr(config, "image_edit_provider", None),
+        _clean_configured_provider(getattr(config, "provider", None)),
+        _clean_configured_provider(getattr(config, "fallback_provider", None))
+        if bool(getattr(config, "allow_fallback", False))
+        else None,
+        _clean_configured_provider(getattr(config, "vision_provider", None)),
+        _clean_configured_provider(getattr(config, "vision_fallback_provider", None))
+        if bool(getattr(config, "allow_vision_fallback", False))
+        else None,
+        _clean_configured_provider(getattr(config, "transcription_provider", None)),
+        _clean_configured_provider(getattr(config, "transcription_fallback_provider", None))
+        if bool(getattr(config, "allow_transcription_fallback", False))
+        else None,
+        _clean_configured_provider(getattr(config, "image_generation_provider", None)),
+        _clean_configured_provider(getattr(config, "image_edit_provider", None)),
     ]
-    aliases = {
-        "claude": {"claude", "anthropic"},
-        "anthropic": {"claude", "anthropic"},
-    }
-    match_set = aliases.get(p_norm, {p_norm})
     return any(str(role).strip().lower() in match_set for role in active_roles if role)
+
+
+def is_incident_scope_configured_in_ai_config(
+    config: Any,
+    provider: str | None,
+    operation: str | None,
+    model_scope: str | None = "*",
+) -> bool:
+    """Return True iff `(provider, operation, model_scope)` corresponds to an active configured role on `AIConfig`."""
+    if not config or not is_valid_ai_incident_provider(provider):
+        return False
+    op_norm = normalize_incident_operation(operation)
+    if op_norm is None:
+        return False
+    if op_norm == "account":
+        return is_provider_active_for_bot(config, str(provider))
+
+    target_aliases = _provider_alias_set(provider)
+    if not target_aliases:
+        return False
+
+    def _chat_model_for(prov_str: str) -> str | None:
+        p_low = prov_str.strip().lower()
+        col = (
+            "claude_model"
+            if p_low in ("claude", "anthropic")
+            else ("gemini_model" if p_low in ("gemini", "google") else f"{p_low}_model")
+        )
+        m_val = getattr(config, col, None)
+        if not m_val:
+            try:
+                from provider_models import get_default_model
+
+                m_val = get_default_model(prov_str, channel="chat")
+            except Exception:
+                m_val = None
+        return str(m_val).strip() if m_val else None
+
+    def _stt_model_for(prov_str: str) -> str | None:
+        try:
+            from audio_transcription import (
+                normalize_transcription_provider,
+                resolve_configured_transcription_model,
+            )
+
+            canon_p = normalize_transcription_provider(prov_str)
+            if canon_p:
+                m_val = resolve_configured_transcription_model(config, canon_p)
+                if m_val:
+                    return str(m_val).strip()
+        except Exception:
+            pass
+        p_low = prov_str.strip().lower()
+        for attr in (f"{p_low}_transcription_model", f"{p_low}_model"):
+            val = getattr(config, attr, None)
+            if val:
+                return str(val).strip()
+        return None
+
+    active_pairs: list[tuple[str, str | None]] = []
+    if op_norm == "chat":
+        p_main = _clean_configured_provider(getattr(config, "provider", None))
+        if p_main:
+            active_pairs.append((p_main, _chat_model_for(p_main)))
+        if bool(getattr(config, "allow_fallback", False)):
+            p_fb = _clean_configured_provider(getattr(config, "fallback_provider", None))
+            if p_fb:
+                fb_m = getattr(config, "fallback_model", None)
+                active_pairs.append((p_fb, str(fb_m).strip() if fb_m else None))
+    elif op_norm == "vision":
+        p_vis = _clean_configured_provider(getattr(config, "vision_provider", None))
+        if p_vis:
+            vis_m = getattr(config, "vision_model", None)
+            active_pairs.append((p_vis, str(vis_m).strip() if vis_m else None))
+        if bool(getattr(config, "allow_vision_fallback", False)):
+            p_vfb = _clean_configured_provider(getattr(config, "vision_fallback_provider", None))
+            if p_vfb:
+                vfb_m = getattr(config, "vision_fallback_model", None)
+                active_pairs.append((p_vfb, str(vfb_m).strip() if vfb_m else None))
+    elif op_norm == "transcription":
+        p_stt = _clean_configured_provider(getattr(config, "transcription_provider", None))
+        if p_stt:
+            active_pairs.append((p_stt, _stt_model_for(p_stt)))
+        if bool(getattr(config, "allow_transcription_fallback", False)):
+            p_sfb = _clean_configured_provider(getattr(config, "transcription_fallback_provider", None))
+            if p_sfb:
+                sfb_m = getattr(config, "transcription_fallback_model", None)
+                active_pairs.append((p_sfb, str(sfb_m).strip() if sfb_m else None))
+    elif op_norm == "image_generation":
+        if bool(getattr(config, "allow_image_generation", False)):
+            p_ig = _clean_configured_provider(getattr(config, "image_generation_provider", None))
+            if p_ig:
+                ig_m = getattr(config, "image_generation_model", None)
+                active_pairs.append((p_ig, str(ig_m).strip() if ig_m else None))
+    elif op_norm == "image_edit":
+        if bool(getattr(config, "allow_image_edit", False)):
+            p_ie = _clean_configured_provider(getattr(config, "image_edit_provider", None))
+            if p_ie:
+                ie_m = getattr(config, "image_edit_model", None)
+                active_pairs.append((p_ie, str(ie_m).strip() if ie_m else None))
+
+    mod_norm = str(model_scope or "*").strip()
+    for role_prov, role_model in active_pairs:
+        if role_prov.strip().lower() not in target_aliases:
+            continue
+        if mod_norm in ("", "*") or not role_model or role_model == mod_norm:
+            return True
+    return False
 
 
 def _parse_balance_detail_code(detail_code: str | None) -> tuple[str | None, str | None]:
@@ -483,6 +775,8 @@ async def record_ai_provider_failure(
     session_maker: Any = None,
     enqueue_notification: bool = True,
     attempt_started_at: datetime | None = None,
+    *,
+    allow_transient_carrier: bool = False,
 ) -> AIProviderIncidentModel | None:
     """
     Record an AI provider failure, opening or updating an active incident and enqueuing outbox events.
@@ -502,6 +796,7 @@ async def record_ai_provider_failure(
             session_maker=session_maker,
             enqueue_notification=enqueue_notification,
             attempt_started_at=attempt_started_at,
+            allow_transient_carrier=allow_transient_carrier,
         )
     except Exception as exc:
         logger.error("[AI Incident] Unexpected error recording failure for %s: %s", provider, exc, exc_info=True)
@@ -521,6 +816,8 @@ async def _record_ai_provider_failure_impl(
     session_maker: Any = None,
     enqueue_notification: bool = True,
     attempt_started_at: datetime | None = None,
+    *,
+    allow_transient_carrier: bool = False,
 ) -> AIProviderIncidentModel | None:
     current_inst = detect_current_instance()
     if not current_inst:
@@ -597,8 +894,26 @@ async def _record_ai_provider_failure_impl(
         else normalize_exception(error, provider=provider, operation=operation)
     )
 
-    prov_norm = (provider or failure.provider or "unknown").strip().upper()
-    op_norm = (operation or failure.operation or "chat").strip().lower()
+    prov_norm = normalize_incident_provider(provider, fallback_from_error=error)
+    if prov_norm is None and (provider is None or str(provider).strip().upper() in _UNRESOLVED_PROVIDER_PLACEHOLDERS):
+        prov_norm = normalize_incident_provider(getattr(failure, "provider", None))
+    op_norm = normalize_incident_operation(operation)
+    if op_norm is None and (operation is None or not str(operation).strip()):
+        op_norm = normalize_incident_operation(getattr(failure, "operation", None))
+    force_transient_carrier = False
+    if prov_norm is None or op_norm is None:
+        if not allow_transient_carrier:
+            logger.warning(
+                "[AI Incident] Refusing to persist incident with unresolved/non-canonical scope: provider=%r operation=%r",
+                provider,
+                operation,
+            )
+            return None
+        # Strictly non-active carrier row for one-off terminal outbox alerts: never 'active', never repeated.
+        force_transient_carrier = True
+        prov_norm = prov_norm or "UNKNOWN"
+        op_norm = op_norm or "chat"
+        enqueue_notification = False
     mod_norm = str(model or "*").strip()
     evidence_tier = (
         "CONFIRMED_STRUCTURED"
@@ -668,6 +983,10 @@ async def _record_ai_provider_failure_impl(
                 AIProviderIncidentModel.credential_scope == credential_scope,
                 AIProviderIncidentModel.status == "superseded",
                 or_(
+                    AIProviderIncidentModel.detail_code.is_(None),
+                    AIProviderIncidentModel.detail_code.notin_(_NON_CREDENTIAL_SUPERSEDE_CODES),
+                ),
+                or_(
                     AIProviderIncidentModel.origin_instance_id == origin_instance_id,
                     AIProviderIncidentModel.companion_instance_id == origin_instance_id,
                 ),
@@ -712,7 +1031,10 @@ async def _record_ai_provider_failure_impl(
                     )
 
         is_operator_incident = bool(failure.operator_action_required) and evidence_tier == "CONFIRMED_STRUCTURED"
-        if is_retired:
+        if force_transient_carrier:
+            target_status = "transient"
+            enqueue_notification = False
+        elif is_retired:
             target_status = "superseded"
             enqueue_notification = False
         elif is_operator_incident:
@@ -836,6 +1158,10 @@ async def _record_ai_provider_failure_impl(
                         pass  # Deduplicated by UNIQUE(incident_id, event_type, cycle_index, recipient_id)
 
         await session.commit()
+        try:
+            setattr(error, "ai_incident_recorded", True)
+        except Exception:
+            pass
         return incident
 
 
@@ -910,7 +1236,7 @@ async def _record_ai_operation_success_impl(
     authorized_instance_id = companion_def["pm2_name"] if companion_def else origin_instance_id
 
     prov_norm = provider.strip().upper()
-    op_norm = operation.strip().lower()
+    op_norm = normalize_incident_operation(operation) or operation.strip().lower()
     mod_norm = str(model or "*").strip()
 
     sm = session_maker or async_session_maker
@@ -928,6 +1254,10 @@ async def _record_ai_operation_success_impl(
                     AIProviderIncidentModel.provider == prov_norm,
                     AIProviderIncidentModel.credential_scope == credential_scope,
                     AIProviderIncidentModel.status == "superseded",
+                    or_(
+                        AIProviderIncidentModel.detail_code.is_(None),
+                        AIProviderIncidentModel.detail_code.notin_(_NON_CREDENTIAL_SUPERSEDE_CODES),
+                    ),
                     or_(
                         AIProviderIncidentModel.origin_instance_id == origin_instance_id,
                         AIProviderIncidentModel.companion_instance_id == origin_instance_id,
@@ -948,7 +1278,8 @@ async def _record_ai_operation_success_impl(
                     )
                     return False
 
-        # Match active incidents for this exact resource scope
+        # Match active incidents for this exact resource scope, plus account-wide balance/auth incidents
+        # across models of the exact same (origin_instance_id, provider, credential_scope, operation).
         stmt = select(AIProviderIncidentModel).where(
             AIProviderIncidentModel.origin_instance_id == origin_instance_id,
             AIProviderIncidentModel.provider == prov_norm,
@@ -957,6 +1288,10 @@ async def _record_ai_operation_success_impl(
             or_(
                 AIProviderIncidentModel.model_scope == "*",
                 AIProviderIncidentModel.model_scope == mod_norm,
+                and_(
+                    AIProviderIncidentModel.credential_scope != "unconfigured",
+                    AIProviderIncidentModel.incident_type.in_(ACCOUNT_SCOPED_INCIDENT_TYPES),
+                ),
             ),
             AIProviderIncidentModel.status == "active",
         )
@@ -989,7 +1324,16 @@ async def _record_ai_operation_success_impl(
             else ()
         )
 
-        for inc in filtered_incidents:
+        # Order so the exact model_scope (or wildcard '*') emits the primary recovery notice first,
+        # and deduplicate recovery notifications when multiple models of the same credential+operation
+        # recover together from an account-scoped failure (e.g. primary + fallback on same DeepSeek key).
+        ordered_incidents = sorted(
+            filtered_incidents,
+            key=lambda item: (0 if item.model_scope == mod_norm else (1 if item.model_scope == "*" else 2), item.id),
+        )
+        notified_recovery_groups: set[tuple[str, str]] = set()
+
+        for inc in ordered_incidents:
             inc.status = "resolved"
             inc.resolved_at = now
             resolved_any = True
@@ -1008,8 +1352,14 @@ async def _record_ai_operation_success_impl(
                 )
             )
 
+            group_key = (str(inc.origin_instance_id or ""), str(inc.incident_type or ""))
+            should_emit_notice = True
+            if inc.incident_type in ACCOUNT_SCOPED_INCIDENT_TYPES and group_key in notified_recovery_groups:
+                should_emit_notice = False
+            notified_recovery_groups.add(group_key)
+
             # Enqueue single recovery notification per admin
-            if admin_ids:
+            if admin_ids and should_emit_notice:
                 msg_text = _format_incident_message_text(
                     provider=prov_norm,
                     operation=op_norm,
@@ -1217,6 +1567,7 @@ async def _handle_key_rotation_impl(
 
         active_old = (await sess.execute(stmt)).scalars().all()
         for inc in active_old:
+            await _archive_conflicting_superseded_incident(sess, inc)
             inc.status = "superseded"
             inc.resolved_at = now
             superseded_count += 1
@@ -1761,6 +2112,121 @@ async def enqueue_terminal_ai_failure_notification(
     )
 
 
+async def reconcile_incidents_for_ai_config(
+    origin_instance_id: str | None = None,
+    session_maker: Any = None,
+    session: AsyncSession | None = None,
+) -> int:
+    """Supersede active incidents whose (provider, operation, model_scope) was deactivated in AIConfig.
+
+    Invoked explicitly when an admin updates AI provider/model/fallback settings in Admin UI so that
+    switching away from a broken provider or broken model immediately retires orphaned active incidents
+    and cancels pending reminders without emitting false recovery notices.
+    """
+    try:
+        current_inst = detect_current_instance()
+        if not origin_instance_id:
+            if not current_inst:
+                return 0
+            source_def = current_inst
+        else:
+            source_def = get_instance_by_pm2_name(origin_instance_id)
+            if not source_def:
+                return 0
+            if current_inst:
+                is_same = (
+                    source_def.get("pm2_name") == current_inst.get("pm2_name")
+                    or source_def.get("bot_instance_id") == current_inst.get("bot_instance_id")
+                )
+                is_companion = (
+                    source_def.get("companion_instance") in (current_inst.get("pm2_name"), current_inst.get("bot_instance_id"))
+                    or current_inst.get("companion_instance") in (source_def.get("pm2_name"), source_def.get("bot_instance_id"))
+                )
+                if not (is_same or is_companion):
+                    return 0
+            else:
+                return 0
+
+        companion_def = resolve_companion_telegram_instance(source_def) if source_def else None
+        origin_names = {source_def.get("pm2_name"), source_def.get("bot_instance_id")}
+        if companion_def:
+            origin_names.update({companion_def.get("pm2_name"), companion_def.get("bot_instance_id")})
+        origin_names.discard(None)
+        if not origin_names:
+            return 0
+
+        sm = session_maker or async_session_maker
+        now = datetime.utcnow()
+
+        async def _run_reconcile(sess: AsyncSession) -> int:
+            from database import AIConfig
+
+            ai_cfg = await sess.get(AIConfig, 1)
+            if ai_cfg is None:
+                return 0
+
+            stmt = select(AIProviderIncidentModel).where(
+                AIProviderIncidentModel.status == "active",
+                or_(
+                    AIProviderIncidentModel.origin_instance_id.in_(origin_names),
+                    AIProviderIncidentModel.companion_instance_id.in_(origin_names),
+                ),
+            )
+            active_rows = (await sess.execute(stmt)).scalars().all()
+            superseded_count = 0
+            for inc in active_rows:
+                still_configured = is_incident_scope_configured_in_ai_config(
+                    ai_cfg,
+                    inc.provider,
+                    inc.operation,
+                    inc.model_scope,
+                )
+                if still_configured:
+                    continue
+                await _archive_conflicting_superseded_incident(sess, inc)
+                inc.status = "superseded"
+                inc.resolved_at = now
+                inc.detail_code = sanitize_technical_code(
+                    "superseded_by_config_change",
+                    classification=inc.incident_type,
+                )
+                superseded_count += 1
+                await sess.execute(
+                    update(AIIncidentNotificationModel)
+                    .where(
+                        AIIncidentNotificationModel.incident_id == inc.id,
+                        AIIncidentNotificationModel.status.in_(["pending", "processing"]),
+                    )
+                    .values(
+                        status="cancelled",
+                        last_error="superseded_by_config_change",
+                        updated_at=now,
+                    )
+                )
+            if superseded_count and ai_cfg is not None:
+                stmt_kie_warn = select(AIProviderIncidentModel).where(
+                    AIProviderIncidentModel.provider == "KIE",
+                    AIProviderIncidentModel.incident_type == "low_credit_warning",
+                    AIProviderIncidentModel.status == "active",
+                    or_(
+                        AIProviderIncidentModel.origin_instance_id.in_(origin_names),
+                        AIProviderIncidentModel.companion_instance_id.in_(origin_names),
+                    ),
+                )
+                if (await sess.scalar(stmt_kie_warn)) is None and getattr(ai_cfg, "kie_credit_alert_sent", False):
+                    ai_cfg.kie_credit_alert_sent = False
+            return superseded_count
+
+        if session is not None:
+            return await _run_reconcile(session)
+        async with sm() as sess:
+            async with sess.begin():
+                return await _run_reconcile(sess)
+    except Exception as exc:
+        logger.warning("[AI Incident] Failed to reconcile incidents on AIConfig update: %s", exc)
+        return 0
+
+
 async def check_incident_repeat_reminders(
     bot: Bot | None = None,
     repeat_interval_seconds: int = DEFAULT_REPEAT_ALERT_SECONDS,
@@ -1795,16 +2261,62 @@ async def check_incident_repeat_reminders(
             if not stale_incidents:
                 return 0
 
+            valid_stale_incidents: list[AIProviderIncidentModel] = []
+            invalid_superseded = False
+            for inc in stale_incidents:
+                if (
+                    not is_valid_ai_incident_provider(inc.provider)
+                    or inc.operation not in CANONICAL_INCIDENT_OPERATIONS
+                ):
+                    await _archive_conflicting_superseded_incident(session, inc)
+                    sup_res = await session.execute(
+                        update(AIProviderIncidentModel)
+                        .where(
+                            AIProviderIncidentModel.id == inc.id,
+                            AIProviderIncidentModel.status == "active",
+                        )
+                        .values(
+                            status="superseded",
+                            resolved_at=now,
+                            detail_code="superseded_invalid_scope",
+                        )
+                    )
+                    if (sup_res.rowcount or 0) > 0:
+                        invalid_superseded = True
+                        await session.execute(
+                            update(AIIncidentNotificationModel)
+                            .where(
+                                AIIncidentNotificationModel.incident_id == inc.id,
+                                AIIncidentNotificationModel.status.in_(["pending", "processing"]),
+                            )
+                            .values(
+                                status="cancelled",
+                                last_error="superseded_invalid_scope",
+                                updated_at=now,
+                            )
+                        )
+                    continue
+                valid_stale_incidents.append(inc)
+
+            if not valid_stale_incidents:
+                if invalid_superseded:
+                    await session.commit()
+                return 0
+
             companion_def = resolve_companion_telegram_instance(current_inst)
             if not companion_def:
+                if invalid_superseded:
+                    await session.commit()
                 return 0
             admin_ids = await resolve_target_admin_ids(companion_def, current_instance=current_inst, session=session)
             if not admin_ids:
+                if invalid_superseded:
+                    await session.commit()
                 return 0
 
             authorized_instance_id = companion_def["pm2_name"]
 
-            for inc in stale_incidents:
+            for inc in valid_stale_incidents:
                 old_cycle = inc.reminder_cycle
                 new_cycle = old_cycle + 1
 

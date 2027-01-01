@@ -3181,6 +3181,7 @@ async def get_ai_response(
                     service_err.ai_log_ids = all_log_ids
                     service_err.ai_log_id = fb_log_id or primary_log_id
                     service_err.request_group_id = request_group_id
+                    service_err.ai_incident_recorded = True
                     raise service_err from primary_err
                 await send_terminal_ai_failure_alert(
                     bot=bot,
@@ -3202,11 +3203,13 @@ async def get_ai_response(
                     primary_err.ai_log_ids = primary_log_ids or None
                     primary_err.ai_log_id = primary_log_id
                     primary_err.request_group_id = request_group_id
+                    primary_err.ai_incident_recorded = True
                     raise
                 err = AIServiceError(f"Ошибка при обращении к AI-провайдеру: {primary_err}")
                 err.ai_log_ids = primary_log_ids or None
                 err.ai_log_id = primary_log_id
                 err.request_group_id = request_group_id
+                err.ai_incident_recorded = True
                 raise err from primary_err
 
             fb_key = fb_provider.strip().lower()
@@ -3320,6 +3323,7 @@ async def get_ai_response(
                 service_err.ai_log_ids = all_log_ids
                 service_err.ai_log_id = fb_log_id or primary_log_id
                 service_err.request_group_id = request_group_id
+                service_err.ai_incident_recorded = True
                 raise service_err from primary_err
 
             logging.warning(
@@ -3788,6 +3792,7 @@ async def get_ai_response(
                 service_err.ai_log_ids = ai_log_ids
                 service_err.ai_log_id = fb_log_id or primary_log_id
                 service_err.request_group_id = request_group_id
+                service_err.ai_incident_recorded = True
                 raise service_err from fb_err
 
         automation_result = None
@@ -5036,6 +5041,7 @@ async def analyze_image_content(
     request_group_id = f"vision-{uuid.uuid4().hex[:12]}"
     attempt_no = 0
     provider_attempts_summary = []
+    vision_log_ids: list[int] = []
 
     async def _audit_attempt(
         p_name: str,
@@ -5143,7 +5149,7 @@ async def analyze_image_content(
                 else None
             )
             async with async_session_maker() as audit_session:
-                _, next_no = await record_retry_attempt_logs(
+                prior_ids, next_no = await record_retry_attempt_logs(
                     audit_session,
                     request_capture=attempt_capture,
                     attempt_no_start=attempt_no,
@@ -5161,6 +5167,7 @@ async def analyze_image_content(
                     sanitize_capture_fn=sanitize_vision_request_payload,
                     last_attempt_diagnostics=abort_diag,
                 )
+                vision_log_ids.extend(i for i in prior_ids if i is not None)
             if waiting_for_retry:
                 attempt_no = max(0, next_no - 1)
                 return
@@ -5174,7 +5181,7 @@ async def analyze_image_content(
 
         eff_usage = extract_attempt_response_metadata(attempt_capture, error=err)["usage"]
         async with async_session_maker() as audit_session:
-            await record_ai_attempt_log(
+            rec_log_id = await record_ai_attempt_log(
                 audit_session,
                 user_id=execution_context.user_id,
                 platform=execution_context.platform,
@@ -5202,6 +5209,8 @@ async def analyze_image_content(
                 diagnostics=sanitized_diag,
                 provider_response_payload=sanitized_resp_payload,
             )
+            if rec_log_id is not None:
+                vision_log_ids.append(rec_log_id)
 
     last_error: Exception | None = None
     last_classification: str | None = None
@@ -5835,7 +5844,7 @@ async def analyze_image_content(
                         incident_id=rec_v_incident.id if rec_v_incident else None,
                         credential_scope=prim_cred_scope,
                         attempt_started_at=prim_started_at,
-                        ai_log_ids=[i for i in (primary_log_id, fb_log_id) if i is not None] or None,
+                        ai_log_ids=vision_log_ids or None,
                         request_type="vision",
                         session_maker=async_session_maker,
                     )
@@ -5916,6 +5925,7 @@ async def analyze_image_content(
         provider=last_failed_provider,
         model=last_failed_model,
     )
+    final_exc.ai_incident_recorded = True
 
     if execution_context is not None and execution_context.bot is not None:
         try:

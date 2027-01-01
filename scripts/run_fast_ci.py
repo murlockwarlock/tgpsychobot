@@ -117,10 +117,12 @@ MODULE_TEST_MAPPINGS: dict[str, list[str]] = {
     "error_reporting.py": [
         "tests/test_error_reporting.py",
         "tests/test_ai_notification_quality.py",
+        "tests/test_ai_incident_phantom_and_orphan_prevention.py",
     ],
     "ai_incident_manager.py": [
         "tests/test_ai_notification_quality.py",
         "tests/test_notification_routing_isolation.py",
+        "tests/test_ai_incident_phantom_and_orphan_prevention.py",
     ],
     "provider_failures.py": [
         "tests/test_provider_failure_contract.py",

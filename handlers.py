@@ -752,6 +752,8 @@ async def handle_compact_model_callback(callback: CallbackQuery, state: FSMConte
             await _reject_model_callback(callback)
             return
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
 
     if state is not None and picker_return:
         await state.update_data(model_picker_return=None)
@@ -1796,8 +1798,8 @@ async def _report_ai_failure(
         user_id=getattr(user, "id", None),
         username=getattr(user, "username", None),
         full_name=getattr(user, "full_name", None),
-        provider=None if provider_attempts else provider,
-        model=None if provider_attempts else model,
+        provider=provider,
+        model=model,
         stage=stage,
         details=None if provider_attempts else details,
         extra=extra,
@@ -6812,6 +6814,8 @@ async def set_ai_provider(callback: CallbackQuery, bot: Bot):
         stmt = update(AIConfig).where(AIConfig.id == 1).values(provider=provider)
         await session.execute(stmt)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await callback.message.edit_text("🤖 Настройки ИИ", reply_markup=kb.ai_settings_keyboard(provider))
     await send_temp_notification(callback.from_user.id, bot, f"✅ Провайдер изменен на {provider}")
 
@@ -7634,6 +7638,8 @@ async def choose_capability_provider(callback: CallbackQuery, state: FSMContext 
                     return
                 config.transcription_provider = "None"
                 await session.commit()
+            from ai_incident_manager import reconcile_incidents_for_ai_config
+            await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
             await callback.answer("Распознавание выключено")
             await open_audio_settings(callback, answer=False)
             return
@@ -7647,6 +7653,8 @@ async def choose_capability_provider(callback: CallbackQuery, state: FSMContext 
                     config.image_edit_provider = "None"
                     config.image_edit_model = ""
                 await session.commit()
+        from ai_incident_manager import reconcile_incidents_for_ai_config
+        await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
         await callback.answer("Функция выключена")
         await (
             open_image_generation_settings(callback, answer=False)
@@ -7688,6 +7696,8 @@ async def choose_capability_provider(callback: CallbackQuery, state: FSMContext 
         else:
             model = get_default_model(provider, channel=channel)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await callback.answer(f"✅ Провайдер: {provider}")
     models = get_selectable_models(provider, channel=channel)
     info = {**MODELS_INFO.get(provider, {}), **(TRANSCRIPTION_MODEL_INFO.get(provider, {}) if channel == "transcription" else {})}
@@ -8084,6 +8094,8 @@ async def toggle_text_fallback(callback: CallbackQuery):
             return
         config.allow_fallback = not bool(config.allow_fallback)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await _render_text_fallback(callback)
     await callback.answer()
 
@@ -8126,6 +8138,8 @@ async def set_fallback_provider(callback: CallbackQuery):
         except ModelUnavailableError:
             config.fallback_model = get_default_model(provider, channel="fallback")
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await _render_text_fallback(callback)
     await callback.answer(f"✅ Провайдер: {provider}")
 
@@ -8277,6 +8291,8 @@ async def toggle_vision_fallback_screen(callback: CallbackQuery):
             return
         config.allow_vision_fallback = not bool(config.allow_vision_fallback)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await _render_vision_fallback(callback)
     await callback.answer()
 
@@ -8313,6 +8329,8 @@ async def set_vision_fallback_provider_screen(callback: CallbackQuery):
         except ModelUnavailableError:
             config.vision_fallback_model = get_default_model(provider, channel="vision_fallback")
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await _render_vision_fallback(callback)
     await callback.answer(f"✅ Провайдер: {provider}")
 
@@ -8422,6 +8440,8 @@ async def set_main_chat_provider(callback: CallbackQuery):
         if not getattr(config, field, None):
             setattr(config, field, get_default_model(provider, channel="chat"))
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await open_main_chat_settings(callback)
 
 
@@ -8816,6 +8836,8 @@ async def toggle_audio_fallback_screen(callback: CallbackQuery):
             return
         config.allow_transcription_fallback = not bool(config.allow_transcription_fallback)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await _render_audio_fallback(callback)
     await callback.answer()
 
@@ -8855,6 +8877,8 @@ async def set_audio_fallback_provider_screen(callback: CallbackQuery):
         config.transcription_fallback_provider = provider
         config.transcription_fallback_model = next_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await _render_audio_fallback(callback)
     await callback.answer(f"✅ Резерв: {provider}")
 
@@ -8944,6 +8968,8 @@ async def toggle_image_generation_screen(callback: CallbackQuery):
             return
         config.allow_image_generation = not bool(config.allow_image_generation)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await open_image_generation_settings(callback)
 
 
@@ -8974,6 +9000,8 @@ async def toggle_image_edit_screen(callback: CallbackQuery):
             return
         config.allow_image_edit = not bool(config.allow_image_edit)
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await open_image_edit_settings(callback)
 
 
@@ -9031,6 +9059,8 @@ async def save_fallback_model(callback: CallbackQuery):
         config.fallback_provider = intended_provider
         config.fallback_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
 
     await callback.answer(f"✅ Резервная модель: {normalized_model}")
     await _render_text_fallback(callback)
@@ -9062,6 +9092,8 @@ async def admin_set_vision_fallback_provider(callback: CallbackQuery):
         default_model = get_default_model(canonical, channel="vision_fallback")
         config.vision_fallback_model = validate_model_selection(canonical, default_model, channel="vision_fallback")
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
 
     await callback.answer(f"✅ Резервный провайдер фото: {canonical}")
     await _render_vision_fallback(callback)
@@ -9134,11 +9166,11 @@ async def process_api_input(message: Message, state: FSMContext, bot: Bot):
                     stmt = update(AIConfig).where(AIConfig.id == 1).values({column_name: value})
                     await session.execute(stmt)
 
-                    if value:
+                    if value or old_key:
                         await handle_key_rotation(
                             origin_instance_id=None,
                             provider=provider,
-                            new_key=value,
+                            new_key=value or "",
                             base_url=b_url,
                             old_key=old_key,
                             session=session,
@@ -9154,11 +9186,13 @@ async def process_api_input(message: Message, state: FSMContext, bot: Bot):
             await state.clear()
             return
     else:
+        from ai_incident_manager import reconcile_incidents_for_ai_config
         try:
             async with async_session_maker() as session:
                 stmt = update(AIConfig).where(AIConfig.id == 1).values({column_name: value})
                 await session.execute(stmt)
                 await session.commit()
+            await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
         except Exception as exc:
             logging.error("Database transaction error during model update: %s", exc, exc_info=True)
             await message.answer("Ошибка сохранения настроек. Попробуйте еще раз.")
@@ -9775,6 +9809,8 @@ async def process_selection(callback: CallbackQuery, state: FSMContext, bot: Bot
             stmt = update(AIConfig).where(AIConfig.id == 1).values({column_name: model_key})
             await session.execute(stmt)
             await session.commit()
+        from ai_incident_manager import reconcile_incidents_for_ai_config
+        await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
         model_info = MODELS_INFO.get(provider, {}).get(model_key, {"name": model_key})
         await callback.answer(f"✅ Модель для {provider} установлена на {model_info['name']}", show_alert=True)
         await admin_ai_keys_models(callback)
@@ -29467,6 +29503,8 @@ async def save_vision_model(callback: CallbackQuery):
         config.vision_provider = intended_provider
         config.vision_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
 
     await callback.answer(f"✅ Модель для фото изменена на {normalized_model}")
 
@@ -29514,6 +29552,8 @@ async def save_image_generation_model(callback: CallbackQuery):
         config.image_generation_provider = intended_provider
         config.image_generation_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await callback.answer(f"✅ Модель генерации изменена на {normalized_model}")
 
 
@@ -29560,6 +29600,8 @@ async def save_image_edit_model(callback: CallbackQuery):
         config.image_edit_provider = intended_provider
         config.image_edit_model = normalized_model
         await session.commit()
+    from ai_incident_manager import reconcile_incidents_for_ai_config
+    await reconcile_incidents_for_ai_config(session_maker=async_session_maker)
     await callback.answer(f"✅ Модель редактирования изменена на {normalized_model}")
 
 

@@ -2036,9 +2036,9 @@ async def notify_admins_about_error(
                 )
     if user_id is not None:
         message_lines.append(f"Пользователь: {_user_ref(user_id, username, full_name)}")
-    if provider:
+    if provider and not provider_attempts:
         message_lines.append(f"Провайдер: <code>{html.escape(provider)}</code>")
-    if model:
+    if model and not provider_attempts:
         message_lines.append(f"Модель: <code>{html.escape(model)}</code>")
     if stage:
         message_lines.append(f"Этап: <code>{html.escape(stage)}</code>")
@@ -2088,6 +2088,9 @@ async def notify_admins_about_error(
     if trace and trace.strip() and trace.strip() != "NoneType: None":
         message_lines.append(f"Traceback: <code>{html.escape(_shorten(trace, 1800))}</code>")
 
+    if any(getattr(cand, "admin_alert_handled", False) for cand in (exception, root_exception) if cand is not None):
+        return
+
     is_operator_redirect = (
         bool(prov_failure.operator_action_required)
         if prov_failure is not None
@@ -2097,19 +2100,57 @@ async def notify_admins_about_error(
         )
     )
     if is_operator_redirect:
-        if stage not in ("ai_provider_fallback", "check_credit_balance"):
-            from ai_incident_manager import record_ai_provider_failure
-            try:
-                await record_ai_provider_failure(
-                    origin_instance_id=None,
-                    provider=provider or "unknown",
-                    error=exception or root_exception or Exception(details or title),
-                    operation=stage or "chat",
-                    model=model,
-                )
-            except Exception as rec_exc:
-                log.warning("Could not record AI provider failure in incident manager: %s", rec_exc)
-        return
+        from ai_incident_manager import (
+            normalize_incident_operation,
+            normalize_incident_provider,
+            process_ai_incident_notifications,
+            record_ai_provider_failure,
+        )
+
+        incident_already_recorded = bool(provider_attempts) or any(
+            getattr(cand, "ai_incident_recorded", False)
+            for cand in (exception, root_exception)
+            if cand is not None
+        )
+        eff_provider = normalize_incident_provider(
+            provider,
+            fallback_from_error=prov_failure or exception or root_exception,
+        )
+        eff_operation = normalize_incident_operation(stage) or normalize_incident_operation(
+            getattr(prov_failure, "operation", None)
+        )
+        is_ai_operator_redirect = bool(
+            is_ai_context
+            or incident_already_recorded
+            or stage in ("ai_provider_fallback", "check_credit_balance")
+            or (eff_provider is not None and eff_operation is not None)
+        )
+        if is_ai_operator_redirect:
+            if stage not in ("ai_provider_fallback", "check_credit_balance"):
+                if not incident_already_recorded:
+                    if eff_provider is not None and eff_operation is not None:
+                        try:
+                            await record_ai_provider_failure(
+                                origin_instance_id=None,
+                                provider=eff_provider,
+                                error=exception or root_exception or Exception(details or title),
+                                operation=eff_operation,
+                                model=model,
+                            )
+                        except Exception as rec_exc:
+                            log.warning("Could not record AI provider failure in incident manager: %s", rec_exc)
+                    else:
+                        log.debug(
+                            "Skipping persistent AI incident redirect for unresolved AI scope provider=%r stage=%r",
+                            provider,
+                            stage,
+                        )
+                if isinstance(bot, Bot):
+                    try:
+                        await process_ai_incident_notifications(bot)
+                    except Exception as flush_exc:
+                        log.debug("Best-effort AI incident outbox flush skipped: %s", flush_exc)
+            return
 
     admin_text = "\n".join(message_lines)
     admin_ids = await get_all_admin_ids()
@@ -2302,9 +2343,17 @@ async def send_terminal_ai_failure_alert(
         topic_id = getattr(user, "topic_id", None) or topic_id
         topic_name = getattr(user, "topic_name", None) or topic_name
 
-    primary_provider = primary_provider or provider or "unknown"
-    primary_model = primary_model or model or "—"
     provider_attempts = provider_attempts or attempts
+    first_att_provider = None
+    first_att_model = None
+    if provider_attempts:
+        for _cand_att in provider_attempts:
+            if isinstance(_cand_att, dict) and _cand_att.get("provider"):
+                first_att_provider = str(_cand_att.get("provider")).strip() or None
+                first_att_model = str(_cand_att.get("model") or "").strip() or None
+                break
+    primary_provider = primary_provider or provider or first_att_provider or "unknown"
+    primary_model = primary_model or model or first_att_model or "—"
     error_message = error_message or details
 
     from provider_failures import (
@@ -2390,6 +2439,7 @@ async def send_terminal_ai_failure_alert(
                 attempt_started_at=attempt_started_at,
                 enqueue_notification=False,
                 session_maker=session_maker,
+                allow_transient_carrier=True,
             )
             if target_inc:
                 if target_inc.status == "superseded":
@@ -2907,6 +2957,7 @@ async def send_output_budget_exhausted_alert(
                 attempt_started_at=attempt_started_at,
                 enqueue_notification=False,
                 session_maker=session_maker,
+                allow_transient_carrier=True,
             )
             if target_inc:
                 if target_inc.status == "superseded":
@@ -3160,6 +3211,7 @@ async def send_ai_fallback_used_alert(
                 attempt_started_at=attempt_started_at,
                 enqueue_notification=False,
                 session_maker=session_maker,
+                allow_transient_carrier=True,
             )
             if target_inc:
                 if target_inc.status == "superseded":
